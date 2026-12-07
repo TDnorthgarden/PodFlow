@@ -68,8 +68,8 @@ pub fn run_block_io_collect_poc(cfg: BlockIoCollectorConfig) -> Result<Evidence,
     let duration_ms = cfg.time_window.end_time_ms - cfg.time_window.start_time_ms;
     let duration_sec = (duration_ms / 1000).clamp(1, 60) as u64;
     
-    let script_path = "scripts/bpftrace/block_io/io_latency.bt";
-    
+    let script_path = crate::collector::bpftrace_adapter::resolve_script_path("scripts/bpftrace/block_io/io_latency.bt");
+
     // 存储采集结果
     let latencies = Arc::new(Mutex::new(Vec::<u64>::new()));
     let bytes_total = Arc::new(Mutex::new(0u64));
@@ -83,7 +83,7 @@ pub fn run_block_io_collect_poc(cfg: BlockIoCollectorConfig) -> Result<Evidence,
     
     // 构建 bpftrace 命令
     let mut cmd = Command::new("sudo");
-    cmd.arg("bpftrace").arg(script_path);
+    cmd.arg("bpftrace").arg(&script_path);
     
     // 添加目标 PID 过滤（如果指定了）
     // bpftrace 支持 -p PID 参数进行进程过滤
@@ -191,9 +191,13 @@ pub fn run_block_io_collect_poc(cfg: BlockIoCollectorConfig) -> Result<Evidence,
         }
     }
     
-    // 停止 bpftrace
-    let _ = child.kill();
-    
+    // 停止 bpftrace 并校验退出状态
+    if let Err(e) = crate::collector::bpftrace_adapter::finalize_bpftrace_child(child, events.lock().map_err(|_| PodflowError::lock_error("Failed to acquire lock"))?.len()) {
+        let mut errors_guard = errors.lock().map_err(|_| PodflowError::lock_error("Failed to acquire lock"))?;
+        errors_guard.push(e);
+        drop(errors_guard);
+    }
+
     // 收集结果（使用 lock 获取数据，避免 Arc::try_unwrap 因引用计数失败）
     let latencies: Vec<u64> = Arc::try_unwrap(latencies)
         .map(|m| m.into_inner().unwrap_or_default())
@@ -214,7 +218,14 @@ pub fn run_block_io_collect_poc(cfg: BlockIoCollectorConfig) -> Result<Evidence,
         .map(|m| m.into_inner().unwrap_or_default())
         .unwrap_or_else(|arc| arc.lock().map(|m| m.clone()).unwrap_or_default());
     
-    let collection_status = if errors.is_empty() { "success" } else { "partial" };
+    let has_bpftrace_error = errors.iter().any(|e| e.code == "BPFTRACE_EXIT_NONZERO" || e.code == "BPFTRACE_NO_OUTPUT");
+    let collection_status = if errors.is_empty() {
+        "success"
+    } else if has_bpftrace_error {
+        "failed"
+    } else {
+        "partial"
+    };
     
     Ok(build_evidence(
         cfg, scope_key, collection_id, probe_id,

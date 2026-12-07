@@ -10,6 +10,10 @@ use podflow::api::trigger::router as trigger_router;
 use podflow::api::health::{router as health_router, AppState};
 use podflow::api::diagnosis::{router as diagnosis_router, DiagnosisApiState};
 use podflow::api::case::router as case_router;
+use podflow::api::rule_management::router as rule_router;
+use podflow::api::rule_management::RuleApiState;
+use podflow::diagnosis::case_library::CaseLibrary;
+use podflow::diagnosis::rule_manager::RuleManager;
 use axum::Router;
 use podflow::collector::nri_v3::create_nri_v3;
 use podflow::collector::oom_events::{OomEventListener, OomListenerConfig};
@@ -204,7 +208,11 @@ async fn run_server() {
 
     // 获取配置读取锁
     let config_read = config.read().await;
-    
+
+    // 初始化案例库与规则管理 API 状态（AI 启用/禁用两个分支共用）
+    let case_library = Arc::new(CaseLibrary::new());
+    let rule_api_state = Arc::new(RuleApiState::new(RuleManager::new()));
+
     // 初始化异步AI系统（如果启用）
     let (app, _ai_store) = if config_read.ai.enabled {
         let worker_config = AiWorkerConfig {
@@ -301,7 +309,8 @@ async fn run_server() {
         tracing::info!("AI diagnosis query API enabled");
         
         // 添加案例库API路由
-        app = app.merge(case_router());
+        app = app.merge(case_router(Arc::clone(&case_library)));
+        app = app.merge(rule_router(Arc::clone(&rule_api_state)));
         tracing::info!("Case library API enabled");
 
         drop(config_read);  // 释放读取锁
@@ -326,7 +335,11 @@ async fn run_server() {
         // 添加诊断查询路由（即使 AI 禁用也注册，返回 503 Service Unavailable）
         let diagnosis_state = Arc::new(DiagnosisApiState::new(Arc::clone(&store)));
         app = app.merge(diagnosis_router(diagnosis_state));
-        
+
+        // 添加案例库与规则管理 API 路由
+        app = app.merge(case_router(Arc::clone(&case_library)));
+        app = app.merge(rule_router(Arc::clone(&rule_api_state)));
+
         drop(config_read);  // 释放读取锁
         (app, None)
     };

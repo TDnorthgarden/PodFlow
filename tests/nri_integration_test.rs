@@ -10,7 +10,18 @@ mod nri_integration_tests {
     use tokio::time::sleep;
     use tempfile::TempDir;
 
-    use podflow::collector::nri_mapping_v2::{NriEvent, NriPodEvent, NriContainerInfo};
+    /// 在 deadline 内轮询条件，替代固定 sleep。
+    async fn wait_for<F: FnMut() -> bool>(mut f: F) {
+        let deadline = tokio::time::Instant::now() + tokio::time::Duration::from_secs(2);
+        while !f() {
+            if tokio::time::Instant::now() >= deadline {
+                break;
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    use podflow::collector::nri_mapping_v2::{NriEvent, NriPodEvent, NriContainerInfo, AttributionError};
     use podflow::collector::nri_v3::{NriV3, NriV3Config, CapacityConfig};
     use podflow::collector::nri_persist::PersistConfig;
     use podflow::collector::nri_batch::BatchProcessorConfig;
@@ -307,7 +318,8 @@ mod nri_integration_tests {
         });
 
         nri_v3.try_submit_event(event).unwrap();
-        sleep(Duration::from_millis(100)).await;
+        nri_v3.flush().await;
+        wait_for(|| nri_v3.table().pod_count() == 1 && nri_v3.table().container_count() == 1).await;
 
         // Test attribution by pod UID
         let attribution_by_pod = table.resolve_attribution(Some(test_pod_uid), None, None);
@@ -327,11 +339,10 @@ mod nri_integration_tests {
         let pid_attribution = attribution_by_pid.unwrap();
         assert_eq!(pid_attribution.pod_uid, Some(test_pod_uid.to_string()));
 
-        // Test non-existent attribution
+        // Test non-existent attribution: should report MappingMissing so callers can skip via .ok()
         let missing_attribution = table.resolve_attribution(None, None, Some(99999));
-        assert!(missing_attribution.is_ok(), "Should handle missing attribution gracefully");
-        let missing_result = missing_attribution.unwrap();
-        assert_eq!(missing_result.pod_uid, None);
+        assert!(matches!(missing_attribution, Err(AttributionError::MappingMissing)),
+                "Missing attribution should return MappingMissing");
 
         if let Ok(nri_v3) = Arc::try_unwrap(nri_v3) {
             nri_v3.shutdown().await;

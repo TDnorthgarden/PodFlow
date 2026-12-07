@@ -6,7 +6,6 @@ use serde_yaml;
 use thiserror::Error;
 
 // Axum response support
-#[cfg(feature = "api")]
 use axum::{
     http::StatusCode,
     response::{IntoResponse, Response},
@@ -134,7 +133,6 @@ impl PodflowError {
 /// Result type alias
 pub type Result<T> = std::result::Result<T, PodflowError>;
 
-#[cfg(feature = "api")]
 impl IntoResponse for PodflowError {
     fn into_response(self) -> Response {
         let (status, error_message) = match self {

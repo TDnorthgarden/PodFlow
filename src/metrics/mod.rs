@@ -62,6 +62,8 @@ pub struct NriEventMetrics {
     mapping_table_containers: AtomicU64,
     mapping_table_cgroups: AtomicU64,
     mapping_table_pids: AtomicU64,
+    /// 映射表总条目数（pods + containers + cgroups + pids）
+    mapping_table_size: AtomicU64,
 
     /// 批量处理统计
     batch_flushes_total: AtomicU64,
@@ -112,6 +114,7 @@ impl Default for NriEventMetrics {
             mapping_table_containers: AtomicU64::new(0),
             mapping_table_cgroups: AtomicU64::new(0),
             mapping_table_pids: AtomicU64::new(0),
+            mapping_table_size: AtomicU64::new(0),
             batch_flushes_total: AtomicU64::new(0),
             batch_events_processed: AtomicU64::new(0),
             batch_queue_depth: AtomicU64::new(0),
@@ -159,6 +162,13 @@ impl UnifiedMetrics {
         self.nri.mapping_table_containers.store(containers, Ordering::Relaxed);
         self.nri.mapping_table_cgroups.store(cgroups, Ordering::Relaxed);
         self.nri.mapping_table_pids.store(pids, Ordering::Relaxed);
+        let total = pods.saturating_add(containers).saturating_add(cgroups).saturating_add(pids);
+        self.nri.mapping_table_size.store(total, Ordering::Relaxed);
+    }
+
+    /// 更新批量处理队列深度指标
+    pub fn update_batch_queue_depth(&self, depth: u64) {
+        self.nri.batch_queue_depth.store(depth, Ordering::Relaxed);
     }
 
     /// 导出为JSON格式
@@ -295,6 +305,20 @@ impl UnifiedMetrics {
         ));
 
         // 系统错误
+        output.push_str("# HELP nri_mapping_table_size Total number of entries in mapping table\n");
+        output.push_str("# TYPE nri_mapping_table_size gauge\n");
+        output.push_str(&format!(
+            "nri_mapping_table_size {}\n",
+            self.nri.mapping_table_size.load(Ordering::Relaxed)
+        ));
+
+        output.push_str("# HELP nri_batch_queue_depth Current depth of the NRI batch processing queue\n");
+        output.push_str("# TYPE nri_batch_queue_depth gauge\n");
+        output.push_str(&format!(
+            "nri_batch_queue_depth {}\n",
+            self.nri.batch_queue_depth.load(Ordering::Relaxed)
+        ));
+
         output.push_str("# HELP nri_system_errors_total Total number of system errors\n");
         output.push_str("# TYPE nri_system_errors_total counter\n");
         output.push_str(&format!(

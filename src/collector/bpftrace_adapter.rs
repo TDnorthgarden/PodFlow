@@ -306,17 +306,30 @@ impl BpftraceAdapter {
             }
         }
 
-        // 停止进程
-        let _ = child.kill();
+        // 停止进程并校验退出状态
+        let parsed = result.events.len();
+        match finalize_bpftrace_child(child, parsed) {
+            Ok(_stderr_lines) => {}
+            Err(e) => {
+                result.errors.push(BpftraceAdapterError::ProcessError {
+                    code: None,
+                    message: format!("{}: {}", e.code, e.message),
+                });
+            }
+        }
 
         // 计算聚合指标
         result.metrics = self.aggregate_metrics(&result.events);
         result.stats.duration_ms = start_time.elapsed().as_millis() as u64;
 
         // 确定状态
+        let has_bpftrace_fatal = result.errors.iter().any(|e| {
+            matches!(e, BpftraceAdapterError::ProcessError { message, .. }
+                if message.starts_with("BPFTRACE_EXIT_NONZERO") || message.starts_with("BPFTRACE_NO_OUTPUT"))
+        });
         result.status = if result.errors.is_empty() {
             CollectionStatus::Success
-        } else if result.events.is_empty() {
+        } else if has_bpftrace_fatal || result.events.is_empty() {
             CollectionStatus::Failed
         } else {
             CollectionStatus::Partial
@@ -543,21 +556,118 @@ impl BpftraceAdapter {
 
 /// 解析 bpftrace 脚本路径
 ///
-/// 按优先级搜索：系统路径 `/usr/share/bpftrace/podflow/` → 源码相对路径
+/// 按优先级搜索：源码相对路径（开发模式） → 系统路径 `/usr/share/podflow/bpftrace/`
 /// 确保部署环境下优先使用系统安装的脚本，开发环境回退到源码目录。
 pub fn resolve_script_path(relative_path: &str) -> String {
+    // 开发模式：直接使用源码相对路径
+    if std::path::Path::new(relative_path).exists() {
+        return relative_path.to_string();
+    }
+
     // 从相对路径提取文件名部分，如 "scripts/bpftrace/block_io/io_latency.bt" -> "block_io/io_latency.bt"
     let trimmed = relative_path
         .trim_start_matches("scripts/bpftrace/");
 
-    // 优先搜索系统路径
-    let system_path = format!("/usr/share/bpftrace/podflow/{}", trimmed);
+    // 回退到系统路径（部署模式）
+    let system_path = format!("/usr/share/podflow/bpftrace/{}", trimmed);
     if std::path::Path::new(&system_path).exists() {
         return system_path;
     }
 
-    // 回退到源码相对路径（开发模式）
+    // 都不存在时仍返回相对路径，让上层产生更准确的错误
     relative_path.to_string()
+}
+
+use crate::types::evidence::CollectionError;
+
+/// 结束 bpftrace 子进程：读 stderr、等待退出码，并统一校验输出。
+///
+/// * `child`    – 已启动的 bpftrace 子进程
+/// * `parsed`   – 已解析出的数据行/事件数
+///
+/// 返回 stderr 文本行；失败时返回 `CollectionError`，
+/// 错误码分别为 `BPFTRACE_EXIT_NONZERO` 或 `BPFTRACE_NO_OUTPUT`。
+/// 根据退出码、已解析行数和 stderr 内容统一校验 bpftrace 执行结果。
+fn check_bpftrace_result(
+    exit_code: Option<i32>,
+    parsed: usize,
+    stderr_lines: Vec<String>,
+) -> Result<Vec<String>, CollectionError> {
+    let success = exit_code.map(|c| c == 0).unwrap_or(false);
+    if !success {
+        return Err(CollectionError {
+            code: "BPFTRACE_EXIT_NONZERO".into(),
+            message: if stderr_lines.is_empty() {
+                format!("bpftrace exited with non-zero status: {:?}", exit_code)
+            } else {
+                stderr_lines.join("\n")
+            },
+            retryable: Some(false),
+            detail: Some(serde_json::json!({ "exit_code": exit_code })),
+        });
+    }
+
+    if parsed == 0 {
+        return Err(CollectionError {
+            code: "BPFTRACE_NO_OUTPUT".into(),
+            message: "bpftrace produced no usable output".into(),
+            retryable: Some(false),
+            detail: None,
+        });
+    }
+
+    Ok(stderr_lines)
+}
+
+/// 结束 bpftrace 子进程：读 stderr、等待退出码，并统一校验输出。
+///
+/// * `child`    – 已启动的 bpftrace 子进程
+/// * `parsed`   – 已解析出的数据行/事件数
+///
+/// 返回 stderr 文本行；失败时返回 `CollectionError`，
+/// 错误码分别为 `BPFTRACE_EXIT_NONZERO` 或 `BPFTRACE_NO_OUTPUT`。
+pub fn finalize_bpftrace_child(mut child: std::process::Child, parsed: usize) -> Result<Vec<String>, CollectionError> {
+    // 进程若仍在运行则结束它，避免 wait 无限阻塞；已结束也继续读取状态
+    let killed = child.kill().is_ok();
+
+    let mut stderr_lines = Vec::new();
+    if let Some(stderr) = child.stderr.take() {
+        let reader = BufReader::new(stderr);
+        for line in reader.lines().flatten() {
+            if !line.trim().is_empty() {
+                stderr_lines.push(line);
+            }
+        }
+    }
+
+    let exit_code = match child.wait() {
+        Ok(status) => status.code(),
+        Err(e) => {
+            return Err(CollectionError {
+                code: "BPFTRACE_WAIT_FAILED".into(),
+                message: format!("failed to wait bpftrace process: {}", e),
+                retryable: Some(false),
+                detail: None,
+            });
+        }
+    };
+
+    // 如果子进程是被当前函数杀掉的，wait 可能报信号终止（code 为 None），
+    // 这在真实 bpftrace 采集场景属于异常退出，按非零退出处理。
+    if killed && exit_code.is_none() {
+        return Err(CollectionError {
+            code: "BPFTRACE_EXIT_NONZERO".into(),
+            message: if stderr_lines.is_empty() {
+                "bpftrace terminated by signal".into()
+            } else {
+                stderr_lines.join("\n")
+            },
+            retryable: Some(false),
+            detail: Some(serde_json::json!({ "exit_code": exit_code })),
+        });
+    }
+
+    check_bpftrace_result(exit_code, parsed, stderr_lines)
 }
 
 /// 计算百分位数
@@ -885,5 +995,35 @@ mod tests {
         // vec 类型计数
         assert_eq!(metrics.get("softirq_vec_net_rx_count"), Some(&2.0));
         assert_eq!(metrics.get("softirq_vec_net_tx_count"), Some(&1.0));
+    }
+
+    #[test]
+    fn test_resolve_script_path_dev_mode() {
+        // 开发模式下源码相对路径存在则直接返回
+        let path = resolve_script_path("scripts/bpftrace/templates/syscall_latency.bt");
+        assert!(path.ends_with("scripts/bpftrace/templates/syscall_latency.bt"));
+    }
+
+    #[test]
+    fn test_resolve_script_path_system_fallback() {
+        // 不存在的脚本应仍返回相对路径（让上层报错），而不是 panic
+        let path = resolve_script_path("scripts/bpftrace/nonexistent.bt");
+        assert!(path.ends_with("scripts/bpftrace/nonexistent.bt"));
+    }
+
+    #[test]
+    fn test_check_bpftrace_result_nonzero() {
+        let result = check_bpftrace_result(Some(1), 0, vec!["bpftrace failed".into()]);
+        assert!(result.is_err());
+        let err = result.unwrap_err();
+        assert_eq!(err.code, "BPFTRACE_EXIT_NONZERO");
+        assert!(err.message.contains("bpftrace failed"));
+    }
+
+    #[test]
+    fn test_check_bpftrace_result_no_output() {
+        let result = check_bpftrace_result(Some(0), 0, vec![]);
+        assert!(result.is_err());
+        assert_eq!(result.unwrap_err().code, "BPFTRACE_NO_OUTPUT");
     }
 }

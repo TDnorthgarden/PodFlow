@@ -1,5 +1,6 @@
 pub mod trigger;
 pub mod condition;
+pub mod blocking;
 pub mod nri;
 pub mod nri_v3_enhanced;
 // 别名导出，兼容现有代码

@@ -5,7 +5,7 @@
 use axum::{
     extract::{Path, Query, State},
     response::Json,
-    routing::Router,
+    routing::{get, Router},
 };
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -76,14 +76,14 @@ pub struct CaseStatsResponse {
 pub type CaseApiState = Arc<CaseLibrary>;
 
 /// 创建案例API路由
-pub fn router() -> Router {
+pub fn router(library: Arc<CaseLibrary>) -> Router {
     Router::new()
-        // TODO: Fix axum handler trait bounds - temporarily commented out for T10-1
-        // .route("/cases", get(list_cases_handler))
-        // .route("/cases/:case_id", get(get_case_handler))
-        // .route("/cases/match", get(match_cases_handler))
-        // .route("/cases/export", get(export_cases_handler))
-        // .route("/cases/stats", get(get_stats_handler))
+        .route("/cases", get(list_cases_handler))
+        .route("/cases/:case_id", get(get_case_handler))
+        .route("/cases/match", get(match_cases_handler))
+        .route("/cases/export", get(export_cases_handler))
+        .route("/cases/stats", get(get_stats_handler))
+        .with_state(library)
 }
 
 /// 列出所有案例
@@ -91,8 +91,8 @@ pub async fn list_cases_handler(
     State(library): State<Arc<CaseLibrary>>,
     Query(params): Query<CaseQueryParams>,
 ) -> Result<Json<CaseListResponse>, PodflowError> {
-    let page = params.page.unwrap_or(1);
-    let page_size = params.page_size.unwrap_or(20);
+    let page = params.page.unwrap_or(1).max(1);
+    let page_size = params.page_size.unwrap_or(20).clamp(1, 1000);
     
     let cases = if let Some(evidence_type) = params.evidence_type {
         library.find_cases_by_evidence(&evidence_type)
@@ -201,8 +201,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_list_cases() {
-        // TODO: Re-enable when routes are uncommented (T10-1)
-        let router = router();
+        let library = Arc::new(CaseLibrary::new());
+        let router = router(library);
         let request = Request::builder()
             .method(Method::GET)
             .uri("/cases")
@@ -211,14 +211,13 @@ mod tests {
 
         let response = router.oneshot(request).await.unwrap();
 
-        // Routes are currently disabled, expect 404
-        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        assert_eq!(response.status(), StatusCode::OK);
     }
 
     #[tokio::test]
     async fn test_get_case() {
-        // TODO: Re-enable when routes are uncommented (T10-1)
-        let router = router();
+        let library = Arc::new(CaseLibrary::new());
+        let router = router(library);
         let request = Request::builder()
             .method(Method::GET)
             .uri("/cases/euler-cpu-contention-001")
@@ -227,14 +226,14 @@ mod tests {
 
         let response = router.oneshot(request).await.unwrap();
 
-        // Routes are currently disabled, expect 404
-        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        // Case library is loaded with default cases; the specific case is expected to exist.
+        assert_eq!(response.status(), StatusCode::OK);
     }
 
     #[tokio::test]
     async fn test_match_cases() {
-        // TODO: Re-enable when routes are uncommented (T10-1)
-        let router = router();
+        let library = Arc::new(CaseLibrary::new());
+        let router = router(library);
         let request = Request::builder()
             .method(Method::GET)
             .uri("/cases/match?metrics=cpu_usage=80.5,memory_usage=0.9")
@@ -243,14 +242,13 @@ mod tests {
 
         let response = router.oneshot(request).await.unwrap();
 
-        // Routes are currently disabled, expect 404
-        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        assert_eq!(response.status(), StatusCode::OK);
     }
 
     #[tokio::test]
     async fn test_get_stats() {
-        // TODO: Re-enable when routes are uncommented (T10-1)
-        let router = router();
+        let library = Arc::new(CaseLibrary::new());
+        let router = router(library);
         let request = Request::builder()
             .method(Method::GET)
             .uri("/cases/stats")
@@ -259,7 +257,6 @@ mod tests {
 
         let response = router.oneshot(request).await.unwrap();
 
-        // Routes are currently disabled, expect 404
-        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        assert_eq!(response.status(), StatusCode::OK);
     }
 }

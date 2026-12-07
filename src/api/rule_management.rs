@@ -1,6 +1,12 @@
 //! 规则管理 HTTP API 模块
 //!
-//! 提供诊断规则的动态 CRUD 接口
+//! 提供诊断规则的动态 CRUD 接口。
+//!
+//! # 已知限制
+//! 当前通过本 API 增删改的规则仅由 `RuleManager` 持久化，尚未与触发器/条件
+//! 模块中的 `RuleEngine` 实时打通。因此规则写操作会返回
+//! `"rules persisted; engine integration pending"`，待后续共享 `RuleManager` 后
+//! 触发器与条件采集到的证据才能按动态规则评估。
 //!
 //! 端点：
 //! - GET    /v1/rules              列出所有规则
@@ -83,6 +89,8 @@ pub struct ApiResponse<T> {
     pub success: bool,
     pub data: Option<T>,
     pub error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
 }
 
 impl<T: Serialize> ApiResponse<T> {
@@ -91,6 +99,7 @@ impl<T: Serialize> ApiResponse<T> {
             success: true,
             data: Some(data),
             error: None,
+            note: None,
         }
     }
 
@@ -99,9 +108,18 @@ impl<T: Serialize> ApiResponse<T> {
             success: false,
             data: None,
             error: Some(msg.into()),
+            note: None,
         }
     }
+
+    pub fn with_note(mut self, note: impl Into<String>) -> Self {
+        self.note = Some(note.into());
+        self
+    }
 }
+
+/// 写操作通用提示：规则已持久化，但引擎集成待完成。
+const RULE_WRITE_NOTE: &str = "rules persisted; engine integration pending";
 
 /// 列出所有规则
 async fn list_rules_handler(
@@ -132,7 +150,7 @@ async fn create_rule_handler(
     let rule = request.rule;
     
     match state.rule_manager.add_rule(rule.clone()).await {
-        Ok(_) => Json(ApiResponse::success(rule)),
+        Ok(_) => Json(ApiResponse::success(rule).with_note(RULE_WRITE_NOTE)),
         Err(e) => Json(ApiResponse::error(format!("Failed to create rule: {}", e))),
     }
 }
@@ -157,7 +175,7 @@ async fn update_rule_handler(
         Ok(_) => {
             // 返回更新后的规则
             match state.rule_manager.get_rule(&rule_id).await {
-                Some(rule) => Json(ApiResponse::success(rule)),
+                Some(rule) => Json(ApiResponse::success(rule).with_note(RULE_WRITE_NOTE)),
                 None => Json(ApiResponse::error("Rule updated but not found")),
             }
         }
@@ -171,7 +189,7 @@ async fn delete_rule_handler(
     Path(rule_id): Path<String>,
 ) -> Json<ApiResponse<()>> {
     match state.rule_manager.remove_rule(&rule_id).await {
-        Ok(_) => Json(ApiResponse::success(())),
+        Ok(_) => Json(ApiResponse::success(()).with_note(RULE_WRITE_NOTE)),
         Err(e) => Json(ApiResponse::error(format!("Failed to delete rule: {}", e))),
     }
 }
@@ -181,7 +199,7 @@ async fn reload_defaults_handler(
     State(state): State<Arc<RuleApiState>>,
 ) -> Json<ApiResponse<()>> {
     match state.rule_manager.reload_defaults().await {
-        Ok(_) => Json(ApiResponse::success(())),
+        Ok(_) => Json(ApiResponse::success(()).with_note(RULE_WRITE_NOTE)),
         Err(e) => Json(ApiResponse::error(format!("Failed to reload defaults: {}", e))),
     }
 }
@@ -191,7 +209,7 @@ async fn clear_rules_handler(
     State(state): State<Arc<RuleApiState>>,
 ) -> Json<ApiResponse<()>> {
     match state.rule_manager.clear_all().await {
-        Ok(_) => Json(ApiResponse::success(())),
+        Ok(_) => Json(ApiResponse::success(()).with_note(RULE_WRITE_NOTE)),
         Err(e) => Json(ApiResponse::error(format!("Failed to clear rules: {}", e))),
     }
 }
@@ -222,7 +240,7 @@ async fn import_rules_handler(
                 updated: result.updated,
                 errors: result.errors,
             };
-            Json(ApiResponse::success(response))
+            Json(ApiResponse::success(response).with_note(RULE_WRITE_NOTE))
         }
         Err(e) => Json(ApiResponse::error(format!("Failed to import rules: {}", e))),
     }
@@ -339,7 +357,7 @@ async fn create_correlation_rule_handler(
                 rule_type: "correlation".to_string(),
                 status: "created".to_string(),
             };
-            Json(ApiResponse::success(response))
+            Json(ApiResponse::success(response).with_note(RULE_WRITE_NOTE))
         }
         Err(e) => Json(ApiResponse::error(format!("Failed to create correlation rule: {:?}", e))),
     }
@@ -372,7 +390,7 @@ async fn create_statistical_rule_handler(
                 rule_type: "statistical".to_string(),
                 status: "created".to_string(),
             };
-            Json(ApiResponse::success(response))
+            Json(ApiResponse::success(response).with_note(RULE_WRITE_NOTE))
         }
         Err(e) => Json(ApiResponse::error(format!("Failed to create statistical rule: {:?}", e))),
     }
@@ -408,7 +426,7 @@ async fn create_trend_rule_handler(
                 rule_type: "trend".to_string(),
                 status: "created".to_string(),
             };
-            Json(ApiResponse::success(response))
+            Json(ApiResponse::success(response).with_note(RULE_WRITE_NOTE))
         }
         Err(e) => Json(ApiResponse::error(format!("Failed to create trend rule: {:?}", e))),
     }

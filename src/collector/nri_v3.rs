@@ -314,6 +314,7 @@ impl NriV3 {
         // 通过批量处理器提交
         self.batch_processor.submit(event).await
             .map_err(|e| NriV3Error::BatchError(e.to_string()))?;
+        self.metrics.update_batch_queue_depth(self.batch_processor.queue_depth() as u64);
 
         // DELETE 事件即时从持久化存储中删除
         if let (Some(pod_uid), Some(store)) = (delete_pod_uid, &self.persist_store) {
@@ -332,7 +333,9 @@ impl NriV3 {
     /// 尝试非阻塞提交
     pub fn try_submit_event(&self, event: NriEvent) -> Result<(), NriV3Error> {
         self.batch_processor.try_submit(event)
-            .map_err(|e| NriV3Error::BatchError(e.to_string()))
+            .map_err(|e| NriV3Error::BatchError(e.to_string()))?;
+        self.metrics.update_batch_queue_depth(self.batch_processor.queue_depth() as u64);
+        Ok(())
     }
 
     /// 获取映射表引用
@@ -405,9 +408,12 @@ impl NriV3 {
         // 刷新批量处理器
         batch_processor.flush().await;
 
-        // 取消后台任务
-        for handle in handles {
+        // 取消后台任务并等待其释放资源（忽略取消导致的 JoinError）
+        for handle in &handles {
             handle.abort();
+        }
+        for handle in handles {
+            let _ = handle.await;
         }
 
         tracing::info!("[NriV3] Shutdown completed");

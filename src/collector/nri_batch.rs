@@ -10,7 +10,7 @@
 
 use std::collections::BinaryHeap;
 use std::sync::Arc;
-use tokio::sync::{mpsc, Notify, Semaphore};
+use tokio::sync::{mpsc, OwnedSemaphorePermit, Notify, Semaphore};
 
 use super::nri_mapping_v2::NriEvent;
 use super::nri_mapping_v2::NriMappingTableV2;
@@ -47,7 +47,7 @@ impl Default for BatchProcessorConfig {
 }
 
 /// 带优先级的事件
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 struct PrioritizedEvent {
     /// 优先级（数值越小优先级越高）
     priority: u8,
@@ -58,6 +58,15 @@ struct PrioritizedEvent {
     /// 接收时间戳
     #[allow(dead_code)]
     received_at_ms: i64,
+    /// 背压许可，随事件入队并在处理完成后释放
+    #[allow(dead_code)]
+    _permit: Option<OwnedSemaphorePermit>,
+}
+
+impl PrioritizedEvent {
+    fn cmp_key(&self) -> (u8, u64) {
+        (self.priority, self.sequence)
+    }
 }
 
 // 实现优先级队列的比较（最小堆）
@@ -79,7 +88,7 @@ impl PartialOrd for PrioritizedEvent {
 
 impl PartialEq for PrioritizedEvent {
     fn eq(&self, other: &Self) -> bool {
-        self.priority == other.priority && self.sequence == other.sequence
+        self.cmp_key() == other.cmp_key()
     }
 }
 
@@ -183,10 +192,9 @@ impl NriBatchProcessor {
 
     /// 提交事件（异步，可能阻塞直到队列有空间）
     pub async fn submit(&self, event: NriEvent) -> Result<(), BatchError> {
-        // 背压控制：获取许可
-        let _permit = self
-            .backpressure
-            .acquire()
+        // 背压控制：获取许可，许可随事件入队，处理完成后释放
+        let permit = Arc::clone(&self.backpressure)
+            .acquire_owned()
             .await
             .map_err(|_| BatchError::ChannelClosed)?;
 
@@ -201,6 +209,7 @@ impl NriBatchProcessor {
             sequence: seq,
             event,
             received_at_ms: chrono::Utc::now().timestamp_millis(),
+            _permit: Some(permit),
         };
 
         // 发送到队列
@@ -236,6 +245,7 @@ impl NriBatchProcessor {
             sequence: seq,
             event,
             received_at_ms: chrono::Utc::now().timestamp_millis(),
+            _permit: None,
         };
 
         // 尝试发送（非阻塞）

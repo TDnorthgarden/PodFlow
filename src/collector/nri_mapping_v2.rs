@@ -472,7 +472,8 @@ impl NriMappingTableV2 {
             }
         }
 
-        // 所有查询都失败
+        // 所有查询都失败：返回 MappingMissing，让调用方通过 filter_map(.ok()) 跳过未映射 PID，
+        // 继续尝试 cgroup/pod 回退，而不是被 Ok(Unknown) 短路。
         Err(AttributionError::MappingMissing)
     }
 

@@ -1,13 +1,14 @@
 use crate::collector::block_io::{run_block_io_collect_poc, BlockIoCollectorConfig};
-use crate::collector::cgroup_contention::{run_cgroup_contention_collect_poc, CgroupContentionConfig};
+use crate::collector::cgroup_contention::{collect_from_base_path, CgroupContentionConfig};
 use crate::collector::network::{run_network_collect_poc, NetworkCollectorConfig};
 use crate::collector::syscall_latency::{run_syscall_collect_poc, SyscallCollectorConfig};
 use crate::collector::fs_stall::{run_fs_stall_collect_poc, FsStallCollectorConfig};
 use crate::collector::nri_mapping_v2::NriMappingTableV2;
 use crate::diagnosis::engine::RuleEngine;
 use crate::publisher::ResultPublisher;
-use crate::types::evidence::{PodInfo, TimeWindow, Evidence};
+use crate::types::evidence::{PodInfo, TimeWindow, Evidence, CollectionError};
 use crate::types::error::PodflowError;
+use crate::api::blocking::spawn_blocking_collect;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -174,7 +175,9 @@ impl ConditionTrigger {
                         nri_table: self.nri_table.clone(),
                         target_pids: None,
                     };
-                    let evidence = run_network_collect_poc(network_cfg)?;
+                    let evidence = spawn_blocking_collect(move || {
+                        Ok(run_network_collect_poc(network_cfg)?)
+                    }).await?;
                     evidences.push(evidence);
                 }
                 "block_io" => {
@@ -193,7 +196,9 @@ impl ConditionTrigger {
                         nri_table: self.nri_table.clone(),
                         target_pids: None,
                     };
-                    let evidence = run_block_io_collect_poc(block_io_cfg)?;
+                    let evidence = spawn_blocking_collect(move || {
+                        Ok(run_block_io_collect_poc(block_io_cfg)?)
+                    }).await?;
                     evidences.push(evidence);
                 }
                 "syscall_latency" => {
@@ -207,7 +212,9 @@ impl ConditionTrigger {
                         requested_events: vec!["syscall_latency_spike".into()],
                         nri_table: self.nri_table.clone(),
                     };
-                    let evidence = run_syscall_collect_poc(syscall_cfg)?;
+                    let evidence = spawn_blocking_collect(move || {
+                        Ok(run_syscall_collect_poc(syscall_cfg)?)
+                    }).await?;
                     evidences.push(evidence);
                 }
                 "fs_stall" => {
@@ -224,7 +231,9 @@ impl ConditionTrigger {
                         requested_events: vec!["fs_stall_spike".into()],
                         nri_table: self.nri_table.clone(),
                     };
-                    let evidence = run_fs_stall_collect_poc(fs_stall_cfg)?;
+                    let evidence = spawn_blocking_collect(move || {
+                        Ok(run_fs_stall_collect_poc(fs_stall_cfg)?)
+                    }).await?;
                     evidences.push(evidence);
                 }
                 "cgroup_contention" => {
@@ -252,7 +261,9 @@ impl ConditionTrigger {
                         requested_events: vec!["cpu_throttle_high".into(), "memory_pressure_high".into()],
                         nri_table: self.nri_table.clone(),
                     };
-                    match run_cgroup_contention_collect_poc(&cgroup_cfg).await {
+                    match spawn_blocking_collect(move || {
+                        Ok(collect_from_base_path(&cgroup_cfg, std::path::Path::new("/sys/fs/cgroup"))?)
+                    }).await {
                         Ok(evidence) => evidences.push(evidence),
                         Err(e) => tracing::warn!("Failed to collect cgroup_contention: {:?}", e),
                     }
@@ -284,16 +295,20 @@ impl ConditionTrigger {
                 let engine = RuleEngine::new();
                 let diagnosis = engine.diagnose(&evidences);
 
-                // 发布结果
+                // 发布结果（同步写文件包入 spawn_blocking，避免阻塞 async 运行时）
                 let publisher = ResultPublisher::new("/tmp/podflow");
-                for evidence in &evidences {
-                    if let Err(e) = publisher.publish_evidence(evidence) {
-                        tracing::warn!("Failed to publish evidence: {:?}", e);
+                let evidences_for_publish = evidences.clone();
+                let diagnosis_for_publish = diagnosis.clone();
+                tokio::task::spawn_blocking(move || {
+                    for evidence in &evidences_for_publish {
+                        if let Err(e) = publisher.publish_evidence(evidence) {
+                            tracing::warn!("Failed to publish evidence: {:?}", e);
+                        }
                     }
-                }
-                if let Err(e) = publisher.publish_diagnosis(&diagnosis) {
-                    tracing::warn!("Failed to publish diagnosis: {:?}", e);
-                }
+                    if let Err(e) = publisher.publish_diagnosis(&diagnosis_for_publish) {
+                        tracing::warn!("Failed to publish diagnosis: {:?}", e);
+                    }
+                });
 
                 // 更新触发记录
                 {
@@ -374,6 +389,12 @@ impl std::error::Error for TriggerError {}
 impl From<PodflowError> for TriggerError {
     fn from(err: PodflowError) -> Self {
         TriggerError::CollectionFailed(err.to_string())
+    }
+}
+
+impl From<CollectionError> for TriggerError {
+    fn from(err: CollectionError) -> Self {
+        TriggerError::CollectionFailed(format!("{}: {}", err.code, err.message))
     }
 }
 
