@@ -95,8 +95,8 @@ fi
 if grep -q "pub async fn health" "$CLIENT_FILE"; then
     echo "  ✓ health() 方法存在"
 fi
-if grep -q "pub struct AutoFallbackCollector" "$CLIENT_FILE"; then
-    echo "  ✓ AutoFallbackCollector 结构体存在"
+if grep -q "pub struct CollectorRuntime" "$CLIENT_FILE"; then
+    echo "  ✓ CollectorRuntime 结构体存在"
 fi
 echo ""
 
@@ -123,7 +123,7 @@ echo ""
 echo "【测试6】测试开发模式回退（当前实际采集方式）..."
 echo "  当前架构状态:"
 echo "    - podflow-collector: 运行中（特权组件）"
-echo "    - podflow: 使用 AutoFallbackCollector"
+echo "    - podflow: 使用 CollectorRuntime"
 echo "    - 采集方式: 开发模式回退（直接 sudo bpftrace）"
 echo ""
 echo "  ⚠️ 注意: 当前客户端使用简化实现，直接执行 bpftrace"
@@ -181,7 +181,7 @@ echo "  2. 诊断引擎处理请求"
 echo "     └─> case_library.match_case()"
 echo ""
 echo "  3. 采集器模块执行（开发模式）"
-echo "     └─> AutoFallbackCollector.collect()"
+echo "     └─> CollectorRuntime.collect()"
 echo "         └─> 开发模式: sudo bpftrace <script>"
 echo ""
 echo "  4. 采集结果返回诊断引擎"
@@ -213,7 +213,7 @@ echo "3. 查看完整的架构文档:"
 echo "   cat $PODFLOW_DIR/docs/12_privilege_separation_arch.md"
 echo ""
 echo "4. 检查 collector_client 实现:"
-echo "   grep -A5 'impl AutoFallbackCollector' $PODFLOW_DIR/src/collector/collector_client.rs"
+echo "   grep -A5 'pub struct CollectorRuntime' $PODFLOW_DIR/src/collector/runtime.rs"
 echo ""
 echo "5. 实际 bpftrace 采集测试（开发模式）:"
 echo "   sudo bpftrace $PODFLOW_DIR/scripts/bpftrace/templates/network_latency.bt -c 'sleep 1'"

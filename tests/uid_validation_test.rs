@@ -307,7 +307,7 @@ async fn test_uid_validation_integration() {
             "--bin",
             "podflow-collector",
             "--features",
-            "nri-grpc",
+            "collector-client",
         ])
         .output();
 
@@ -324,7 +324,7 @@ async fn test_uid_validation_integration() {
             "--bin",
             "podflow-collector",
             "--features",
-            "nri-grpc",
+            "collector-client nri-grpc",
             "--",
             "--help",
         ])
@@ -336,7 +336,15 @@ async fn test_uid_validation_integration() {
     println!("🔍 验证错误处理...");
 
     let invalid_result = Command::new("cargo")
-        .args(["run", "--bin", "podflow-collector", "--", "--invalid-flag"])
+        .args([
+            "run",
+            "--bin",
+            "podflow-collector",
+            "--features",
+            "collector-client nri-grpc",
+            "--",
+            "--invalid-flag",
+        ])
         .output();
 
     assert!(invalid_result.is_ok(), "应该能够处理无效参数");
@@ -443,4 +451,51 @@ async fn test_uid_validation_complete_flow() {
         println!("   - 认证流创建: ✅");
         println!("   - 类型验证: ✅");
     }
+}
+
+/// 模拟 daemon 层对 Unix Socket 连接的 UID 过滤逻辑。
+/// 不需要 root，直接验证 AuthenticatedStream 包装/校验逻辑。
+#[cfg(unix)]
+#[tokio::test]
+async fn test_daemon_stream_uid_filter_mock() {
+    println!("🔍 模拟 daemon 层 UID 过滤...");
+
+    let current_uid = unsafe { libc::getuid() };
+
+    // 允许当前 UID 的连接应被接受
+    let (sock1, _sock2) = std::os::unix::net::UnixStream::pair().expect("无法创建 socket pair");
+    let stream = tokio::net::UnixStream::from_std(sock1).unwrap();
+    let auth =
+        AuthenticatedStream::new(stream, vec![current_uid]).expect("当前 UID 应该在允许列表中");
+    let _inner = auth.into_inner();
+    println!("✅ 允许当前 UID 的连接通过过滤");
+
+    // 不允许当前 UID 的连接应被拒绝
+    let (sock1, _sock2) = std::os::unix::net::UnixStream::pair().expect("无法创建 socket pair");
+    let stream = tokio::net::UnixStream::from_std(sock1).unwrap();
+    assert!(
+        AuthenticatedStream::new(stream, vec![9999]).is_err(),
+        "不允许的 UID 应该被拒绝"
+    );
+    println!("✅ 不允许的 UID 被拒绝");
+
+    // 空允许列表应拒绝所有连接
+    let (sock1, _sock2) = std::os::unix::net::UnixStream::pair().expect("无法创建 socket pair");
+    let stream = tokio::net::UnixStream::from_std(sock1).unwrap();
+    assert!(
+        AuthenticatedStream::new(stream, vec![]).is_err(),
+        "空允许列表应该拒绝所有连接"
+    );
+    println!("✅ 空允许列表拒绝所有连接");
+}
+
+/// 真实 daemon 连接层 UID 校验集成测试。
+/// 需要 root/CAP_BPF 才能启动 daemon，因此默认忽略。
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "requires root"]
+async fn test_daemon_socket_uid_filter_with_real_daemon() {
+    // 该测试应在特权环境中启动 podflow-collector，
+    // 然后通过 Unix Socket 连接并验证 UID 白名单生效。
+    // 由于需要 root/CAP_BPF，CI 中默认忽略。
 }

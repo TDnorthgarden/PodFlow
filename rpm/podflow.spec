@@ -63,6 +63,7 @@ Core features:
 Summary:        Privileged eBPF collector daemon for podflow
 Requires:       systemd
 Requires:       bpftrace
+Requires:       podflow
 
 %description -n podflow-collector
 Privileged eBPF collector daemon that runs as root with Linux capabilities
@@ -81,7 +82,7 @@ if [ ! -f proto/collector.proto ]; then
 fi
 
 %build
-cargo build --release --features nri-grpc
+cargo build --release --features nri-grpc,collector-client
 
 %install
 # ---- 创建目录结构 ----

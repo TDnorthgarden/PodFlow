@@ -140,10 +140,10 @@ if [ -f "$CLIENT_FILE" ]; then
         echo "  ✗ CollectorClient 结构体定义缺失"
     fi
     
-    if grep -q "AutoFallbackCollector" "$CLIENT_FILE"; then
-        echo "  ✓ 自动回退采集器已实现"
+    if grep -q "CollectorRuntime" "$PODFLOW_DIR/src/collector/runtime.rs" && grep -q "Auto" "$PODFLOW_DIR/src/collector/runtime.rs"; then
+        echo "  ✓ CollectorRuntime Auto 回退已实现"
     else
-        echo "  ✗ 自动回退采集器未实现"
+        echo "  ✗ CollectorRuntime Auto 回退未实现"
     fi
 else
     echo "  ✗ collector_client.rs 不存在"
@@ -153,23 +153,30 @@ echo ""
 
 # 测试6: 检查权限控制代码
 echo "【测试6】验证权限控制实现..."
-PERM_FILE="$PODFLOW_DIR/src/collector/permission.rs"
-if [ -f "$PERM_FILE" ]; then
-    echo "  ✓ permission.rs 存在"
-    
-    if grep -q "PrivilegeMode" "$PERM_FILE"; then
-        echo "  ✓ PrivilegeMode 枚举定义存在"
+RUNTIME_FILE="$PODFLOW_DIR/src/collector/runtime.rs"
+if [ -f "$RUNTIME_FILE" ]; then
+    echo "  ✓ runtime.rs 存在"
+
+    if grep -q "pub struct CollectorRuntime" "$RUNTIME_FILE"; then
+        echo "  ✓ CollectorRuntime 已定义"
     fi
-    
-    if grep -q "Bpfman" "$PERM_FILE"; then
-        echo "  ✓ Bpfman 模式支持"
-    fi
-    
-    if grep -q "PrivilegedProxy" "$PERM_FILE"; then
-        echo "  ✓ PrivilegedProxy 模式支持"
+
+    if grep -q "CollectorMode" "$RUNTIME_FILE"; then
+        echo "  ✓ 采集器工作模式已定义"
     fi
 else
-    echo "  ⚠️  permission.rs 不存在（可能已经集成到 client 中）"
+    echo "  ⚠️  runtime.rs 不存在"
+fi
+
+CLIENT_FILE="$PODFLOW_DIR/src/collector/collector_client.rs"
+if [ -f "$CLIENT_FILE" ]; then
+    echo "  ✓ collector_client.rs 存在"
+
+    if grep -q "CollectorClientWrapper" "$CLIENT_FILE"; then
+        echo "  ✓ CollectorClientWrapper 已定义"
+    fi
+else
+    echo "  ⚠️  collector_client.rs 不存在"
 fi
 echo ""
 
@@ -192,7 +199,7 @@ echo ""
 echo "特权分离架构组件:"
 echo "  ✓ podflow-collector (特权组件)"
 echo "  ✓ CollectorClient (非特权客户端)"
-echo "  ✓ AutoFallbackCollector (自动回退)"
+echo "  ✓ CollectorRuntime (统一采集运行时)"
 echo "  ✓ Unix Socket gRPC 通信"
 echo "  ✓ systemd 服务配置"
 echo ""

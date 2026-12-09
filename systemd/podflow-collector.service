@@ -9,7 +9,7 @@ User=root
 Group=root
 
 # 启动命令
-ExecStart=/usr/bin/podflow-collector /run/podflow/collector.sock
+ExecStart=/usr/bin/podflow-collector --socket /run/podflow/collector.sock --allowed-uids 0,1000 --socket-group podflow
 ExecReload=/bin/kill -HUP $MAINPID
 
 # 重启策略
