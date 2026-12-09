@@ -5,15 +5,17 @@
 //! - 批量事件提交
 //! - 实时指标获取
 
+use crate::collector::nri_mapping_v2::{
+    ContainerMapping, NriContainerInfo, NriEvent, NriPodEvent, PodInfo,
+};
+use crate::collector::nri_v3::NriV3;
 use axum::{
-    extract::{State, Json},
+    extract::{Json, State},
     routing::{get, post},
     Router,
 };
-use std::sync::Arc;
 use serde::{Deserialize, Serialize};
-use crate::collector::nri_v3::NriV3;
-use crate::collector::nri_mapping_v2::{PodInfo, ContainerMapping, NriEvent, NriPodEvent, NriContainerInfo};
+use std::sync::Arc;
 
 /// API 状态
 #[derive(Clone)]
@@ -92,16 +94,14 @@ pub fn router(state: Arc<NriV3ApiState>) -> Router {
 }
 
 /// 获取 V3 状态
-async fn get_v3_status(
-    State(state): State<Arc<NriV3ApiState>>,
-) -> Json<V3StatusResponse> {
+async fn get_v3_status(State(state): State<Arc<NriV3ApiState>>) -> Json<V3StatusResponse> {
     let table = state.nri_v3.table();
-    
+
     let pod_count = table.pod_map.len();
     let container_count = table.container_map.len();
     let cgroup_count = table.cgroup_map.len();
     let pid_count = table.pid_map.len();
-    
+
     Json(V3StatusResponse {
         version: "3.0.0-optimized".to_string(),
         features: vec![
@@ -123,16 +123,14 @@ async fn query_pod(
 ) -> Json<PodQueryResponse> {
     let start = std::time::Instant::now();
     let table = state.nri_v3.table();
-    
+
     let result = table.get_pod_details(&req.pod_uid);
-    
+
     let (found, pod, containers) = match result {
-        Some((info, containers)) => {
-            (true, Some(info), containers)
-        }
+        Some((info, containers)) => (true, Some(info), containers),
         None => (false, None, vec![]),
     };
-    
+
     Json(PodQueryResponse {
         found,
         pod,
@@ -149,7 +147,7 @@ async fn submit_batch_events(
     let mut submitted = 0;
     let mut failed = 0;
     let mut errors = vec![];
-    
+
     for event_req in req.events {
         let containers: Vec<NriContainerInfo> = event_req
             .containers
@@ -160,14 +158,14 @@ async fn submit_batch_events(
                 pids: c.pids,
             })
             .collect();
-        
+
         let event = NriEvent::AddOrUpdate(NriPodEvent {
             pod_uid: event_req.pod_uid,
             pod_name: event_req.pod_name,
             namespace: event_req.namespace,
             containers,
         });
-        
+
         match state.nri_v3.submit_event(event).await {
             Ok(_) => submitted += 1,
             Err(e) => {
@@ -176,7 +174,7 @@ async fn submit_batch_events(
             }
         }
     }
-    
+
     Json(BatchSubmitResponse {
         submitted,
         failed,

@@ -24,8 +24,26 @@ async fn wait_for<F: FnMut() -> bool>(mut f: F) {
 // 引入被测模块
 use podflow::api::nri::router as nri_router;
 use podflow::api::trigger::router as trigger_router;
-use podflow::collector::nri_mapping_v2::{NriMappingTableV2, NriPodEvent, NriContainerInfo, NriEvent};
+use podflow::api::trigger::TriggerState;
+use podflow::collector::nri_mapping_v2::{
+    NriContainerInfo, NriEvent, NriMappingTableV2, NriPodEvent,
+};
 use podflow::collector::nri_v3::{NriV3, NriV3Config};
+use podflow::diagnosis::rule_manager::RuleManager;
+use podflow::publisher::ResultPublisher;
+
+/// 构造测试用的 TriggerState
+fn create_trigger_state(nri_table: Arc<NriMappingTableV2>) -> TriggerState {
+    let temp_dir = std::env::temp_dir().join(format!("podflow_test_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&temp_dir).unwrap();
+    TriggerState {
+        nri_table,
+        rule_manager: Arc::new(RuleManager::new()),
+        ai_queue: None,
+        ai_adapter: None,
+        publisher: Arc::new(ResultPublisher::new(temp_dir.to_str().unwrap())),
+    }
+}
 
 /// 测试手动触发诊断端点
 /// 忽略原因：需要 root 权限和真实 bpftrace 工具，否则会挂起。
@@ -35,7 +53,7 @@ async fn test_trigger_endpoint() {
     // 创建共享的 NRI 映射表
     let nri_table = Arc::new(NriMappingTableV2::new());
     // 构建应用路由（传入 NRI 映射表、AI 队列和 AI 适配器）
-    let app = trigger_router(Arc::clone(&nri_table), None, None);
+    let app = trigger_router(create_trigger_state(Arc::clone(&nri_table)));
 
     // 构建触发请求
     let request_body = serde_json::json!({
@@ -75,7 +93,9 @@ async fn test_trigger_endpoint() {
     assert_eq!(response.status(), StatusCode::OK);
 
     // 解析响应体
-    let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
     let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
 
     // 验证响应结构
@@ -90,10 +110,14 @@ async fn test_trigger_endpoint() {
 #[tokio::test]
 async fn test_nri_webhook_add_event() {
     // 创建 NriV3 实例
-    let nri_v3 = Arc::new(NriV3::new(NriV3Config {
-        enable_persistence: false,
-        ..Default::default()
-    }).await.unwrap());
+    let nri_v3 = Arc::new(
+        NriV3::new(NriV3Config {
+            enable_persistence: false,
+            ..Default::default()
+        })
+        .await
+        .unwrap(),
+    );
     let app = nri_router(Arc::clone(&nri_v3));
 
     // 构建 NRI 事件请求
@@ -131,7 +155,9 @@ async fn test_nri_webhook_add_event() {
     assert_eq!(response.status(), StatusCode::OK);
 
     // 解析响应体
-    let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
     let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
 
     // 验证响应结构
@@ -149,10 +175,14 @@ async fn test_nri_webhook_add_event() {
 #[tokio::test]
 async fn test_nri_webhook_delete_event() {
     // 创建 NriV3 实例（用于路由）
-    let nri_v3 = Arc::new(NriV3::new(NriV3Config {
-        enable_persistence: false,
-        ..Default::default()
-    }).await.unwrap());
+    let nri_v3 = Arc::new(
+        NriV3::new(NriV3Config {
+            enable_persistence: false,
+            ..Default::default()
+        })
+        .await
+        .unwrap(),
+    );
     let nri_table = nri_v3.table();
 
     // 先添加一个 Pod
@@ -160,16 +190,16 @@ async fn test_nri_webhook_delete_event() {
         pod_uid: "pod-to-delete".to_string(),
         pod_name: "delete-me".to_string(),
         namespace: "default".to_string(),
-        containers: vec![
-            NriContainerInfo {
-                container_id: "container-del".to_string(),
-                cgroup_ids: vec!["cgroup-del".to_string()],
-                pids: vec![2001],
-            },
-        ],
+        containers: vec![NriContainerInfo {
+            container_id: "container-del".to_string(),
+            cgroup_ids: vec!["cgroup-del".to_string()],
+            pids: vec![2001],
+        }],
     };
-    nri_table.update_from_nri(NriEvent::AddOrUpdate(add_event)).unwrap();
-    
+    nri_table
+        .update_from_nri(NriEvent::AddOrUpdate(add_event))
+        .unwrap();
+
     assert_eq!(nri_table.pod_count(), 1);
 
     // 然后删除它
@@ -204,10 +234,14 @@ async fn test_nri_webhook_delete_event() {
 /// 测试 NRI Webhook 端点 - 未知事件类型
 #[tokio::test]
 async fn test_nri_webhook_unknown_event() {
-    let nri_v3 = Arc::new(NriV3::new(NriV3Config {
-        enable_persistence: false,
-        ..Default::default()
-    }).await.unwrap());
+    let nri_v3 = Arc::new(
+        NriV3::new(NriV3Config {
+            enable_persistence: false,
+            ..Default::default()
+        })
+        .await
+        .unwrap(),
+    );
     let app = nri_router(nri_v3);
 
     let request_body = serde_json::json!({
@@ -228,11 +262,16 @@ async fn test_nri_webhook_unknown_event() {
     let response = app.oneshot(request).await.unwrap();
     assert_eq!(response.status(), StatusCode::OK);
 
-    let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
     let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
 
     assert_eq!(json["status"], "error");
-    assert!(json["message"].as_str().unwrap().contains("Unknown event type"));
+    assert!(json["message"]
+        .as_str()
+        .unwrap()
+        .contains("Unknown event type"));
 }
 
 /// 测试完整链路：NRI 事件 -> 归属查询 -> 触发诊断
@@ -241,10 +280,14 @@ async fn test_nri_webhook_unknown_event() {
 #[ignore = "requires root/bpftrace"]
 async fn test_full_pipeline_nri_to_diagnosis() {
     // 步骤 1: 通过 NRI Webhook 添加 Pod 信息
-    let nri_v3 = Arc::new(NriV3::new(NriV3Config {
-        enable_persistence: false,
-        ..Default::default()
-    }).await.unwrap());
+    let nri_v3 = Arc::new(
+        NriV3::new(NriV3Config {
+            enable_persistence: false,
+            ..Default::default()
+        })
+        .await
+        .unwrap(),
+    );
     let nri_app = nri_router(Arc::clone(&nri_v3));
 
     let nri_request = serde_json::json!({
@@ -278,7 +321,7 @@ async fn test_full_pipeline_nri_to_diagnosis() {
 
     // 步骤 2: 触发诊断（使用相同的 cgroup_id）
     // 使用 NriV3 的映射表，确保诊断能访问到之前添加的 Pod 信息
-    let trigger_app = trigger_router(nri_v3.table(), None, None);
+    let trigger_app = trigger_router(create_trigger_state(nri_v3.table()));
     let trigger_request = serde_json::json!({
         "trigger_type": "manual",
         "target": {
@@ -308,13 +351,15 @@ async fn test_full_pipeline_nri_to_diagnosis() {
     assert_eq!(response.status(), StatusCode::OK);
 
     // 解析诊断响应
-    let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
     let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
 
     // 验证诊断结果结构
     assert!(json.get("task_id").is_some());
     assert!(json.get("diagnosis_preview").is_some());
-    
+
     let diagnosis = &json["diagnosis_preview"];
     assert!(diagnosis.get("conclusions").is_some());
     assert!(diagnosis.get("evidence_refs").is_some());
@@ -324,58 +369,58 @@ async fn test_full_pipeline_nri_to_diagnosis() {
 #[tokio::test]
 async fn test_nri_mapping_query() {
     let nri_table = Arc::new(NriMappingTableV2::new());
-    
+
     // 添加多个 Pod
     let pod1 = NriPodEvent {
         pod_uid: "pod-001".to_string(),
         pod_name: "web-server".to_string(),
         namespace: "production".to_string(),
-        containers: vec![
-            NriContainerInfo {
-                container_id: "ctr-web".to_string(),
-                cgroup_ids: vec!["/kubepods/pod-001/ctr-web".to_string()],
-                pids: vec![1001, 1002],
-            },
-        ],
+        containers: vec![NriContainerInfo {
+            container_id: "ctr-web".to_string(),
+            cgroup_ids: vec!["/kubepods/pod-001/ctr-web".to_string()],
+            pids: vec![1001, 1002],
+        }],
     };
-    
+
     let pod2 = NriPodEvent {
         pod_uid: "pod-002".to_string(),
         pod_name: "db-server".to_string(),
         namespace: "production".to_string(),
-        containers: vec![
-            NriContainerInfo {
-                container_id: "ctr-db".to_string(),
-                cgroup_ids: vec!["/kubepods/pod-002/ctr-db".to_string()],
-                pids: vec![2001, 2002],
-            },
-        ],
+        containers: vec![NriContainerInfo {
+            container_id: "ctr-db".to_string(),
+            cgroup_ids: vec!["/kubepods/pod-002/ctr-db".to_string()],
+            pids: vec![2001, 2002],
+        }],
     };
-    
-    nri_table.update_from_nri(NriEvent::AddOrUpdate(pod1)).unwrap();
-    nri_table.update_from_nri(NriEvent::AddOrUpdate(pod2)).unwrap();
-    
+
+    nri_table
+        .update_from_nri(NriEvent::AddOrUpdate(pod1))
+        .unwrap();
+    nri_table
+        .update_from_nri(NriEvent::AddOrUpdate(pod2))
+        .unwrap();
+
     // 验证列表查询
     let all_pods = nri_table.list_all_pods();
     assert_eq!(all_pods.len(), 2);
-    
+
     // 验证通过 UID 查询
     let (pod, containers) = nri_table.get_pod_details("pod-001").unwrap();
     assert_eq!(pod.pod_name, "web-server");
     assert_eq!(containers.len(), 1);
-    
+
     // 验证通过 cgroup 归属查询
-    let info = nri_table.resolve_attribution(
-        None,
-        Some("/kubepods/pod-002/ctr-db"),
-        None,
-    ).unwrap();
+    let info = nri_table
+        .resolve_attribution(None, Some("/kubepods/pod-002/ctr-db"), None)
+        .unwrap();
     assert_eq!(info.pod_uid, Some("pod-002".to_string()));
-    
+
     // 验证通过 PID 归属查询
-    let info_by_pid = nri_table.resolve_attribution(None, None, Some(1001)).unwrap();
+    let info_by_pid = nri_table
+        .resolve_attribution(None, None, Some(1001))
+        .unwrap();
     assert_eq!(info_by_pid.pod_uid, Some("pod-001".to_string()));
-    
+
     // 验证统计
     assert_eq!(nri_table.pod_count(), 2);
     assert_eq!(nri_table.container_count(), 2);
@@ -395,19 +440,19 @@ async fn test_nri_mapping_in_diagnosis() {
         pod_uid: "diagnosis-test-pod".to_string(),
         pod_name: "test-app".to_string(),
         namespace: "default".to_string(),
-        containers: vec![
-            NriContainerInfo {
-                container_id: "test-container".to_string(),
-                cgroup_ids: vec!["test-cgroup-123".to_string()],
-                pids: vec![1234],
-            },
-        ],
+        containers: vec![NriContainerInfo {
+            container_id: "test-container".to_string(),
+            cgroup_ids: vec!["test-cgroup-123".to_string()],
+            pids: vec![1234],
+        }],
     };
-    nri_table.update_from_nri(NriEvent::AddOrUpdate(pod)).unwrap();
-    
+    nri_table
+        .update_from_nri(NriEvent::AddOrUpdate(pod))
+        .unwrap();
+
     // 使用相同的 nri_table 创建触发路由
-    let trigger_app = trigger_router(Arc::clone(&nri_table), None, None);
-    
+    let trigger_app = trigger_router(create_trigger_state(Arc::clone(&nri_table)));
+
     // 触发诊断请求，引用已存在的 cgroup
     let request_body = serde_json::json!({
         "trigger_type": "manual",
@@ -426,25 +471,107 @@ async fn test_nri_mapping_in_diagnosis() {
         },
         "idempotency_key": "nri-diagnosis-test-001"
     });
-    
+
     let request = Request::builder()
         .method("POST")
         .uri("/v1/diagnostics:trigger")
         .header("Content-Type", "application/json")
         .body(Body::from(request_body.to_string()))
         .unwrap();
-    
+
     let response = trigger_app.oneshot(request).await.unwrap();
     assert_eq!(response.status(), StatusCode::OK);
-    
-    let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
     let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
-    
+
     // 验证响应
     assert!(json.get("task_id").is_some());
     assert_eq!(json["status"], "done");
-    
+
     // 验证诊断预览包含证据引用
     let preview = &json["diagnosis_preview"];
     assert!(preview.get("evidence_refs").is_some());
+}
+
+/// 测试通过 RuleManager 动态添加/删除规则后，诊断引擎能即时生效。
+/// 该测试不依赖 root/bpftrace，仅使用合成 Evidence 验证规则闭环。
+#[tokio::test]
+async fn test_dynamic_rule_affects_diagnosis() {
+    use podflow::diagnosis::rule_manager::{DynamicRuleDef, RuleManager};
+    use podflow::types::evidence::{Attribution, CollectionMeta, Evidence, Scope, TimeWindow};
+    use std::collections::HashMap;
+
+    let rule_manager = Arc::new(RuleManager::new_empty());
+
+    // 合成一条命中自定义规则的证据
+    let mut metric_summary = HashMap::new();
+    metric_summary.insert("custom_metric".to_string(), 150.0);
+
+    let evidence = Evidence {
+        schema_version: "evidence.v0.2".to_string(),
+        task_id: "rule-closed-loop".to_string(),
+        evidence_id: "ev-001".to_string(),
+        evidence_type: "custom_type".to_string(),
+        collection: CollectionMeta {
+            collection_id: "col-001".to_string(),
+            collection_status: "ok".to_string(),
+            probe_id: String::new(),
+            errors: vec![],
+        },
+        time_window: TimeWindow {
+            start_time_ms: 1700000000000_i64,
+            end_time_ms: 1700000050000_i64,
+            collection_interval_ms: None,
+        },
+        scope: Scope::default(),
+        selection: None,
+        metric_summary,
+        events_topology: vec![],
+        top_calls: None,
+        attribution: Attribution::default(),
+    };
+
+    // 添加规则：custom_metric > 100 即触发
+    let rule = DynamicRuleDef {
+        rule_id: "custom-high".to_string(),
+        name: "Custom metric high".to_string(),
+        evidence_type: "custom_type".to_string(),
+        metric_name: "custom_metric".to_string(),
+        threshold: 100.0,
+        operator: ">".to_string(),
+        conclusion_title: "Custom metric is too high".to_string(),
+        severity: 7,
+        description: "Test dynamic rule".to_string(),
+        enabled: true,
+        created_at: None,
+        updated_at: None,
+    };
+
+    rule_manager.add_rule(rule).await.unwrap();
+
+    // 规则生效后，诊断应产生目标结论
+    let conclusions_with_rule = {
+        let engine_arc = rule_manager.get_engine();
+        let engine = engine_arc.read().await;
+        engine.diagnose(std::slice::from_ref(&evidence)).conclusions
+    };
+    assert!(conclusions_with_rule
+        .iter()
+        .any(|c| c.title == "Custom metric is too high"));
+
+    // 删除规则
+    rule_manager.remove_rule("custom-high").await.unwrap();
+
+    // 规则删除后，同一证据不再产生该结论
+    let conclusions_without_rule = {
+        let engine_arc = rule_manager.get_engine();
+        let engine = engine_arc.read().await;
+        engine.diagnose(std::slice::from_ref(&evidence)).conclusions
+    };
+    assert!(!conclusions_without_rule
+        .iter()
+        .any(|c| c.title == "Custom metric is too high"));
 }

@@ -17,7 +17,7 @@ pub use real_ai_integration::{
     OpenAiServiceClient, RetryPolicy,
 };
 
-use crate::types::diagnosis::{DiagnosisResult, Recommendation, AiStatus};
+use crate::types::diagnosis::{AiStatus, DiagnosisResult, Recommendation};
 use crate::types::evidence::Evidence;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -188,7 +188,7 @@ struct ChatCompletionResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     choices: Option<Vec<ChatCompletionChoice>>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    output: Option<String>,  // 本地模型可能直接返回 output
+    output: Option<String>, // 本地模型可能直接返回 output
     #[serde(skip_serializing_if = "Option::is_none")]
     content: Option<String>, // 本地模型可能直接返回 content
     #[allow(dead_code)]
@@ -256,7 +256,10 @@ impl AiAdapter {
     }
 
     /// 创建带证据检查配置的 AI 适配器
-    pub fn with_evidence_check(config: AiAdapterConfig, evidence_check: EvidenceCheckConfig) -> Self {
+    pub fn with_evidence_check(
+        config: AiAdapterConfig,
+        evidence_check: EvidenceCheckConfig,
+    ) -> Self {
         Self {
             config,
             evidence_check_config: evidence_check,
@@ -279,7 +282,9 @@ impl AiAdapter {
 
         // 2. 证据条数不足
         if evidences.len() < self.evidence_check_config.min_evidence_count {
-            return EvidenceSufficiency::Insufficient(InsufficientReason::InsufficientEvidenceCount);
+            return EvidenceSufficiency::Insufficient(
+                InsufficientReason::InsufficientEvidenceCount,
+            );
         }
 
         // 3. 检查是否有有效指标或事件（排除全空证据）
@@ -294,9 +299,11 @@ impl AiAdapter {
         }
 
         // 4. 检查有意义的指标数量（绝对值过小的指标不具备分析价值）
-        let significant_metric_count: usize = evidences.iter()
+        let significant_metric_count: usize = evidences
+            .iter()
             .map(|e| {
-                e.metric_summary.values()
+                e.metric_summary
+                    .values()
                     .filter(|v| v.abs() >= self.evidence_check_config.metric_significance_threshold)
                     .count()
             })
@@ -311,10 +318,14 @@ impl AiAdapter {
         }
 
         // 6. 所有结论置信度都足够高，无需 AI 增强
-        let all_high_confidence = diagnosis.conclusions.iter()
+        let all_high_confidence = diagnosis
+            .conclusions
+            .iter()
             .all(|c| c.confidence >= self.evidence_check_config.confidence_threshold);
         if all_high_confidence {
-            return EvidenceSufficiency::Insufficient(InsufficientReason::HighConfidenceConclusions);
+            return EvidenceSufficiency::Insufficient(
+                InsufficientReason::HighConfidenceConclusions,
+            );
         }
 
         EvidenceSufficiency::Sufficient
@@ -323,31 +334,42 @@ impl AiAdapter {
     /// 对证据做摘要，避免全量序列化导致 token 过长
     ///
     /// 当证据数量超过阈值时，只保留关键指标和 Top-N 事件
-    pub fn summarize_evidences(&self, evidences: &[Evidence], max_evidences: usize, max_events_per_evidence: usize) -> Vec<Evidence> {
+    pub fn summarize_evidences(
+        &self,
+        evidences: &[Evidence],
+        max_evidences: usize,
+        max_events_per_evidence: usize,
+    ) -> Vec<Evidence> {
         if evidences.len() <= max_evidences {
             // 数量未超限，但仍需裁剪每个证据的事件数
-            return evidences.iter().map(|e| {
-                let mut summarized = e.clone();
-                if summarized.events_topology.len() > max_events_per_evidence {
-                    summarized.events_topology.truncate(max_events_per_evidence);
-                }
-                summarized
-            }).collect();
+            return evidences
+                .iter()
+                .map(|e| {
+                    let mut summarized = e.clone();
+                    if summarized.events_topology.len() > max_events_per_evidence {
+                        summarized.events_topology.truncate(max_events_per_evidence);
+                    }
+                    summarized
+                })
+                .collect();
         }
 
         // 超限时：优先保留有有效指标的证据，其次按事件数量排序
-        let mut indexed: Vec<(usize, usize, usize)> = evidences.iter().enumerate().map(|(i, e)| {
-            let metric_count = e.metric_summary.values().filter(|v| **v != 0.0).count();
-            let event_count = e.events_topology.len();
-            (i, metric_count, event_count)
-        }).collect();
+        let mut indexed: Vec<(usize, usize, usize)> = evidences
+            .iter()
+            .enumerate()
+            .map(|(i, e)| {
+                let metric_count = e.metric_summary.values().filter(|v| **v != 0.0).count();
+                let event_count = e.events_topology.len();
+                (i, metric_count, event_count)
+            })
+            .collect();
 
         // 按有效指标数降序，再按事件数降序
-        indexed.sort_by(|a, b| {
-            b.1.cmp(&a.1).then_with(|| b.2.cmp(&a.2))
-        });
+        indexed.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.2.cmp(&a.2)));
 
-        indexed.into_iter()
+        indexed
+            .into_iter()
             .take(max_evidences)
             .map(|(i, _, _)| {
                 let mut e = evidences[i].clone();
@@ -445,7 +467,9 @@ impl AiAdapter {
             task_id: diagnosis.task_id.clone(),
             schema_version: "ai.v0.1".to_string(),
             evidence_types,
-            target_pod: diagnosis.evidence_refs.first()
+            target_pod: diagnosis
+                .evidence_refs
+                .first()
                 .and_then(|r| r.scope_key.clone()),
             time_window_ms,
         };
@@ -489,24 +513,21 @@ impl AiAdapter {
 
     /// 构建用户提示词
     fn build_user_prompt(&self, diagnosis: &DiagnosisResult, evidences: &[Evidence]) -> String {
-        let mut prompt = format!(
-            "## 诊断任务\n\n任务 ID: {}\n",
-            diagnosis.task_id
-        );
+        let mut prompt = format!("## 诊断任务\n\n任务 ID: {}\n", diagnosis.task_id);
 
         // 添加证据概览
         prompt.push_str("\n### 采集的证据\n\n");
         for evidence in evidences {
             prompt.push_str(&format!(
                 "- **{}** (scope: {})\n",
-                evidence.evidence_type,
-                evidence.scope.scope_key
+                evidence.evidence_type, evidence.scope.scope_key
             ));
-            
+
             // 关键指标
             if !evidence.metric_summary.is_empty() {
                 prompt.push_str("  - 指标: ");
-                let metrics: Vec<String> = evidence.metric_summary
+                let metrics: Vec<String> = evidence
+                    .metric_summary
                     .iter()
                     .map(|(k, v)| format!("{}={:.2}", k, v))
                     .collect();
@@ -517,7 +538,8 @@ impl AiAdapter {
             // 事件
             if !evidence.events_topology.is_empty() {
                 prompt.push_str("  - 事件: ");
-                let events: Vec<String> = evidence.events_topology
+                let events: Vec<String> = evidence
+                    .events_topology
                     .iter()
                     .map(|e| format!("{}(severity={})", e.event_type, e.severity.unwrap_or(0)))
                     .collect();
@@ -556,9 +578,9 @@ impl AiAdapter {
     }
 
     /// 调用 AI 服务（OpenAI 格式兼容）
-    /// 
+    ///
     /// 支持 OpenAI API 格式及兼容的 LLM 服务（如 vLLM、LocalAI 等）
-    /// 
+    ///
     /// 注意：本地模型（如 llama.cpp、text-generation-inference）
     /// 通常不需要 API key，此时 api_key 应为 None
     pub async fn call_ai(&self, input: &AiInput) -> Result<AiOutput, AiError> {
@@ -581,23 +603,21 @@ impl AiAdapter {
             .post(&self.config.endpoint)
             .header("Content-Type", "application/json")
             .json(&request_body);
-        
+
         // 如果配置了 API key，添加认证头
         if let Some(ref api_key) = self.config.api_key {
-            request_builder = request_builder.header("Authorization", format!("Bearer {}", api_key));
+            request_builder =
+                request_builder.header("Authorization", format!("Bearer {}", api_key));
         }
 
         // 发送请求
-        let response = request_builder
-            .send()
-            .await
-            .map_err(|e| {
-                if e.is_timeout() {
-                    AiError::Timeout
-                } else {
-                    AiError::HttpError(format!("Request failed: {}", e))
-                }
-            })?;
+        let response = request_builder.send().await.map_err(|e| {
+            if e.is_timeout() {
+                AiError::Timeout
+            } else {
+                AiError::HttpError(format!("Request failed: {}", e))
+            }
+        })?;
 
         // 检查响应状态
         let status = response.status();
@@ -617,14 +637,14 @@ impl AiAdapter {
 
         // 提取 AI 回复内容（支持多种响应格式）
         let content = chat_response
-            .output  // 本地模型格式：直接返回 output
-            .or(chat_response.content)  // 或者 content 字段
+            .output // 本地模型格式：直接返回 output
+            .or(chat_response.content) // 或者 content 字段
             .or_else(|| {
                 // OpenAI 格式：从 choices[0].message.content 提取
                 chat_response.choices.as_ref().and_then(|choices| {
-                    choices.first().and_then(|c| {
-                        c.message.as_ref().and_then(|m| m.content.clone())
-                    })
+                    choices
+                        .first()
+                        .and_then(|c| c.message.as_ref().and_then(|m| m.content.clone()))
                 })
             })
             .ok_or_else(|| AiError::InvalidResponse("Empty response from AI".to_string()))?;
@@ -642,9 +662,13 @@ impl AiAdapter {
     }
 
     /// 增强诊断结果（合并 AI 建议）
-    /// 
+    ///
     /// 将 AI 输出合并到原始诊断结果中
-    pub fn enhance_diagnosis(&self, original: &DiagnosisResult, ai_output: &AiOutput) -> DiagnosisResult {
+    pub fn enhance_diagnosis(
+        &self,
+        original: &DiagnosisResult,
+        ai_output: &AiOutput,
+    ) -> DiagnosisResult {
         let mut enhanced = original.clone();
 
         // 更新每个结论，添加 AI 解释
@@ -654,7 +678,7 @@ impl AiAdapter {
                 "ai_explanation": ai_output.explanation,
                 "ai_confidence": ai_output.ai_confidence,
             });
-            
+
             if let Some(existing) = &conclusion.details {
                 // 合并现有详情和 AI 解释
                 let mut merged = existing.clone();
@@ -688,7 +712,11 @@ impl AiAdapter {
     ///
     /// 完整的 AI 增强流程：
     /// 1. 证据充分性检查 -> 2. 构建输入 -> 3. 调用 AI -> 4. 合并结果 -> 5. 返回增强结果
-    pub async fn process(&self, diagnosis: &DiagnosisResult, evidences: &[Evidence]) -> AiEnhancedDiagnosis {
+    pub async fn process(
+        &self,
+        diagnosis: &DiagnosisResult,
+        evidences: &[Evidence],
+    ) -> AiEnhancedDiagnosis {
         let start = chrono::Utc::now().timestamp_millis();
 
         // 证据充分性门控：证据不足时直接降级，不浪费 AI 资源
@@ -697,7 +725,8 @@ impl AiAdapter {
             EvidenceSufficiency::Insufficient(ref reason) => {
                 tracing::info!(
                     "[AI] Skipping AI enhancement for task {}: evidence insufficient ({:?})",
-                    diagnosis.task_id, reason
+                    diagnosis.task_id,
+                    reason
                 );
                 let processing_ms = chrono::Utc::now().timestamp_millis() - start;
                 return AiEnhancedDiagnosis {
@@ -769,8 +798,14 @@ impl AiAdapter {
                 for conclusion in &mut fallback.conclusions {
                     if let Some(ref mut details) = conclusion.details {
                         if let Some(obj) = details.as_object_mut() {
-                            obj.insert("requires_manual_review".to_string(), serde_json::json!(true));
-                            obj.insert("review_reason".to_string(), serde_json::json!("AI enhancement unavailable"));
+                            obj.insert(
+                                "requires_manual_review".to_string(),
+                                serde_json::json!(true),
+                            );
+                            obj.insert(
+                                "review_reason".to_string(),
+                                serde_json::json!("AI enhancement unavailable"),
+                            );
                         }
                     } else {
                         conclusion.details = Some(serde_json::json!({
@@ -783,7 +818,9 @@ impl AiAdapter {
                 fallback.ai = Some(crate::types::diagnosis::AiInfo {
                     enabled: true,
                     status: crate::types::diagnosis::AiStatus::Failed,
-                    summary: Some("AI enhancement unavailable, marked for manual review".to_string()),
+                    summary: Some(
+                        "AI enhancement unavailable, marked for manual review".to_string(),
+                    ),
                     version: None,
                     submitted_at_ms: None,
                     completed_at_ms: None,
@@ -825,8 +862,8 @@ impl std::error::Error for AiError {}
 mod tests {
     use super::*;
     use crate::types::diagnosis::Conclusion;
-    use crate::types::evidence::{PodInfo, TimeWindow, Scope, Attribution, CollectionMeta};
     use crate::types::diagnosis::EvidenceStrength;
+    use crate::types::evidence::{Attribution, CollectionMeta, PodInfo, Scope, TimeWindow};
 
     fn create_test_evidence() -> Evidence {
         Evidence {

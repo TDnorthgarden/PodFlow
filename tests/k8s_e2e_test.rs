@@ -11,21 +11,39 @@
 //! k8s_openapi 和 kube 等 crate 不在默认依赖中。
 //! 启用方式: cargo test --features k8s-integration
 #![cfg(feature = "k8s-integration")]
+// K8s E2E harness keeps helper types/fields for future real-cluster scenarios.
+#![allow(dead_code, private_interfaces, clippy::new_without_default)]
 
+use k8s_openapi::api::core::v1::Pod;
+use kube::api::{Api, PostParams};
+use kube::Client;
+use serde_json::json;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::time::sleep;
-use k8s_openapi::api::core::v1::{Pod, Container, PodStatus, ContainerStatus};
-use kube::api::{Api, ListParams, PostParams};
-use kube::Client;
-use serde_json::json;
 use tower::util::ServiceExt;
 
 // 引入被测模块
-use podflow::collector::nri_mapping_v2::NriMappingTableV2;
-use podflow::collector::nri_mapping_v2::{NriPodEvent, NriContainerInfo, NriEvent};
 use podflow::api::trigger::router as trigger_router;
+use podflow::api::trigger::TriggerState;
+use podflow::collector::nri_mapping_v2::NriMappingTableV2;
+use podflow::collector::nri_mapping_v2::{NriContainerInfo, NriEvent, NriPodEvent};
+use podflow::diagnosis::rule_manager::RuleManager;
+use podflow::publisher::ResultPublisher;
 use podflow::types::diagnosis::DiagnosisResult;
+
+/// 构造测试用的 TriggerState
+fn create_trigger_state(nri_table: Arc<NriMappingTableV2>) -> TriggerState {
+    let temp_dir = std::env::temp_dir().join(format!("podflow_k8s_test_{}", uuid::Uuid::new_v4()));
+    let _ = std::fs::create_dir_all(&temp_dir);
+    TriggerState {
+        nri_table,
+        rule_manager: Arc::new(RuleManager::new()),
+        ai_queue: None,
+        ai_adapter: None,
+        publisher: Arc::new(ResultPublisher::new(temp_dir.to_str().unwrap())),
+    }
+}
 
 /// K8s E2E 测试配置
 #[derive(Debug, Clone)]
@@ -76,7 +94,8 @@ impl K8sE2ETestSuite {
     /// 设置测试环境
     async fn setup_test_environment(&self) -> Result<(), Box<dyn std::error::Error>> {
         // 创建测试命名空间
-        let namespace_api: Api<k8s_openapi::api::core::v1::Namespace> = Api::all(self.client.clone());
+        let namespace_api: Api<k8s_openapi::api::core::v1::Namespace> =
+            Api::all(self.client.clone());
 
         let namespace = serde_json::json!({
             "apiVersion": "v1",
@@ -90,7 +109,10 @@ impl K8sE2ETestSuite {
             }
         });
 
-        match namespace_api.create(&PostParams::default(), &serde_json::from_value(namespace)?).await {
+        match namespace_api
+            .create(&PostParams::default(), &serde_json::from_value(namespace)?)
+            .await
+        {
             Ok(_) => println!("✅ 创建测试命名空间: {}", self.config.namespace),
             Err(kube::Error::Api(ae)) if ae.code == 409 => {
                 println!("ℹ️  测试命名空间已存在: {}", self.config.namespace);
@@ -146,7 +168,9 @@ impl K8sE2ETestSuite {
                 }
             });
 
-            pod_api.create(&PostParams::default(), &serde_json::from_value(pod)?).await?;
+            pod_api
+                .create(&PostParams::default(), &serde_json::from_value(pod)?)
+                .await?;
             println!("✅ 创建测试 Pod: {}", pod_name);
             pod_names.push(pod_name);
         }
@@ -155,7 +179,10 @@ impl K8sE2ETestSuite {
     }
 
     /// 等待 Pod 就绪
-    async fn wait_for_pods_ready(&self, pod_names: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    async fn wait_for_pods_ready(
+        &self,
+        pod_names: &[String],
+    ) -> Result<(), Box<dyn std::error::Error>> {
         let pod_api: Api<Pod> = Api::namespaced(self.client.clone(), &self.config.namespace);
 
         for pod_name in pod_names {
@@ -169,7 +196,8 @@ impl K8sE2ETestSuite {
                     if let Some(status) = &pod.status {
                         if let Some(phase) = &status.phase {
                             if phase == "Running" {
-                                let all_ready = status.container_statuses
+                                let all_ready = status
+                                    .container_statuses
                                     .as_ref()
                                     .map(|statuses| statuses.iter().all(|s| s.ready))
                                     .unwrap_or(false);
@@ -196,7 +224,10 @@ impl K8sE2ETestSuite {
     }
 
     /// 模拟 NRI 事件更新
-    async fn simulate_nri_events(&self, pod_names: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    async fn simulate_nri_events(
+        &self,
+        pod_names: &[String],
+    ) -> Result<(), Box<dyn std::error::Error>> {
         let pod_api: Api<Pod> = Api::namespaced(self.client.clone(), &self.config.namespace);
 
         for pod_name in pod_names {
@@ -204,10 +235,11 @@ impl K8sE2ETestSuite {
                 if let (Some(uid), Some(name), Some(status)) = (
                     pod.metadata.uid.as_ref(),
                     pod.metadata.name.as_ref(),
-                    pod.status.as_ref()
+                    pod.status.as_ref(),
                 ) {
                     // 提取容器信息
-                    let containers: Vec<NriContainerInfo> = status.container_statuses
+                    let containers: Vec<NriContainerInfo> = status
+                        .container_statuses
                         .as_ref()
                         .unwrap_or(&vec![])
                         .iter()
@@ -232,7 +264,8 @@ impl K8sE2ETestSuite {
                         };
 
                         // 更新 NRI 映射表
-                        self.nri_table.update_from_nri(NriEvent::AddOrUpdate(pod_event))?;
+                        self.nri_table
+                            .update_from_nri(NriEvent::AddOrUpdate(pod_event))?;
                         println!("✅ 更新 NRI 映射: {} ({})", name, uid);
                     }
                 }
@@ -243,9 +276,12 @@ impl K8sE2ETestSuite {
     }
 
     /// 执行端到端诊断测试
-    async fn run_e2e_diagnosis(&self, pod_names: &[String]) -> Result<Vec<DiagnosisResult>, Box<dyn std::error::Error>> {
+    async fn run_e2e_diagnosis(
+        &self,
+        pod_names: &[String],
+    ) -> Result<Vec<DiagnosisResult>, Box<dyn std::error::Error>> {
         let mut results = Vec::new();
-        let app = trigger_router(Arc::clone(&self.nri_table), None, None);
+        let app = trigger_router(create_trigger_state(Arc::clone(&self.nri_table)));
 
         for pod_name in pod_names {
             println!("🔍 执行诊断测试: {}", pod_name);
@@ -333,7 +369,10 @@ impl K8sE2ETestSuite {
     }
 
     /// 测试 Pod 删除和清理
-    async fn test_pod_deletion(&self, pod_names: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    async fn test_pod_deletion(
+        &self,
+        pod_names: &[String],
+    ) -> Result<(), Box<dyn std::error::Error>> {
         let pod_api: Api<Pod> = Api::namespaced(self.client.clone(), &self.config.namespace);
 
         for pod_name in pod_names {
@@ -361,8 +400,13 @@ impl K8sE2ETestSuite {
             }
 
             // 模拟 NRI 删除事件
-            if let Some(pod_uid) = self.nri_table.get_pod_uid_by_name(pod_name, &self.config.namespace) {
-                self.nri_table.update_from_nri(NriEvent::Delete { pod_uid: pod_uid.clone() })?;
+            if let Some(pod_uid) = self
+                .nri_table
+                .get_pod_uid_by_name(pod_name, &self.config.namespace)
+            {
+                self.nri_table.update_from_nri(NriEvent::Delete {
+                    pod_uid: pod_uid.clone(),
+                })?;
                 println!("✅ 从 NRI 映射表移除: {} ({})", pod_name, pod_uid);
             }
         }
@@ -375,9 +419,13 @@ impl K8sE2ETestSuite {
         println!("🧹 清理测试环境...");
 
         // 删除测试命名空间
-        let namespace_api: Api<k8s_openapi::api::core::v1::Namespace> = Api::all(self.client.clone());
+        let namespace_api: Api<k8s_openapi::api::core::v1::Namespace> =
+            Api::all(self.client.clone());
 
-        match namespace_api.delete(&self.config.namespace, &Default::default()).await {
+        match namespace_api
+            .delete(&self.config.namespace, &Default::default())
+            .await
+        {
             Ok(_) => println!("✅ 删除测试命名空间: {}", self.config.namespace),
             Err(kube::Error::Api(ae)) if ae.code == 404 => {
                 println!("ℹ️  测试命名空间不存在: {}", self.config.namespace);
@@ -441,10 +489,15 @@ mod k8s_e2e_tests {
         };
 
         // 创建测试套件
-        let test_suite = K8sE2ETestSuite::new(config).await.expect("Failed to create K8s test suite");
+        let test_suite = K8sE2ETestSuite::new(config)
+            .await
+            .expect("Failed to create K8s test suite");
 
         // 运行完整测试
-        test_suite.run_full_test().await.expect("K8s E2E test failed");
+        test_suite
+            .run_full_test()
+            .await
+            .expect("K8s E2E test failed");
     }
 
     /// K8s 多容器 Pod 测试
@@ -459,8 +512,13 @@ mod k8s_e2e_tests {
             concurrent_pods: 1,
         };
 
-        let test_suite = K8sE2ETestSuite::new(config).await.expect("Failed to create K8s test suite");
-        test_suite.run_full_test().await.expect("Multi-container test failed");
+        let test_suite = K8sE2ETestSuite::new(config)
+            .await
+            .expect("Failed to create K8s test suite");
+        test_suite
+            .run_full_test()
+            .await
+            .expect("Multi-container test failed");
     }
 
     /// K8s 高并发 Pod 测试
@@ -475,8 +533,13 @@ mod k8s_e2e_tests {
             concurrent_pods: 5,
         };
 
-        let test_suite = K8sE2ETestSuite::new(config).await.expect("Failed to create K8s test suite");
-        test_suite.run_full_test().await.expect("High concurrency test failed");
+        let test_suite = K8sE2ETestSuite::new(config)
+            .await
+            .expect("Failed to create K8s test suite");
+        test_suite
+            .run_full_test()
+            .await
+            .expect("High concurrency test failed");
     }
 
     /// K8s 故障恢复测试
@@ -491,9 +554,14 @@ mod k8s_e2e_tests {
             concurrent_pods: 3,
         };
 
-        let test_suite = K8sE2ETestSuite::new(config).await.expect("Failed to create K8s test suite");
+        let test_suite = K8sE2ETestSuite::new(config)
+            .await
+            .expect("Failed to create K8s test suite");
 
         // 运行测试，包括模拟故障场景
-        test_suite.run_full_test().await.expect("Fault recovery test failed");
+        test_suite
+            .run_full_test()
+            .await
+            .expect("Fault recovery test failed");
     }
 }

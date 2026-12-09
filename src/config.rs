@@ -3,7 +3,8 @@
 //! 支持从 YAML 配置文件读取服务配置
 
 use crate::ai::AiAdapterConfig;
-use crate::api::condition::{ConditionTriggerConfig, ThresholdRule, ComparisonOperator};
+use crate::api::condition::{ComparisonOperator, ConditionTriggerConfig, ThresholdRule};
+use crate::publisher::alert_adapter::ChannelConfig;
 use crate::publisher::AlertPlatformConfig;
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -124,27 +125,65 @@ pub struct NriV3CapacityConfig {
     pub pids: usize,
 }
 
-fn default_nri_enabled() -> bool { true }
-fn default_nri_socket_path() -> String { "/var/run/nri/podflow.sock".to_string() }
-fn default_nri_plugin_name() -> String { "podflow".to_string() }
-fn default_nri_plugin_idx() -> String { "00".to_string() }
-fn default_nri_version() -> String { "1.0.0".to_string() }
-fn default_nri_runtime_socket_path() -> String { "/var/run/nri/nri.sock".to_string() }
-fn default_true() -> bool { true }
+fn default_nri_enabled() -> bool {
+    true
+}
+fn default_nri_socket_path() -> String {
+    "/var/run/nri/podflow.sock".to_string()
+}
+fn default_nri_plugin_name() -> String {
+    "podflow".to_string()
+}
+fn default_nri_plugin_idx() -> String {
+    "00".to_string()
+}
+fn default_nri_version() -> String {
+    "1.0.0".to_string()
+}
+fn default_nri_runtime_socket_path() -> String {
+    "/var/run/nri/nri.sock".to_string()
+}
+fn default_true() -> bool {
+    true
+}
 
 // V3 配置默认值函数
-fn default_v3_db_path() -> String { "/var/lib/podflow/nri_v3.db".to_string() }
-fn default_snapshot_interval() -> u64 { 300 }
-fn default_max_snapshots() -> u32 { 10 }
-fn default_worker_threads() -> usize { 2 }
-fn default_max_queue_depth() -> usize { 10000 }
-fn default_batch_size() -> usize { 100 }
-fn default_max_buffer_ms() -> u64 { 100 }
-fn default_delete_priority_boost() -> u8 { 10 }
-fn default_capacity_pods() -> usize { 1000 }
-fn default_capacity_containers() -> usize { 2000 }
-fn default_capacity_cgroups() -> usize { 2000 }
-fn default_capacity_pids() -> usize { 10000 }
+fn default_v3_db_path() -> String {
+    "/var/lib/podflow/nri_v3.db".to_string()
+}
+fn default_snapshot_interval() -> u64 {
+    300
+}
+fn default_max_snapshots() -> u32 {
+    10
+}
+fn default_worker_threads() -> usize {
+    2
+}
+fn default_max_queue_depth() -> usize {
+    10000
+}
+fn default_batch_size() -> usize {
+    100
+}
+fn default_max_buffer_ms() -> u64 {
+    100
+}
+fn default_delete_priority_boost() -> u8 {
+    10
+}
+fn default_capacity_pods() -> usize {
+    1000
+}
+fn default_capacity_containers() -> usize {
+    2000
+}
+fn default_capacity_cgroups() -> usize {
+    2000
+}
+fn default_capacity_pids() -> usize {
+    10000
+}
 
 /// NRI 重试配置
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -159,10 +198,18 @@ pub struct NriRetryConfig {
     pub backoff_multiplier: f64,
 }
 
-fn default_max_retries() -> u32 { 5 }
-fn default_initial_delay_ms() -> u64 { 100 }
-fn default_max_delay_ms() -> u64 { 30000 }
-fn default_backoff_multiplier() -> f64 { 2.0 }
+fn default_max_retries() -> u32 {
+    5
+}
+fn default_initial_delay_ms() -> u64 {
+    100
+}
+fn default_max_delay_ms() -> u64 {
+    30000
+}
+fn default_backoff_multiplier() -> f64 {
+    2.0
+}
 
 impl Default for NriRetryConfig {
     fn default() -> Self {
@@ -186,9 +233,15 @@ pub struct NriCircuitBreakerConfig {
     pub half_open_max_calls: u32,
 }
 
-fn default_failure_threshold() -> u32 { 5 }
-fn default_reset_timeout_secs() -> u64 { 30 }
-fn default_half_open_max_calls() -> u32 { 3 }
+fn default_failure_threshold() -> u32 {
+    5
+}
+fn default_reset_timeout_secs() -> u64 {
+    30
+}
+fn default_half_open_max_calls() -> u32 {
+    3
+}
 
 impl Default for NriCircuitBreakerConfig {
     fn default() -> Self {
@@ -215,6 +268,14 @@ impl Default for NriConfig {
             v3: NriV3ConfigSection::default(),
         }
     }
+}
+
+/// 规则配置
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+pub struct RulesConfig {
+    /// 规则持久化文件路径
+    #[serde(default)]
+    pub persist_path: Option<String>,
 }
 
 /// 主配置结构
@@ -244,6 +305,9 @@ pub struct Config {
     /// NRI 配置
     #[serde(default)]
     pub nri: NriConfig,
+    /// 规则管理配置
+    #[serde(default)]
+    pub rules: RulesConfig,
 }
 
 fn default_output_dir() -> String {
@@ -265,6 +329,7 @@ impl Default for Config {
             log_level: default_log_level(),
             permission: PermissionConfig::default(),
             nri: NriConfig::default(),
+            rules: RulesConfig::default(),
         }
     }
 }
@@ -360,7 +425,7 @@ impl From<AiConfig> for AiAdapterConfig {
     fn from(config: AiConfig) -> Self {
         AiAdapterConfig {
             endpoint: config.endpoint,
-            api_key: config.api_key,
+            api_key: config.api_key.filter(|k| !k.is_empty()),
             timeout_secs: config.timeout_secs,
             max_retries: 2,
             fallback_mode: match config.fallback_mode.as_str() {
@@ -394,6 +459,9 @@ pub struct AlertConfig {
     /// 重试间隔（毫秒）
     #[serde(default = "default_alert_retry_interval")]
     pub retry_interval_ms: u64,
+    /// 多渠道配置
+    #[serde(default)]
+    pub channels: Vec<ChannelConfig>,
 }
 
 fn default_alert_endpoint() -> String {
@@ -460,10 +528,42 @@ impl Default for AlertConfig {
             timeout_secs: default_alert_timeout(),
             max_retries: default_alert_retries(),
             retry_interval_ms: default_alert_retry_interval(),
+            channels: Vec::new(),
         }
     }
 }
 
+impl AlertConfig {
+    /// 如果启用告警且没有配置 channels，则使用旧字段构造默认的 webhook channel
+    pub fn fallback_webhook_channel(&self) -> Option<ChannelConfig> {
+        if !self.enabled {
+            return None;
+        }
+        if !self.channels.is_empty() {
+            return None;
+        }
+        let mut config = std::collections::HashMap::new();
+        config.insert("url".to_string(), self.endpoint.clone());
+        if let Some(api_key) = self.api_key.as_ref().filter(|k| !k.is_empty()) {
+            config.insert("authorization".to_string(), format!("Bearer {}", api_key));
+        }
+        config.insert("timeout_secs".to_string(), self.timeout_secs.to_string());
+        config.insert("retry_count".to_string(), self.max_retries.to_string());
+        config.insert(
+            "retry_interval_ms".to_string(),
+            self.retry_interval_ms.to_string(),
+        );
+
+        Some(ChannelConfig {
+            name: "default-webhook".to_string(),
+            channel_type: crate::publisher::alert_adapter::AlertChannelType::Webhook,
+            enabled: true,
+            config,
+        })
+    }
+}
+
+#[allow(deprecated)]
 impl From<AlertConfig> for AlertPlatformConfig {
     fn from(config: AlertConfig) -> Self {
         AlertPlatformConfig {
@@ -581,6 +681,9 @@ impl Config {
     }
 
     /// 从 YAML 字符串加载配置
+    // Intentional named constructor that returns our ConfigError; FromStr would not
+    // match this error type ergonomically for callers.
+    #[allow(clippy::should_implement_trait)]
     pub fn from_str(content: &str) -> Result<Self, ConfigError> {
         let config: Config = serde_yaml::from_str(content)?;
         Ok(config)
@@ -612,35 +715,33 @@ impl Config {
                 timeout_secs: 30,
                 max_retries: 3,
                 retry_interval_ms: 1000,
+                channels: vec![],
             },
-            condition_triggers: vec![
-                ConditionTriggerConfigDef {
-                    trigger_id: "io-latency-trigger".to_string(),
-                    name: "I/O 延迟异常检测".to_string(),
-                    pod_uid: "example-pod-001".to_string(),
-                    cgroup_id: Some("example-cgroup-001".to_string()),
-                    namespace: "default".to_string(),
-                    pod_name: "example-pod".to_string(),
-                    evidence_types: vec!["block_io".to_string(), "syscall_latency".to_string()],
-                    thresholds: vec![
-                        ThresholdRuleDef {
-                            metric_name: "io_latency_p99_ms".to_string(),
-                            evidence_type: "block_io".to_string(),
-                            operator: ">".to_string(),
-                            threshold: 100.0,
-                            description: "I/O 延迟 P99 超过 100ms".to_string(),
-                        },
-                    ],
-                    check_interval_sec: 30,
-                    collection_window_ms: 5000,
-                    idempotency_prefix: "condition".to_string(),
-                    cooldown_ms: 60000,
-                },
-            ],
+            condition_triggers: vec![ConditionTriggerConfigDef {
+                trigger_id: "io-latency-trigger".to_string(),
+                name: "I/O 延迟异常检测".to_string(),
+                pod_uid: "example-pod-001".to_string(),
+                cgroup_id: Some("example-cgroup-001".to_string()),
+                namespace: "default".to_string(),
+                pod_name: "example-pod".to_string(),
+                evidence_types: vec!["block_io".to_string(), "syscall_latency".to_string()],
+                thresholds: vec![ThresholdRuleDef {
+                    metric_name: "io_latency_p99_ms".to_string(),
+                    evidence_type: "block_io".to_string(),
+                    operator: ">".to_string(),
+                    threshold: 100.0,
+                    description: "I/O 延迟 P99 超过 100ms".to_string(),
+                }],
+                check_interval_sec: 30,
+                collection_window_ms: 5000,
+                idempotency_prefix: "condition".to_string(),
+                cooldown_ms: 60000,
+            }],
             output_dir: "/tmp/podflow".to_string(),
             log_level: "info".to_string(),
             permission: PermissionConfig::default(),
             nri: NriConfig::default(),
+            rules: RulesConfig::default(),
         }
     }
 }
@@ -689,31 +790,34 @@ impl Config {
             if std::path::Path::new(path).exists() {
                 let content = std::fs::read_to_string(path)?;
                 let new_config: Config = serde_yaml::from_str(&content)?;
-                
+
                 // 更新当前配置（保留一些运行时状态）
                 *self = new_config;
-                
+
                 tracing::info!("Configuration reloaded from: {}", path);
                 return Ok(());
             }
         }
 
-        // 如果没有找到配置文件，检查环境变量
-        if let Ok(config_path) = std::env::var("NUTS_CONFIG") {
+        // 如果没有找到配置文件，检查环境变量（新名 PODFLOW_CONFIG，兼容旧名 NUTS_CONFIG）
+        if let Some(config_path) = crate::utils::env::var_legacy("PODFLOW_CONFIG", "NUTS_CONFIG") {
             if std::path::Path::new(&config_path).exists() {
                 let content = std::fs::read_to_string(&config_path)?;
                 let new_config: Config = serde_yaml::from_str(&content)?;
-                
+
                 *self = new_config;
-                
-                tracing::info!("Configuration reloaded from NUTS_CONFIG: {}", config_path);
+
+                tracing::info!(
+                    "Configuration reloaded from PODFLOW_CONFIG: {}",
+                    config_path
+                );
                 return Ok(());
             }
         }
 
         Err(ConfigError::Io(std::io::Error::new(
             std::io::ErrorKind::NotFound,
-            "No config file found for reload"
+            "No config file found for reload",
         )))
     }
 
@@ -732,6 +836,7 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::publisher::alert_adapter::AlertChannelType;
 
     #[test]
     fn test_default_config() {
@@ -751,6 +856,82 @@ mod tests {
     }
 
     #[test]
+    fn test_yaml_roundtrip_with_alert_channels() {
+        use crate::publisher::alert_adapter::AlertChannelType;
+
+        let alert_config = AlertConfig {
+            enabled: true,
+            channels: vec![
+                crate::publisher::alert_adapter::ChannelConfig {
+                    name: "default-webhook".to_string(),
+                    channel_type: AlertChannelType::Webhook,
+                    enabled: true,
+                    config: [(
+                        "url".to_string(),
+                        "http://localhost:8080/api/v1/alerts".to_string(),
+                    )]
+                    .into_iter()
+                    .collect(),
+                },
+                crate::publisher::alert_adapter::ChannelConfig {
+                    name: "dingtalk".to_string(),
+                    channel_type: AlertChannelType::DingTalk,
+                    enabled: true,
+                    config: [
+                        (
+                            "url".to_string(),
+                            "https://oapi.dingtalk.com/robot/send?access_token=xxx".to_string(),
+                        ),
+                        ("msg_type".to_string(), "text".to_string()),
+                    ]
+                    .into_iter()
+                    .collect(),
+                },
+                crate::publisher::alert_adapter::ChannelConfig {
+                    name: "wechat".to_string(),
+                    channel_type: AlertChannelType::WeChat,
+                    enabled: true,
+                    config: [
+                        (
+                            "url".to_string(),
+                            "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=xxx".to_string(),
+                        ),
+                        ("msg_type".to_string(), "text".to_string()),
+                    ]
+                    .into_iter()
+                    .collect(),
+                },
+            ],
+            ..Default::default()
+        };
+
+        let config = Config {
+            alert: alert_config,
+            ..Default::default()
+        };
+
+        let yaml = serde_yaml::to_string(&config).unwrap();
+        let parsed = Config::from_str(&yaml).unwrap();
+
+        assert_eq!(parsed.alert.channels.len(), 3);
+        assert!(parsed
+            .alert
+            .channels
+            .iter()
+            .any(|c| c.name == "default-webhook" && c.channel_type == AlertChannelType::Webhook));
+        assert!(parsed
+            .alert
+            .channels
+            .iter()
+            .any(|c| c.name == "dingtalk" && c.channel_type == AlertChannelType::DingTalk));
+        assert!(parsed
+            .alert
+            .channels
+            .iter()
+            .any(|c| c.name == "wechat" && c.channel_type == AlertChannelType::WeChat));
+    }
+
+    #[test]
     fn test_threshold_rule_conversion() {
         let def = ThresholdRuleDef {
             metric_name: "io_latency_p99_ms".to_string(),
@@ -761,6 +942,64 @@ mod tests {
         };
         let rule: ThresholdRule = def.into();
         assert_eq!(rule.metric_name, "io_latency_p99_ms");
-        assert!(matches!(rule.operator, ComparisonOperator::GreaterThanOrEqual));
+        assert!(matches!(
+            rule.operator,
+            ComparisonOperator::GreaterThanOrEqual
+        ));
+    }
+
+    #[test]
+    fn test_lowercase_channel_type_yaml() {
+        let yaml = r#"
+alert:
+  enabled: true
+  channels:
+    - name: webhook-channel
+      type: webhook
+      enabled: true
+      url: "https://example.com"
+    - name: dingtalk-channel
+      type: dingtalk
+      enabled: true
+      url: "https://example.com"
+    - name: wechat-channel
+      type: wechat
+      enabled: true
+      url: "https://example.com"
+"#;
+        let config = Config::from_str(yaml).expect("lowercase YAML should parse");
+        let types: Vec<_> = config
+            .alert
+            .channels
+            .iter()
+            .map(|c| c.channel_type)
+            .collect();
+        assert!(types.contains(&AlertChannelType::Webhook));
+        assert!(types.contains(&AlertChannelType::DingTalk));
+        assert!(types.contains(&AlertChannelType::WeChat));
+    }
+
+    #[test]
+    fn test_channel_config_numeric_values_quoted() {
+        let yaml = r#"
+alert:
+  enabled: true
+  channels:
+    - name: "dingtalk"
+      type: dingtalk
+      enabled: true
+      url: "https://example.com"
+      timeout_secs: "30"
+      retry_count: "3"
+"#;
+        let config = Config::from_str(yaml).expect("channel config should parse");
+        let channel = config
+            .alert
+            .channels
+            .iter()
+            .find(|c| c.name == "dingtalk")
+            .unwrap();
+        assert_eq!(channel.config.get("timeout_secs"), Some(&"30".to_string()));
+        assert_eq!(channel.config.get("retry_count"), Some(&"3".to_string()));
     }
 }

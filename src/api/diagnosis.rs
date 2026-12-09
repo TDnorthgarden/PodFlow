@@ -5,7 +5,7 @@
 //! - GET /v1/diagnosis/ai-results - 列出所有 AI 增强结果
 
 use axum::{
-    extract::{Path, State, Query},
+    extract::{Path, Query, State},
     routing::get,
     Json, Router,
 };
@@ -30,7 +30,10 @@ impl DiagnosisApiState {
 /// 创建诊断查询路由
 pub fn router(state: Arc<DiagnosisApiState>) -> Router {
     Router::new()
-        .route("/v1/diagnosis/:diagnosis_id/ai", get(get_ai_enhanced_handler))
+        .route(
+            "/v1/diagnosis/:diagnosis_id/ai",
+            get(get_ai_enhanced_handler),
+        )
         .route("/v1/diagnosis/ai-results", get(list_ai_results_handler))
         .with_state(state)
 }
@@ -65,7 +68,7 @@ async fn get_ai_enhanced_handler(
     match enhanced {
         Some(enhanced) => {
             let include_original = query.include_original.unwrap_or(false);
-            
+
             let mut response = serde_json::json!({
                 "diagnosis_id": diagnosis_id,
                 "ai_status": format!("{:?}", enhanced.ai_status),
@@ -90,13 +93,11 @@ async fn get_ai_enhanced_handler(
 
             Json(response)
         }
-        None => {
-            Json(serde_json::json!({
-                "error": "AI enhanced result not found",
-                "diagnosis_id": diagnosis_id,
-                "status": "not_found"
-            }))
-        }
+        None => Json(serde_json::json!({
+            "error": "AI enhanced result not found",
+            "diagnosis_id": diagnosis_id,
+            "status": "not_found"
+        })),
     }
 }
 
@@ -131,7 +132,7 @@ async fn list_ai_results_handler(
     Query(query): Query<ListAiResultsQuery>,
 ) -> Json<serde_json::Value> {
     let all_results = state.ai_store.list_all().await;
-    
+
     let results: Vec<_> = all_results
         .into_iter()
         .filter(|(_, v)| {
@@ -162,15 +163,4 @@ async fn list_ai_results_handler(
         "total": total,
         "returned": limited_results.len(),
     }))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::ai::AiResultStore;
-
-    fn create_test_state() -> Arc<DiagnosisApiState> {
-        let ai_store = Arc::new(AiResultStore::new());
-        Arc::new(DiagnosisApiState::new(ai_store))
-    }
 }

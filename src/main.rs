@@ -3,36 +3,38 @@
 //! 纯服务端二进制，通过 HTTP API 提供诊断服务。
 //! CLI 客户端请使用独立的 podflow-cli。
 
-use podflow::api::condition::{ConditionTrigger};
+use axum::Router;
+use podflow::api::case::router as case_router;
+use podflow::api::condition::ConditionTrigger;
+use podflow::api::diagnosis::{router as diagnosis_router, DiagnosisApiState};
+use podflow::api::health::{router as health_router, AppState};
 use podflow::api::nri::router as nri_router;
 use podflow::api::nri_v3_enhanced::{router as nri_v3_enhanced_router, NriV3ApiState};
-use podflow::api::trigger::router as trigger_router;
-use podflow::api::health::{router as health_router, AppState};
-use podflow::api::diagnosis::{router as diagnosis_router, DiagnosisApiState};
-use podflow::api::case::router as case_router;
 use podflow::api::rule_management::router as rule_router;
 use podflow::api::rule_management::RuleApiState;
-use podflow::diagnosis::case_library::CaseLibrary;
-use podflow::diagnosis::rule_manager::RuleManager;
-use axum::Router;
+use podflow::api::trigger::router as trigger_router;
+use podflow::api::trigger::TriggerState;
 use podflow::collector::nri_v3::create_nri_v3;
 use podflow::collector::oom_events::{OomEventListener, OomListenerConfig};
+use podflow::diagnosis::case_library::CaseLibrary;
+use podflow::diagnosis::rule_manager::RuleManager;
 
 // Containerd NRI 官方协议支持 (仅在启用 nri-grpc feature 时可用)
+use podflow::ai::async_bridge::{start_ai_system, AiResultStore, AiWorker, AiWorkerConfig};
+use podflow::ai::{AiAdapter, EvidenceCheckConfig};
 #[cfg(feature = "nri-grpc")]
 use podflow::collector::nri_containerd::ContainerdNriConfig;
 #[cfg(feature = "nri-grpc")]
 use podflow::collector::nri_mapping_v2::NriEvent;
-#[cfg(feature = "nri-grpc")]
-use tokio::sync::mpsc;
 use podflow::config::Config;
-use podflow::ai::async_bridge::{start_ai_system, AiWorker, AiWorkerConfig, AiResultStore};
-use podflow::ai::{AiAdapter, EvidenceCheckConfig};
+use podflow::publisher::alert_adapter::{create_adapter, AlertRouter, RetryingAlertPusher};
 use podflow::publisher::ResultPublisher;
 use podflow::types::error::{PodflowError, Result};
 use std::sync::Arc;
 use tokio::net::TcpListener;
 use tokio::signal::unix::{signal, SignalKind};
+#[cfg(feature = "nri-grpc")]
+use tokio::sync::mpsc;
 use tracing_subscriber::EnvFilter;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -51,7 +53,10 @@ fn print_help() {
     println!("  -c, --config     Specify config file path");
     println!();
     println!("Examples:");
-    println!("  {}                    # Start server with default config", NAME);
+    println!(
+        "  {}                    # Start server with default config",
+        NAME
+    );
     println!("  {} --help             # Print this help message", NAME);
     println!("  {} --version          # Print version", NAME);
 }
@@ -64,7 +69,7 @@ fn print_version() {
 async fn main() {
     // 解析命令行参数
     let args: Vec<String> = std::env::args().collect();
-    
+
     for arg in &args[1..] {
         match arg.as_str() {
             "-h" | "--help" => {
@@ -78,7 +83,7 @@ async fn main() {
             _ => {}
         }
     }
-    
+
     // 服务器模式运行
     run_server().await;
 }
@@ -98,16 +103,18 @@ async fn run_server() {
     // 基础日志初始化（使用默认级别，避免初始化时的锁竞争）
     let initial_log_level = config.read().await.log_level.clone();
     tracing_subscriber::fmt()
-        .with_env_filter(
-            EnvFilter::new(&initial_log_level)
-        )
+        .with_env_filter(EnvFilter::new(&initial_log_level))
         .init();
 
     // 获取初始配置读取锁
     let config_read = config.read().await;
-    
-    tracing::info!("Configuration loaded: log_level={}, ai_enabled={}, alert_enabled={}",
-        config_read.log_level, config_read.ai.enabled, config_read.alert.enabled);
+
+    tracing::info!(
+        "Configuration loaded: log_level={}, ai_enabled={}, alert_enabled={}",
+        config_read.log_level,
+        config_read.ai.enabled,
+        config_read.alert.enabled
+    );
 
     // 初始化 NRI V3 (优化版本 - 包含DashMap、版本控制、持久化等)
     tracing::info!("Starting NRI V3 initialization...");
@@ -115,7 +122,7 @@ async fn run_server() {
         Ok(nri) => {
             tracing::info!("NRI V3 initialized successfully");
             nri
-        },
+        }
         Err(e) => {
             tracing::error!("Failed to initialize NRI V3: {:?}", e);
             eprintln!("FATAL: Failed to initialize NRI V3: {:?}", e);
@@ -136,7 +143,7 @@ async fn run_server() {
         // 从环境变量加载 NRI 配置（带验证）
         let nri_cfg = config_read.nri.clone();
         let containerd_nri_config = ContainerdNriConfig::from_nri_config(&nri_cfg);
-        
+
         // 记录最终配置
         tracing::info!(
             "[ContainerdNri] Config: socket={}, plugin={}.{}, auto_register={}",
@@ -166,7 +173,10 @@ async fn run_server() {
         tokio::spawn(async move {
             while let Some(event) = nri_event_rx.recv().await {
                 if let Err(e) = nri_v3_for_events.submit_event(event).await {
-                    tracing::warn!("[ContainerdNri] Failed to submit event to V3 batch processor: {}", e);
+                    tracing::warn!(
+                        "[ContainerdNri] Failed to submit event to V3 batch processor: {}",
+                        e
+                    );
                 }
             }
         });
@@ -174,15 +184,92 @@ async fn run_server() {
         tracing::info!("Containerd NRI Plugin service started (socket: /var/run/nri/podflow.sock)");
     }
 
+    // 初始化共享 RuleManager（条件触发器与规则 API 共用）
+    let rule_manager = Arc::new(RuleManager::new());
+    if let Some(ref persist_path) = config_read.rules.persist_path {
+        rule_manager.set_persist_path(persist_path.clone()).await;
+        if std::path::Path::new(persist_path).exists() {
+            if let Err(e) = rule_manager.load_from_file(persist_path).await {
+                tracing::warn!("Failed to load rules from {}: {}", persist_path, e);
+            }
+        }
+    }
+
+    // 构建多渠道告警推送器（如果启用）
+    let alert_pusher = if config_read.alert.enabled {
+        let mut router = AlertRouter::new();
+
+        // 注入配置的 channels
+        for channel in &config_read.alert.channels {
+            if !channel.enabled {
+                continue;
+            }
+            let name = channel.name.clone();
+            match create_adapter(&name, channel) {
+                Ok(adapter) => {
+                    router.register(&name, adapter);
+                }
+                Err(e) => {
+                    tracing::warn!("Failed to create alert adapter {}: {}", name, e);
+                }
+            }
+        }
+
+        // 旧字段兼容：如果 channels 为空，则构造默认 webhook channel
+        if let Some(fallback) = config_read.alert.fallback_webhook_channel() {
+            match create_adapter(&fallback.name, &fallback) {
+                Ok(adapter) => {
+                    router.register(&fallback.name, adapter);
+                }
+                Err(e) => {
+                    tracing::warn!("Failed to create fallback alert adapter: {}", e);
+                }
+            }
+        }
+
+        let available = router.available_adapters();
+        if available.is_empty() {
+            tracing::warn!(
+                "Alert is enabled but no alert adapters are available; alerts will not be pushed"
+            );
+        } else {
+            tracing::info!("Available alert adapters: {:?}", available);
+        }
+
+        Some(Arc::new(RetryingAlertPusher::new(
+            router,
+            config_read.alert.max_retries,
+            config_read.alert.retry_interval_ms,
+        )))
+    } else {
+        None
+    };
+
+    // 共享结果发布器：触发器与条件触发器共用 /tmp/podflow
+    let trigger_publisher = {
+        let mut publisher = ResultPublisher::new("/tmp/podflow");
+        if let Some(pusher) = alert_pusher.clone() {
+            publisher.with_alert_router(pusher);
+        }
+        Arc::new(publisher)
+    };
+
     // 启动条件触发服务（从配置读取）
     let condition_triggers: Vec<_> = config_read.condition_triggers.clone();
     for trigger_config in condition_triggers {
         let nri_table_clone = Arc::clone(&nri_table);
+        let rule_manager_clone = Arc::clone(&rule_manager);
+        let publisher_clone = Arc::clone(&trigger_publisher);
         let config_def = trigger_config.clone();
         let cooldown_ms = config_def.cooldown_ms;
         tokio::spawn(async move {
-            let trigger = ConditionTrigger::new(config_def.into(), Some(nri_table_clone))
-                .with_cooldown(cooldown_ms);
+            let trigger = ConditionTrigger::new(
+                config_def.into(),
+                Some(nri_table_clone),
+                rule_manager_clone,
+                publisher_clone,
+            )
+            .with_cooldown(cooldown_ms);
             trigger.start().await;
         });
     }
@@ -190,11 +277,15 @@ async fn run_server() {
     // 启动 OOM 事件监听器（异常联动触发）
     let server_bind = config_read.server.bind_address.clone();
     let server_port = config_read.server.port;
-    drop(config_read);  // 释放读取锁
-    
+    drop(config_read); // 释放读取锁
+
     let oom_config = OomListenerConfig {
         enabled: true,
-        evidence_types: vec!["block_io".to_string(), "syscall_latency".to_string(), "network".to_string()],
+        evidence_types: vec![
+            "block_io".to_string(),
+            "syscall_latency".to_string(),
+            "network".to_string(),
+        ],
         collection_window_secs: 10,
         cooldown_secs: 60,
         server_url: format!("http://{}:{}", server_bind, server_port),
@@ -211,7 +302,7 @@ async fn run_server() {
 
     // 初始化案例库与规则管理 API 状态（AI 启用/禁用两个分支共用）
     let case_library = Arc::new(CaseLibrary::new());
-    let rule_api_state = Arc::new(RuleApiState::new(RuleManager::new()));
+    let rule_api_state = Arc::new(RuleApiState::new(Arc::clone(&rule_manager)));
 
     // 初始化异步AI系统（如果启用）
     let (app, _ai_store) = if config_read.ai.enabled {
@@ -224,15 +315,25 @@ async fn run_server() {
             cleanup_interval_secs: 300,
         };
         let (queue, store, rx, mut notif_rx) = start_ai_system(worker_config.clone());
-        
+
         // 启动AI Worker后台任务
-        let worker = AiWorker::new(worker_config, rx, Arc::clone(&store), queue.get_pending_tasks(), None);
+        let worker = AiWorker::new(
+            worker_config,
+            rx,
+            Arc::clone(&store),
+            queue.get_pending_tasks(),
+            None,
+        );
         tokio::spawn(async move {
             worker.run().await;
         });
-        
+
         // 启动Publisher通知接收任务（增量触发）
-        let publisher = ResultPublisher::new("/var/log/podflow");
+        let mut publisher = ResultPublisher::new("/var/log/podflow");
+        if let Some(pusher) = alert_pusher.clone() {
+            publisher.with_alert_router(pusher);
+        }
+        let publisher = publisher;
         let store_for_notif = Arc::clone(&store);
         tokio::spawn(async move {
             tracing::info!("[Publisher Notifier] Starting notification receiver...");
@@ -243,20 +344,20 @@ async fn run_server() {
                             "[Publisher Notifier] Received AI completion for task {}",
                             notification.task_id
                         );
-                        
+
                         // 查询AI增强结果
                         if let Some(enhanced) = store_for_notif.get(&notification.task_id).await {
                             // 获取原始证据数据（现在存储在 enhanced.evidences 中）
                             let evidences = &enhanced.evidences;
                             let diagnosis = &enhanced.enhanced;
-                            
+
                             tracing::info!(
                                 "[Publisher Notifier] AI enhanced result ready for task {} (processing: {}ms, evidences: {})",
                                 notification.task_id,
                                 enhanced.processing_ms,
                                 evidences.len()
                             );
-                            
+
                             // 发布增强后的诊断和原始证据
                             match publisher.publish_all(diagnosis, evidences).await {
                                 Ok(result) => {
@@ -284,21 +385,31 @@ async fn run_server() {
                 }
             }
         });
-        
+
         tracing::info!("AI async enhancement system started with incremental publisher notifications (enabled=true)");
-        
+
         // 创建应用状态
         let app_state = Arc::new(AppState::new(Arc::clone(&nri_table)));
         let nri_v3_api_state = Arc::new(NriV3ApiState::new(Arc::clone(&nri_v3)));
-        
+
         // 创建 AI 适配器（带证据充分性检查配置）
         let evidence_check_config = EvidenceCheckConfig::default();
-        let ai_adapter = Arc::new(AiAdapter::with_evidence_check(config_read.ai.clone().into(), evidence_check_config));
+        let ai_adapter = Arc::new(AiAdapter::with_evidence_check(
+            config_read.ai.clone().into(),
+            evidence_check_config,
+        ));
 
         // 构建路由：触发器 + NRI Webhook + NRI V3增强 + 健康检查 + 诊断查询
         let queue_for_router = Arc::new(queue);
+        let trigger_state = TriggerState {
+            nri_table: Arc::clone(&nri_table),
+            rule_manager: Arc::clone(&rule_manager),
+            ai_queue: Some(queue_for_router),
+            ai_adapter: Some(ai_adapter),
+            publisher: Arc::clone(&trigger_publisher),
+        };
         let mut app = Router::new()
-            .merge(trigger_router(Arc::clone(&nri_table), Some(queue_for_router), Some(ai_adapter)))
+            .merge(trigger_router(trigger_state))
             .merge(nri_router(Arc::clone(&nri_v3)))
             .merge(nri_v3_enhanced_router(nri_v3_api_state))
             .merge(health_router(app_state));
@@ -307,13 +418,13 @@ async fn run_server() {
         let diagnosis_state = Arc::new(DiagnosisApiState::new(Arc::clone(&store)));
         app = app.merge(diagnosis_router(diagnosis_state));
         tracing::info!("AI diagnosis query API enabled");
-        
+
         // 添加案例库API路由
         app = app.merge(case_router(Arc::clone(&case_library)));
         app = app.merge(rule_router(Arc::clone(&rule_api_state)));
         tracing::info!("Case library API enabled");
 
-        drop(config_read);  // 释放读取锁
+        drop(config_read); // 释放读取锁
         (app, Some(store))
     } else {
         tracing::info!("AI async enhancement system disabled");
@@ -326,12 +437,19 @@ async fn run_server() {
         let nri_v3_api_state = Arc::new(NriV3ApiState::new(Arc::clone(&nri_v3)));
 
         // 构建基础路由（含诊断查询，但 AI 未启用时返回空）
+        let trigger_state = TriggerState {
+            nri_table: Arc::clone(&nri_table),
+            rule_manager: Arc::clone(&rule_manager),
+            ai_queue: None,
+            ai_adapter: None,
+            publisher: Arc::clone(&trigger_publisher),
+        };
         let mut app = Router::new()
-            .merge(trigger_router(Arc::clone(&nri_table), None, None))
+            .merge(trigger_router(trigger_state))
             .merge(nri_router(Arc::clone(&nri_v3)))
             .merge(nri_v3_enhanced_router(nri_v3_api_state))
             .merge(health_router(app_state));
-        
+
         // 添加诊断查询路由（即使 AI 禁用也注册，返回 503 Service Unavailable）
         let diagnosis_state = Arc::new(DiagnosisApiState::new(Arc::clone(&store)));
         app = app.merge(diagnosis_router(diagnosis_state));
@@ -340,7 +458,7 @@ async fn run_server() {
         app = app.merge(case_router(Arc::clone(&case_library)));
         app = app.merge(rule_router(Arc::clone(&rule_api_state)));
 
-        drop(config_read);  // 释放读取锁
+        drop(config_read); // 释放读取锁
         (app, None)
     };
 
@@ -358,11 +476,8 @@ async fn run_server() {
         api_key_config,
         podflow::api::auth::api_key_auth,
     ));
-    
-    let addr = std::net::SocketAddr::from((
-        parse_bind_address(&bind_address),
-        port,
-    ));
+
+    let addr = std::net::SocketAddr::from((parse_bind_address(&bind_address), port));
     tracing::info!("podflow listening on {addr}");
 
     // 启动 SIGHUP 信号监听器（配置热重载）
@@ -370,11 +485,15 @@ async fn run_server() {
     tokio::spawn(async move {
         match signal(SignalKind::hangup()) {
             Ok(mut sig) => {
-                tracing::info!("[Hot Reload] SIGHUP handler registered. Send SIGHUP to reload config.");
+                tracing::info!(
+                    "[Hot Reload] SIGHUP handler registered. Send SIGHUP to reload config."
+                );
                 loop {
                     sig.recv().await;
-                    tracing::info!("[Hot Reload] Received SIGHUP signal, reloading configuration...");
-                    
+                    tracing::info!(
+                        "[Hot Reload] Received SIGHUP signal, reloading configuration..."
+                    );
+
                     let mut config = config_for_reload.write().await;
                     match config.reload() {
                         Ok(_) => {
@@ -402,7 +521,10 @@ async fn run_server() {
             return;
         }
     };
-    tracing::info!("[Server] Starting HTTP server on {}. Send SIGHUP to reload config.", addr);
+    tracing::info!(
+        "[Server] Starting HTTP server on {}. Send SIGHUP to reload config.",
+        addr
+    );
     if let Err(e) = axum::serve(listener, app).await {
         tracing::error!("Server failed: {}", e);
     }
@@ -424,9 +546,9 @@ fn load_config() -> Result<Config> {
         }
     }
 
-    // 如果没有找到配置文件，检查环境变量
-    if let Ok(config_path) = std::env::var("NUTS_CONFIG") {
-        tracing::info!("Loading config from NUTS_CONFIG: {}", config_path);
+    // 如果没有找到配置文件，检查环境变量（新名 PODFLOW_CONFIG，兼容旧名 NUTS_CONFIG）
+    if let Some(config_path) = podflow::utils::env::var_legacy("PODFLOW_CONFIG", "NUTS_CONFIG") {
+        tracing::info!("Loading config from PODFLOW_CONFIG: {}", config_path);
         return Config::from_file(config_path).map_err(|e| PodflowError::config(&e.to_string()));
     }
 
@@ -438,9 +560,11 @@ fn load_config() -> Result<Config> {
 /// 解析绑定地址
 fn parse_bind_address(addr: &str) -> std::net::IpAddr {
     addr.parse().unwrap_or_else(|e| {
-        tracing::warn!("Failed to parse bind address '{}': {}. Using default 0.0.0.0", addr, e);
+        tracing::warn!(
+            "Failed to parse bind address '{}': {}. Using default 0.0.0.0",
+            addr,
+            e
+        );
         std::net::Ipv4Addr::new(0, 0, 0, 0).into()
     })
 }
-
-

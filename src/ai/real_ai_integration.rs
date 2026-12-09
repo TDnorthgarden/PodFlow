@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 use tokio::sync::RwLock;
-use tracing::{info, warn, error};
+use tracing::{error, info, warn};
 
 /// AI 响应缓存条目
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -121,7 +121,7 @@ impl RetryPolicy {
     pub fn calculate_backoff(&self, attempt: u32) -> Duration {
         let backoff_ms = (self.initial_backoff_ms as f64
             * self.backoff_multiplier.powi(attempt as i32))
-            .min(self.max_backoff_ms as f64) as u64;
+        .min(self.max_backoff_ms as f64) as u64;
         Duration::from_millis(backoff_ms)
     }
 }
@@ -269,7 +269,10 @@ impl AiServiceClient for OpenAiServiceClient {
         if response.status().is_success() {
             Ok(())
         } else {
-            Err(format!("Health check failed with status: {}", response.status()))
+            Err(format!(
+                "Health check failed with status: {}",
+                response.status()
+            ))
         }
     }
 }
@@ -367,7 +370,10 @@ impl AiServiceClient for AnthropicServiceClient {
         if response.status().is_success() {
             Ok(())
         } else {
-            Err(format!("Health check failed with status: {}", response.status()))
+            Err(format!(
+                "Health check failed with status: {}",
+                response.status()
+            ))
         }
     }
 }
@@ -424,7 +430,8 @@ impl AiCallManager {
                     let duration_ms = start.elapsed().as_millis() as u64;
                     info!(
                         "AI call completed successfully in {}ms (attempt {})",
-                        duration_ms, attempt + 1
+                        duration_ms,
+                        attempt + 1
                     );
                     return AiCallResult::success(response, attempt, duration_ms, false);
                 }
@@ -499,7 +506,9 @@ mod tests {
         let cache = AiResponseCache::new(60);
 
         // 测试缓存设置和获取
-        cache.set("prompt1", "model1", "response1".to_string()).await;
+        cache
+            .set("prompt1", "model1", "response1".to_string())
+            .await;
         let result = cache.get("prompt1", "model1").await;
         assert_eq!(result, Some("response1".to_string()));
 

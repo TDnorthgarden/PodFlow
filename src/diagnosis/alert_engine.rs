@@ -4,8 +4,8 @@
 
 use crate::types::alert::*;
 use crate::types::diagnosis::{DiagnosisResult, DiagnosisStatus};
-use crate::types::evidence::Evidence;
 use crate::types::error::Result;
+use crate::types::evidence::Evidence;
 use crate::utils::error_handling::{read_rwlock, write_rwlock};
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
@@ -47,15 +47,15 @@ impl AlertRuleEngine {
     }
 
     /// 评估诊断结果，生成告警
-    pub fn evaluate(&self, diagnosis: &DiagnosisResult, evidences: &[Evidence]) -> Result<Vec<AlertEvaluationResult>> {
+    pub fn evaluate(
+        &self,
+        diagnosis: &DiagnosisResult,
+        evidences: &[Evidence],
+    ) -> Result<Vec<AlertEvaluationResult>> {
         let mut results = Vec::new();
 
         // 获取启用的规则
-        let enabled_rules: Vec<&AlertRule> = self
-            .rules
-            .iter()
-            .filter(|r| r.enabled)
-            .collect();
+        let enabled_rules: Vec<&AlertRule> = self.rules.iter().filter(|r| r.enabled).collect();
 
         debug!(
             "Evaluating diagnosis {} against {} rules",
@@ -121,7 +121,8 @@ impl AlertRuleEngine {
 
         // 添加到活跃告警缓存
         {
-            let mut active = write_rwlock(self.active_alerts.write(), "Failed to write active alerts")?;
+            let mut active =
+                write_rwlock(self.active_alerts.write(), "Failed to write active alerts")?;
             active.insert(dedup_key.clone(), alert.clone());
         }
 
@@ -142,26 +143,30 @@ impl AlertRuleEngine {
             AlertCondition::ConclusionMatch {
                 conclusion_pattern,
                 min_confidence,
-            } => {
-                self.evaluate_conclusion_match(diagnosis, conclusion_pattern, *min_confidence)
-            }
+            } => self.evaluate_conclusion_match(diagnosis, conclusion_pattern, *min_confidence),
             AlertCondition::MetricThreshold {
                 evidence_type,
                 metric_name,
                 operator,
                 threshold,
                 duration_secs: _,
-            } => self.evaluate_metric_threshold(evidences, evidence_type, metric_name, *operator, *threshold),
+            } => self.evaluate_metric_threshold(
+                evidences,
+                evidence_type,
+                metric_name,
+                *operator,
+                *threshold,
+            ),
             AlertCondition::DiagnosisStatus {
                 status,
                 min_evidence_count,
             } => self.evaluate_diagnosis_status(diagnosis, status, *min_evidence_count),
-            AlertCondition::And { conditions } => {
-                conditions.iter().all(|c| self.evaluate_condition(c, diagnosis, evidences))
-            }
-            AlertCondition::Or { conditions } => {
-                conditions.iter().any(|c| self.evaluate_condition(c, diagnosis, evidences))
-            }
+            AlertCondition::And { conditions } => conditions
+                .iter()
+                .all(|c| self.evaluate_condition(c, diagnosis, evidences)),
+            AlertCondition::Or { conditions } => conditions
+                .iter()
+                .any(|c| self.evaluate_condition(c, diagnosis, evidences)),
         }
     }
 
@@ -174,7 +179,7 @@ impl AlertRuleEngine {
     ) -> bool {
         // 简单的通配符匹配
         let pattern_lower = pattern.to_lowercase();
-        
+
         diagnosis.conclusions.iter().any(|c| {
             let matches_pattern = if pattern.contains('*') {
                 // 通配符匹配
@@ -191,9 +196,9 @@ impl AlertRuleEngine {
             } else {
                 c.title.to_lowercase().contains(&pattern_lower)
             };
-            
+
             let confidence_ok = c.confidence >= min_confidence;
-            
+
             matches_pattern && confidence_ok
         })
     }
@@ -211,10 +216,10 @@ impl AlertRuleEngine {
             if e.evidence_type != evidence_type {
                 return false;
             }
-            
-            e.metric_summary.get(metric_name).map_or(false, |value| {
-                operator.evaluate(*value, threshold)
-            })
+
+            e.metric_summary
+                .get(metric_name)
+                .is_some_and(|value| operator.evaluate(*value, threshold))
         })
     }
 
@@ -245,8 +250,9 @@ impl AlertRuleEngine {
         dedup_key: &str,
     ) -> AlertInstance {
         let now = chrono::Utc::now().timestamp();
-        let alert_id = format!("alert-{}-{}-{}-{}-XXX", 
-            Uuid::new_v4().to_string(),
+        let alert_id = format!(
+            "alert-{}-{}-{}-{}",
+            Uuid::new_v4(),
             &rule.rule_id,
             &diagnosis.task_id,
             now
@@ -257,15 +263,20 @@ impl AlertRuleEngine {
         let description = self.generate_alert_description(rule, diagnosis, evidences);
         let root_cause = self.generate_root_cause(diagnosis);
         let suggestion = self.generate_suggestion(rule, diagnosis);
-        
+
         // 提取 pod 信息（从第一个结论的 references 中）
-        let _pod_info = diagnosis.traceability.references.first()
+        let _pod_info = diagnosis
+            .traceability
+            .references
+            .first()
             .and_then(|r| r.reasoning_summary.as_ref())
             .cloned()
             .unwrap_or_else(|| "unknown".to_string());
 
         // 收集关联证据
-        let evidence_refs: Vec<String> = diagnosis.evidence_refs.iter()
+        let evidence_refs: Vec<String> = diagnosis
+            .evidence_refs
+            .iter()
             .map(|e| e.evidence_id.clone())
             .collect();
 
@@ -298,13 +309,15 @@ impl AlertRuleEngine {
     fn generate_alert_title(&self, rule: &AlertRule, diagnosis: &DiagnosisResult) -> String {
         // 如果有主要结论，使用结论信息
         if let Some(top_conclusion) = diagnosis.conclusions.first() {
-            format!("[{}] {}: {}", 
+            format!(
+                "[{}] {}: {}",
                 rule.severity.to_string().to_uppercase(),
                 rule.name,
                 &top_conclusion.title[..top_conclusion.title.len().min(50)]
             )
         } else {
-            format!("[{}] {}", 
+            format!(
+                "[{}] {}",
                 rule.severity.to_string().to_uppercase(),
                 rule.name
             )
@@ -321,18 +334,25 @@ impl AlertRuleEngine {
         let mut desc = rule.description.clone();
         desc.push_str("\n\n诊断详情:\n");
         desc.push_str(&format!("- 任务ID: {}\n", diagnosis.task_id));
-        let pod_info = diagnosis.traceability.references.first()
+        let pod_info = diagnosis
+            .traceability
+            .references
+            .first()
             .and_then(|r| r.reasoning_summary.as_ref())
             .cloned()
             .unwrap_or_else(|| "unknown".to_string());
         desc.push_str(&format!("- 目标Pod: {}\n", pod_info));
         desc.push_str(&format!("- 证据数量: {}\n", diagnosis.evidence_refs.len()));
-        
+
         if !diagnosis.conclusions.is_empty() {
             desc.push_str("\n诊断结论:\n");
             for (i, c) in diagnosis.conclusions.iter().enumerate() {
-                desc.push_str(&format!("{}. {} (置信度: {:.0}%)\n", 
-                    i + 1, c.title, c.confidence * 100.0));
+                desc.push_str(&format!(
+                    "{}. {} (置信度: {:.0}%)\n",
+                    i + 1,
+                    c.title,
+                    c.confidence * 100.0
+                ));
             }
         }
 
@@ -341,7 +361,9 @@ impl AlertRuleEngine {
 
     /// 生成根因分析
     fn generate_root_cause(&self, diagnosis: &DiagnosisResult) -> String {
-        diagnosis.conclusions.first()
+        diagnosis
+            .conclusions
+            .first()
             .map(|c| c.title.clone())
             .unwrap_or_else(|| "根因分析进行中".to_string())
     }
@@ -363,19 +385,21 @@ impl AlertRuleEngine {
             AlertSeverity::Medium => "计划处理：持续观察，排查潜在问题",
             AlertSeverity::Low => "观察处理：记录异常，分析模式",
             AlertSeverity::Info => "仅记录：无需处理",
-        }.to_string()
+        }
+        .to_string()
     }
 
     /// 添加到历史
     fn add_to_history(&self, alert: AlertInstance) -> Result<()> {
-        let mut history = write_rwlock(self.alert_history.write(), "Failed to write alert history")?;
+        let mut history =
+            write_rwlock(self.alert_history.write(), "Failed to write alert history")?;
         history.push(alert);
-        
+
         // 限制历史大小
         if history.len() > self.max_history_size {
             history.remove(0);
         }
-        
+
         Ok(())
     }
 
@@ -420,12 +444,12 @@ impl AlertRuleEngine {
         let now = chrono::Utc::now().timestamp();
         let mut active = write_rwlock(self.active_alerts.write(), "Failed to write active alerts")?;
         let initial_count = active.len();
-        
+
         active.retain(|_, alert| {
             let age = now - alert.triggered_at;
             age < max_age_secs as i64
         });
-        
+
         let removed = initial_count - active.len();
         if removed > 0 {
             info!("Cleaned up {} expired alerts", removed);
@@ -451,8 +475,14 @@ pub fn default_alert_rules() -> AlertRuleConfig {
         )
         .with_label("category", "resource")
         .with_label("team", "platform")
-        .with_annotation("runbook", "https://wiki.example.com/runbooks/cpu-contention")
-        .with_annotation("playbook", "https://wiki.example.com/playbooks/cpu-throttling"),
+        .with_annotation(
+            "runbook",
+            "https://wiki.example.com/runbooks/cpu-contention",
+        )
+        .with_annotation(
+            "playbook",
+            "https://wiki.example.com/playbooks/cpu-throttling",
+        ),
     );
 
     // 内存泄漏告警
@@ -513,7 +543,7 @@ pub fn default_alert_rules() -> AlertRuleConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::diagnosis::{DiagnosisResult, DiagnosisStatus, Conclusion};
+    use crate::types::diagnosis::{Conclusion, DiagnosisResult, DiagnosisStatus};
 
     fn create_test_diagnosis() -> DiagnosisResult {
         DiagnosisResult {
@@ -528,27 +558,23 @@ mod tests {
                 matched_condition: None,
                 event_type: None,
             },
-            evidence_refs: vec![
-                crate::types::diagnosis::EvidenceRef {
-                    evidence_id: "e1".to_string(),
-                    evidence_type: Some("cpu".to_string()),
-                    scope_key: None,
-                    role: Some("primary".to_string()),
-                },
-            ],
-            conclusions: vec![
-                Conclusion {
-                    conclusion_id: "c1".to_string(),
-                    title: "CPU资源争抢严重".to_string(),
-                    confidence: 0.92,
-                    evidence_strength: crate::types::diagnosis::EvidenceStrength::High,
-                    severity: Some(2),
-                    details: Some(serde_json::json!({
-                        "description": "CPU资源争抢严重",
-                        "conclusion_type": "manual"
-                    })),
-                    },
-            ],
+            evidence_refs: vec![crate::types::diagnosis::EvidenceRef {
+                evidence_id: "e1".to_string(),
+                evidence_type: Some("cpu".to_string()),
+                scope_key: None,
+                role: Some("primary".to_string()),
+            }],
+            conclusions: vec![Conclusion {
+                conclusion_id: "c1".to_string(),
+                title: "CPU资源争抢严重".to_string(),
+                confidence: 0.92,
+                evidence_strength: crate::types::diagnosis::EvidenceStrength::High,
+                severity: Some(2),
+                details: Some(serde_json::json!({
+                    "description": "CPU资源争抢严重",
+                    "conclusion_type": "manual"
+                })),
+            }],
             recommendations: vec![],
             traceability: crate::types::diagnosis::Traceability {
                 references: vec![],
@@ -562,15 +588,18 @@ mod tests {
     fn test_alert_engine_evaluation() {
         let rules = default_alert_rules();
         let engine = AlertRuleEngine::from_config(rules);
-        
+
         let diagnosis = create_test_diagnosis();
         let evidences = vec![];
-        
-        let results = engine.evaluate(&diagnosis, &evidences).expect("Evaluation should succeed");
-        
+
+        let results = engine
+            .evaluate(&diagnosis, &evidences)
+            .expect("Evaluation should succeed");
+
         // 应该触发 CPU 告警
         assert!(!results.is_empty());
-        let firing_count = results.iter()
+        let firing_count = results
+            .iter()
             .filter(|r| matches!(r, AlertEvaluationResult::Firing(_)))
             .count();
         assert!(firing_count >= 1);
@@ -592,9 +621,13 @@ mod tests {
         let diagnosis = create_test_diagnosis();
         let evidences = vec![];
 
-        let results = engine.evaluate(&diagnosis, &evidences).expect("Evaluation should succeed");
-        
-        assert!(results.iter().any(|r| matches!(r, AlertEvaluationResult::Firing(_))));
+        let results = engine
+            .evaluate(&diagnosis, &evidences)
+            .expect("Evaluation should succeed");
+
+        assert!(results
+            .iter()
+            .any(|r| matches!(r, AlertEvaluationResult::Firing(_))));
     }
 
     #[test]
@@ -609,9 +642,9 @@ mod tests {
             },
             AlertSeverity::Medium,
         );
-        
+
         let engine = AlertRuleEngine::new(vec![rule]);
-        
+
         // 测试用例1：小写标题应该匹配大写模式
         let diagnosis1 = DiagnosisResult {
             schema_version: "diagnosis.v0.2".to_string(),
@@ -626,19 +659,17 @@ mod tests {
                 event_type: None,
             },
             evidence_refs: vec![],
-            conclusions: vec![
-                Conclusion {
-                    conclusion_id: "c2".to_string(),
-                    title: "mysql-connection-failed".to_string(), // 小写标题
-                    confidence: 0.9,
-                    evidence_strength: crate::types::diagnosis::EvidenceStrength::High,
-                    severity: Some(2),
-                    details: Some(serde_json::json!({
-                        "description": "MySQL连接失败",
-                        "conclusion_type": "manual"
-                    })),
-                },
-            ],
+            conclusions: vec![Conclusion {
+                conclusion_id: "c2".to_string(),
+                title: "mysql-connection-failed".to_string(), // 小写标题
+                confidence: 0.9,
+                evidence_strength: crate::types::diagnosis::EvidenceStrength::High,
+                severity: Some(2),
+                details: Some(serde_json::json!({
+                    "description": "MySQL连接失败",
+                    "conclusion_type": "manual"
+                })),
+            }],
             recommendations: vec![],
             traceability: crate::types::diagnosis::Traceability {
                 references: vec![],
@@ -646,11 +677,15 @@ mod tests {
             },
             ai: None,
         };
-        
+
         let evidences = vec![];
-        let results1 = engine.evaluate(&diagnosis1, &evidences).expect("Evaluation should succeed");
-        assert!(results1.iter().any(|r| matches!(r, AlertEvaluationResult::Firing(_))));
-        
+        let results1 = engine
+            .evaluate(&diagnosis1, &evidences)
+            .expect("Evaluation should succeed");
+        assert!(results1
+            .iter()
+            .any(|r| matches!(r, AlertEvaluationResult::Firing(_))));
+
         // 测试用例2：大写标题应该匹配大写模式
         let diagnosis2 = DiagnosisResult {
             schema_version: "diagnosis.v0.2".to_string(),
@@ -665,19 +700,17 @@ mod tests {
                 event_type: None,
             },
             evidence_refs: vec![],
-            conclusions: vec![
-                Conclusion {
-                    conclusion_id: "c2".to_string(),
-                    title: "MySQL-Connection-Error".to_string(), // 大写标题
-                    confidence: 0.9,
-                    evidence_strength: crate::types::diagnosis::EvidenceStrength::High,
-                    severity: Some(2),
-                    details: Some(serde_json::json!({
-                        "description": "MySQL连接错误",
-                        "conclusion_type": "manual"
-                    })),
-                },
-            ],
+            conclusions: vec![Conclusion {
+                conclusion_id: "c2".to_string(),
+                title: "MySQL-Connection-Error".to_string(), // 大写标题
+                confidence: 0.9,
+                evidence_strength: crate::types::diagnosis::EvidenceStrength::High,
+                severity: Some(2),
+                details: Some(serde_json::json!({
+                    "description": "MySQL连接错误",
+                    "conclusion_type": "manual"
+                })),
+            }],
             recommendations: vec![],
             traceability: crate::types::diagnosis::Traceability {
                 references: vec![],
@@ -685,10 +718,14 @@ mod tests {
             },
             ai: None,
         };
-        
-        let results2 = engine.evaluate(&diagnosis2, &evidences).expect("Evaluation should succeed");
-        assert!(results2.iter().any(|r| matches!(r, AlertEvaluationResult::Firing(_))));
-        
+
+        let results2 = engine
+            .evaluate(&diagnosis2, &evidences)
+            .expect("Evaluation should succeed");
+        assert!(results2
+            .iter()
+            .any(|r| matches!(r, AlertEvaluationResult::Firing(_))));
+
         // 测试用例3：不匹配的标题不应该触发
         let diagnosis3 = DiagnosisResult {
             schema_version: "diagnosis.v0.2".to_string(),
@@ -703,19 +740,17 @@ mod tests {
                 event_type: None,
             },
             evidence_refs: vec![],
-            conclusions: vec![
-                Conclusion {
-                    conclusion_id: "c2".to_string(),
-                    title: "postgresql-connection-failed".to_string(), // 不匹配的标题
-                    confidence: 0.9,
-                    evidence_strength: crate::types::diagnosis::EvidenceStrength::High,
-                    severity: Some(2),
-                    details: Some(serde_json::json!({
-                        "description": "PostgreSQL连接失败",
-                        "conclusion_type": "manual"
-                    })),
-                },
-            ],
+            conclusions: vec![Conclusion {
+                conclusion_id: "c2".to_string(),
+                title: "postgresql-connection-failed".to_string(), // 不匹配的标题
+                confidence: 0.9,
+                evidence_strength: crate::types::diagnosis::EvidenceStrength::High,
+                severity: Some(2),
+                details: Some(serde_json::json!({
+                    "description": "PostgreSQL连接失败",
+                    "conclusion_type": "manual"
+                })),
+            }],
             recommendations: vec![],
             traceability: crate::types::diagnosis::Traceability {
                 references: vec![],
@@ -723,8 +758,10 @@ mod tests {
             },
             ai: None,
         };
-        
-        let results3 = engine.evaluate(&diagnosis3, &evidences).expect("Evaluation should succeed");
+
+        let results3 = engine
+            .evaluate(&diagnosis3, &evidences)
+            .expect("Evaluation should succeed");
         assert!(results3.is_empty()); // 不应该触发告警
     }
 
@@ -740,9 +777,9 @@ mod tests {
             },
             AlertSeverity::Medium,
         );
-        
+
         let engine = AlertRuleEngine::new(vec![rule]);
-        
+
         // 测试用例：应该匹配前缀和后缀
         let diagnosis = DiagnosisResult {
             schema_version: "diagnosis.v0.2".to_string(),
@@ -757,19 +794,17 @@ mod tests {
                 event_type: None,
             },
             evidence_refs: vec![],
-            conclusions: vec![
-                Conclusion {
-                    conclusion_id: "c2".to_string(),
-                    title: "Error-Connection-Exception".to_string(), // 匹配前缀和后缀
-                    confidence: 0.9,
-                    evidence_strength: crate::types::diagnosis::EvidenceStrength::High,
-                    severity: Some(2),
-                    details: Some(serde_json::json!({
-                        "description": "连接异常",
-                        "conclusion_type": "manual"
-                    })),
-                },
-            ],
+            conclusions: vec![Conclusion {
+                conclusion_id: "c2".to_string(),
+                title: "Error-Connection-Exception".to_string(), // 匹配前缀和后缀
+                confidence: 0.9,
+                evidence_strength: crate::types::diagnosis::EvidenceStrength::High,
+                severity: Some(2),
+                details: Some(serde_json::json!({
+                    "description": "连接异常",
+                    "conclusion_type": "manual"
+                })),
+            }],
             recommendations: vec![],
             traceability: crate::types::diagnosis::Traceability {
                 references: vec![],
@@ -777,9 +812,13 @@ mod tests {
             },
             ai: None,
         };
-        
+
         let evidences = vec![];
-        let results = engine.evaluate(&diagnosis, &evidences).expect("Evaluation should succeed");
-        assert!(results.iter().any(|r| matches!(r, AlertEvaluationResult::Firing(_))));
+        let results = engine
+            .evaluate(&diagnosis, &evidences)
+            .expect("Evaluation should succeed");
+        assert!(results
+            .iter()
+            .any(|r| matches!(r, AlertEvaluationResult::Firing(_))));
     }
 }

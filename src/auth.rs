@@ -93,7 +93,8 @@ pub fn get_peer_uid(stream: &UnixStream) -> io::Result<u32> {
             libc::SO_PEERCRED,
             &mut credentials as *mut _ as *mut libc::c_void,
             &mut credentials_size,
-        ) == -1 {
+        ) == -1
+        {
             return Err(io::Error::last_os_error());
         }
     }
@@ -148,7 +149,11 @@ mod tests {
 
         let auth_stream = auth_stream.unwrap();
         assert_eq!(auth_stream.peer_uid(), current_uid, "peer_uid 应该匹配");
-        assert_eq!(auth_stream.allowed_uids(), &[current_uid], "allowed_uids 应该正确");
+        assert_eq!(
+            auth_stream.allowed_uids(),
+            &[current_uid],
+            "allowed_uids 应该正确"
+        );
     }
 
     #[tokio::test]
@@ -162,7 +167,11 @@ mod tests {
         assert!(auth_stream.is_err(), "应该拒绝不在允许列表中的 UID");
 
         let err = auth_stream.unwrap_err();
-        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "错误类型应该是 PermissionDenied");
+        assert_eq!(
+            err.kind(),
+            io::ErrorKind::PermissionDenied,
+            "错误类型应该是 PermissionDenied"
+        );
     }
 
     #[tokio::test]

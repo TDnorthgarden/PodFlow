@@ -1,11 +1,11 @@
-use criterion::{black_box, criterion_group, criterion_main, Criterion, BenchmarkId, Throughput};
-use podflow::diagnosis::engine::{RuleEngine, Rule};
+use criterion::{black_box, criterion_group, criterion_main, BenchmarkId, Criterion, Throughput};
+use podflow::diagnosis::engine::{Rule, RuleEngine};
 use podflow::diagnosis::trend_rule::{TrendRule, TrendRuleConfig};
 use podflow::types::diagnosis::{
-    DiagnosisResult, DiagnosisStatus, Conclusion, EvidenceRef, EvidenceStrength,
-    RuntimeInfo, TriggerInfo, Traceability,
+    Conclusion, DiagnosisResult, DiagnosisStatus, EvidenceRef, EvidenceStrength, RuntimeInfo,
+    Traceability, TriggerInfo,
 };
-use podflow::types::evidence::{Evidence, CollectionMeta, TimeWindow, Scope, Attribution};
+use podflow::types::evidence::{Attribution, CollectionMeta, Evidence, Scope, TimeWindow};
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
@@ -66,18 +66,16 @@ fn create_test_diagnosis() -> DiagnosisResult {
             scope_key: None,
             role: Some("primary".to_string()),
         }],
-        conclusions: vec![
-            Conclusion {
-                conclusion_id: "conclusion-1".to_string(),
-                title: "High memory usage detected".to_string(),
-                confidence: 0.85,
-                evidence_strength: EvidenceStrength::High,
-                severity: Some(7),
-                details: Some(serde_json::json!({
-                    "description": "Memory usage is above 80%"
-                })),
-            },
-        ],
+        conclusions: vec![Conclusion {
+            conclusion_id: "conclusion-1".to_string(),
+            title: "High memory usage detected".to_string(),
+            confidence: 0.85,
+            evidence_strength: EvidenceStrength::High,
+            severity: Some(7),
+            details: Some(serde_json::json!({
+                "description": "Memory usage is above 80%"
+            })),
+        }],
         recommendations: vec![],
         traceability: Traceability {
             references: vec![],
@@ -110,7 +108,11 @@ fn benchmark_rule_evaluation(c: &mut Criterion) {
                     // 添加数据点
                     let base_time = chrono::Utc::now().timestamp_millis();
                     for i in 0..10 {
-                        rule.add_data_point(base_time + i * 1000, metric_value + i as f64 * 0.5);
+                        rule.add_data_point(
+                            "",
+                            base_time + i * 1000,
+                            metric_value + i as f64 * 0.5,
+                        );
                     }
 
                     // 评估规则
@@ -167,9 +169,9 @@ fn benchmark_alert_routing(c: &mut Criterion) {
 
                     // 模拟告警匹配
                     let alert_name = "alert-pattern-50";
-                    let matched = patterns.iter().any(|p| {
-                        p.contains("pattern") && alert_name.contains("pattern")
-                    });
+                    let matched = patterns
+                        .iter()
+                        .any(|p| p.contains("pattern") && alert_name.contains("pattern"));
 
                     black_box(matched)
                 });
@@ -216,10 +218,7 @@ fn benchmark_evidence_processing(c: &mut Criterion) {
                 b.iter(|| {
                     let mut metric_summary = HashMap::new();
                     for i in 0..metric_count {
-                        metric_summary.insert(
-                            format!("metric_{}", i),
-                            50.0 + i as f64 * 0.1,
-                        );
+                        metric_summary.insert(format!("metric_{}", i), 50.0 + i as f64 * 0.1);
                     }
 
                     // 计算平均值
@@ -353,14 +352,18 @@ fn benchmark_event_latency(c: &mut Criterion) {
     group.bench_function("single_event_processing", |b| {
         b.iter(|| {
             let start_time = Instant::now();
-            
+
             // 模拟事件处理
             let evidence = create_test_evidence(75.0);
             let _json = serde_json::to_string(&evidence).unwrap();
-            
+
             let elapsed = start_time.elapsed();
-            assert!(elapsed.as_millis() < 100, "Event processing should be <100ms, got {:?}", elapsed);
-            
+            assert!(
+                elapsed.as_millis() < 100,
+                "Event processing should be <100ms, got {:?}",
+                elapsed
+            );
+
             black_box(elapsed)
         });
     });
@@ -373,21 +376,25 @@ fn benchmark_event_latency(c: &mut Criterion) {
             |b, &batch_size| {
                 b.iter(|| {
                     let start_time = Instant::now();
-                    
+
                     let mut evidences = Vec::new();
                     for i in 0..batch_size {
                         evidences.push(create_test_evidence(50.0 + i as f64 * 0.1));
                     }
-                    
+
                     // 批量处理
                     for evidence in &evidences {
                         let _json = serde_json::to_string(&evidence).unwrap();
                     }
-                    
+
                     let elapsed = start_time.elapsed();
                     let avg_latency = elapsed.as_millis() / batch_size as u128;
-                    assert!(avg_latency < 100, "Average event latency should be <100ms, got {}", avg_latency);
-                    
+                    assert!(
+                        avg_latency < 100,
+                        "Average event latency should be <100ms, got {}",
+                        avg_latency
+                    );
+
                     black_box(elapsed)
                 });
             },
@@ -415,21 +422,25 @@ fn benchmark_batch_processing(c: &mut Criterion) {
                 b.iter(|| {
                     rt.block_on(async {
                         let start_time = Instant::now();
-                        
+
                         // 创建批量数据
                         let mut batch_data = Vec::new();
                         for i in 0..batch_size {
                             let evidence = create_test_evidence(50.0 + i as f64 * 0.01);
                             batch_data.push(evidence);
                         }
-                        
+
                         // 模拟批量处理
                         let batch_json = serde_json::to_string(&batch_data).unwrap();
                         let _processed: Vec<Evidence> = serde_json::from_str(&batch_json).unwrap();
-                        
+
                         let elapsed = start_time.elapsed();
-                        assert!(elapsed.as_secs() < 1, "Batch processing should be <1s, got {:?}", elapsed);
-                        
+                        assert!(
+                            elapsed.as_secs() < 1,
+                            "Batch processing should be <1s, got {:?}",
+                            elapsed
+                        );
+
                         black_box(elapsed)
                     });
                 });
@@ -442,16 +453,16 @@ fn benchmark_batch_processing(c: &mut Criterion) {
         b.iter(|| {
             rt.block_on(async {
                 let start_time = Instant::now();
-                
+
                 // 模拟批量刷新逻辑
                 let (tx, mut rx) = mpsc::channel(1000);
-                
+
                 // 发送数据
                 for i in 0..50 {
                     let evidence = create_test_evidence(50.0 + i as f64 * 0.1);
                     let _ = tx.send(evidence).await;
                 }
-                
+
                 // 模拟批量接收和处理
                 let mut batch = Vec::new();
                 while let Some(item) = rx.recv().await {
@@ -460,10 +471,14 @@ fn benchmark_batch_processing(c: &mut Criterion) {
                         break;
                     }
                 }
-                
+
                 let elapsed = start_time.elapsed();
-                assert!(elapsed.as_millis() <= 1000, "Batch flush should be <=1000ms, got {:?}", elapsed);
-                
+                assert!(
+                    elapsed.as_millis() <= 1000,
+                    "Batch flush should be <=1000ms, got {:?}",
+                    elapsed
+                );
+
                 black_box(elapsed)
             });
         });
@@ -486,7 +501,7 @@ fn benchmark_high_throughput(c: &mut Criterion) {
         b.iter(|| {
             rt.block_on(async {
                 let start_time = Instant::now();
-                
+
                 // 创建并发任务来模拟高吞吐量
                 let mut handles = vec![];
                 for i in 0..100 {
@@ -496,18 +511,22 @@ fn benchmark_high_throughput(c: &mut Criterion) {
                     });
                     handles.push(handle);
                 }
-                
+
                 // 等待所有任务完成
                 for handle in handles {
                     let _ = handle.await;
                 }
-                
+
                 let elapsed = start_time.elapsed();
-                
+
                 // 验证吞吐量要求
                 let events_per_sec = 1000.0 / elapsed.as_secs_f64();
-                assert!(events_per_sec >= 1000.0, "Should process >=1000 events/sec, got {:.2}", events_per_sec);
-                
+                assert!(
+                    events_per_sec >= 1000.0,
+                    "Should process >=1000 events/sec, got {:.2}",
+                    events_per_sec
+                );
+
                 black_box(elapsed)
             });
         });
@@ -518,7 +537,7 @@ fn benchmark_high_throughput(c: &mut Criterion) {
         b.iter(|| {
             rt.block_on(async {
                 let start_time = Instant::now();
-                
+
                 let mut handles = vec![];
                 for _batch in 0..5 {
                     for i in 0..200 {
@@ -528,22 +547,26 @@ fn benchmark_high_throughput(c: &mut Criterion) {
                         });
                         handles.push(handle);
                     }
-                    
+
                     // 短暂休息以模拟真实场景
                     tokio::time::sleep(Duration::from_millis(10)).await;
                 }
-                
+
                 // 等待所有任务完成
                 for handle in handles {
                     let _ = handle.await;
                 }
-                
+
                 let elapsed = start_time.elapsed();
                 let total_events = 1000;
                 let events_per_sec = total_events as f64 / elapsed.as_secs_f64();
-                
-                assert!(events_per_sec >= 1000.0, "Sustained throughput should be >=1000 events/sec, got {:.2}", events_per_sec);
-                
+
+                assert!(
+                    events_per_sec >= 1000.0,
+                    "Sustained throughput should be >=1000 events/sec, got {:.2}",
+                    events_per_sec
+                );
+
                 black_box(elapsed)
             });
         });
@@ -578,11 +601,11 @@ fn benchmark_memory_optimization(c: &mut Criterion) {
                 for i in 0..100 {
                     evidences.push(create_test_evidence(50.0 + i as f64 * 0.1));
                 }
-                
+
                 // 清空并复用
                 evidences.clear();
                 evidences.reserve(100);
-                
+
                 black_box(evidences.capacity())
             });
         });
@@ -593,7 +616,7 @@ fn benchmark_memory_optimization(c: &mut Criterion) {
         b.iter(|| {
             rt.block_on(async {
                 let (tx, rx) = mpsc::channel(1000);
-                
+
                 // 生产者
                 let producer = tokio::spawn(async move {
                     for i in 0..1000 {
@@ -601,7 +624,7 @@ fn benchmark_memory_optimization(c: &mut Criterion) {
                         let _ = tx.send(evidence).await;
                     }
                 });
-                
+
                 // 消费者（流式处理）
                 let consumer = tokio::spawn(async move {
                     let mut count = 0;
@@ -614,10 +637,10 @@ fn benchmark_memory_optimization(c: &mut Criterion) {
                     }
                     count
                 });
-                
+
                 let _ = producer.await;
                 let processed = consumer.await.unwrap();
-                
+
                 black_box(processed)
             });
         });

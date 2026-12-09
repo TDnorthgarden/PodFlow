@@ -6,10 +6,10 @@
 //! - 分布偏移（Distribution Shift）
 //! - 离群值检测（3-sigma）
 
+use crate::diagnosis::engine::Rule;
 use crate::types::diagnosis::*;
 use crate::types::evidence::Evidence;
-use crate::diagnosis::engine::Rule;
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 
 /// 异常类型
@@ -39,13 +39,20 @@ pub struct StatisticalRule {
     pub threshold: f64,
     pub conclusion_title: String,
     pub severity: u8,
-    /// 历史数据缓存（用于计算统计量）
-    history: Arc<Mutex<VecDeque<f64>>>,
-    /// 最大缓存大小
+    /// 每个 scope 的历史数据缓存（用于计算统计量）
+    history: Arc<Mutex<HashMap<String, VecDeque<f64>>>>,
+    /// scope 访问顺序，用于 LRU 淘汰
+    scope_lru: Arc<Mutex<VecDeque<String>>>,
+    /// 每个 scope 的最大缓存大小
     max_history_size: usize,
+    /// 最大 scope 数量，防止内存无界增长
+    max_scopes: usize,
 }
 
 impl StatisticalRule {
+    // This is the public constructor for StatisticalRule; its parameters are the
+    // canonical rule fields and boxing/grouping them would break the public API.
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         name: &str,
         evidence_type: &str,
@@ -58,7 +65,7 @@ impl StatisticalRule {
     ) -> Self {
         // 根据窗口计算最大缓存（假设每秒一个样本）
         let max_history_size = window_secs as usize;
-        
+
         Self {
             name: name.to_string(),
             evidence_type: evidence_type.to_string(),
@@ -68,33 +75,58 @@ impl StatisticalRule {
             threshold,
             conclusion_title: conclusion_title.to_string(),
             severity,
-            history: Arc::new(Mutex::new(VecDeque::with_capacity(max_history_size))),
+            history: Arc::new(Mutex::new(HashMap::new())),
+            scope_lru: Arc::new(Mutex::new(VecDeque::new())),
             max_history_size,
+            max_scopes: 1024,
         }
     }
 
     /// 添加历史数据点
-    pub fn add_history(&self, value: f64) {
-        if let Ok(mut history) = self.history.lock() {
-            if history.len() >= self.max_history_size {
-                history.pop_front();
-            }
-            history.push_back(value);
+    pub fn add_history(&self, scope_key: &str, value: f64) {
+        let mut history = self.history.lock().unwrap_or_else(|e| e.into_inner());
+        let mut lru = self.scope_lru.lock().unwrap_or_else(|e| e.into_inner());
+
+        if !history.contains_key(scope_key) {
+            history.insert(
+                scope_key.to_string(),
+                VecDeque::with_capacity(self.max_history_size),
+            );
         }
+
+        // 更新 LRU 顺序
+        if let Some(pos) = lru.iter().position(|k| k == scope_key) {
+            lru.remove(pos);
+        }
+        lru.push_back(scope_key.to_string());
+
+        // 淘汰最久未使用的 scope
+        while history.len() > self.max_scopes {
+            if let Some(oldest) = lru.pop_front() {
+                history.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+
+        let deque = history.get_mut(scope_key).expect("scope_key just inserted");
+        if deque.len() >= self.max_history_size {
+            deque.pop_front();
+        }
+        deque.push_back(value);
     }
 
     /// 计算历史统计量（均值、标准差）
-    fn calculate_statistics(&self) -> Option<(f64, f64)> {
+    fn calculate_statistics(&self, scope_key: &str) -> Option<(f64, f64)> {
         let history = self.history.lock().ok()?;
-        if history.len() < 2 {
+        let deque = history.get(scope_key)?;
+        if deque.len() < 2 {
             return None;
         }
 
-        let mean: f64 = history.iter().sum::<f64>() / history.len() as f64;
-        let variance: f64 = history
-            .iter()
-            .map(|x| (x - mean).powi(2))
-            .sum::<f64>() / (history.len() - 1) as f64;
+        let mean: f64 = deque.iter().sum::<f64>() / deque.len() as f64;
+        let variance: f64 =
+            deque.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / (deque.len() - 1) as f64;
         let std_dev = variance.sqrt();
 
         Some((mean, std_dev))
@@ -152,11 +184,12 @@ impl Rule for StatisticalRule {
         // 获取当前指标值
         let current_value = evidence.metric_summary.get(&self.metric_name)?;
 
-        // 添加到历史
-        self.add_history(*current_value);
+        // 按 scope 隔离历史数据
+        let scope_key = &evidence.scope.scope_key;
+        self.add_history(scope_key, *current_value);
 
-        // 获取历史统计量
-        let stats = self.calculate_statistics()?;
+        // 获取本 scope 的历史统计量
+        let stats = self.calculate_statistics(scope_key)?;
         let (mean, std_dev) = stats;
 
         let triggered = match self.anomaly_type {
@@ -164,7 +197,7 @@ impl Rule for StatisticalRule {
                 // 检测突增
                 if let Some(prev_value) = {
                     let history = self.history.lock().ok()?;
-                    history.iter().rev().nth(1).copied()
+                    history.get(scope_key)?.iter().rev().nth(1).copied()
                 } {
                     *current_value > mean && self.detect_sudden_change(*current_value, prev_value)
                 } else {
@@ -175,7 +208,7 @@ impl Rule for StatisticalRule {
                 // 检测突降
                 if let Some(prev_value) = {
                     let history = self.history.lock().ok()?;
-                    history.iter().rev().nth(1).copied()
+                    history.get(scope_key)?.iter().rev().nth(1).copied()
                 } {
                     *current_value < mean && self.detect_sudden_change(*current_value, prev_value)
                 } else {
@@ -242,8 +275,8 @@ pub fn create_default_statistical_rules() -> Vec<Box<dyn Rule>> {
             "network",
             "latency_p99_ms",
             AnomalyType::SuddenSpike,
-            60,   // 60秒窗口
-            3.0,  // 超过基线3倍
+            60,  // 60秒窗口
+            3.0, // 超过基线3倍
             "网络延迟突发性跃迁，可能存在网络拥塞",
             8,
         )),
@@ -252,8 +285,8 @@ pub fn create_default_statistical_rules() -> Vec<Box<dyn Rule>> {
             "block_io",
             "io_latency_ms",
             AnomalyType::OutlierDetection,
-            300,  // 5分钟窗口
-            3.0,  // 3-sigma
+            300, // 5分钟窗口
+            3.0, // 3-sigma
             "I/O 延迟出现离群值，可能存在存储设备异常",
             7,
         )),
@@ -262,8 +295,8 @@ pub fn create_default_statistical_rules() -> Vec<Box<dyn Rule>> {
             "cgroup_contention",
             "cpu_usage_percent",
             AnomalyType::VarianceIncrease,
-            120,  // 2分钟窗口
-            2.5,  // 2.5-sigma
+            120, // 2分钟窗口
+            2.5, // 2.5-sigma
             "CPU使用率波动异常，存在不稳定性",
             6,
         )),
@@ -274,7 +307,7 @@ pub fn create_default_statistical_rules() -> Vec<Box<dyn Rule>> {
             "net_rx_softirq_rate",
             AnomalyType::VarianceIncrease,
             60,  // 1分钟窗口
-            3.0,  // 3-sigma
+            3.0, // 3-sigma
             "NET_RX 软中断速率出现突发性峰值，可能存在瞬时流量冲击",
             7,
         )),
@@ -284,7 +317,7 @@ pub fn create_default_statistical_rules() -> Vec<Box<dyn Rule>> {
             "softirq_latency_p99_us",
             AnomalyType::VarianceIncrease,
             60,  // 1分钟窗口
-            2.0,  // 2-sigma
+            2.0, // 2-sigma
             "软中断延迟波动异常，报文处理稳定性下降",
             6,
         )),
@@ -295,10 +328,10 @@ pub fn create_default_statistical_rules() -> Vec<Box<dyn Rule>> {
 mod tests {
     use super::*;
     use std::collections::HashMap;
-    use crate::types::diagnosis::Conclusion;
-    use crate::types::evidence::{CollectionMeta, TimeWindow, Scope, Attribution};
 
-    fn create_test_evidence(value: f64) -> Evidence {
+    use crate::types::evidence::{Attribution, CollectionMeta, Scope, TimeWindow};
+
+    fn create_test_evidence(value: f64, scope_key: &str) -> Evidence {
         let mut metric_summary = HashMap::new();
         metric_summary.insert("latency_p99_ms".to_string(), value);
         let now = chrono::Utc::now().timestamp_millis();
@@ -319,7 +352,10 @@ mod tests {
                 end_time_ms: now,
                 collection_interval_ms: Some(1000),
             },
-            scope: Scope::default(),
+            scope: Scope {
+                scope_key: scope_key.to_string(),
+                ..Default::default()
+            },
             selection: None,
             metric_summary,
             events_topology: vec![],
@@ -343,12 +379,50 @@ mod tests {
 
         // 添加正常历史数据（均值~10）
         for i in 0..5 {
-            rule.add_history(10.0 + i as f64 * 0.1);
+            rule.add_history("scope-a", 10.0 + i as f64 * 0.1);
         }
 
         // 测试异常值
-        let evidence = create_test_evidence(50.0); // 5倍于均值
+        let evidence = create_test_evidence(50.0, "scope-a"); // 5倍于均值
         let result = rule.evaluate(&evidence);
         assert!(result.is_some());
+    }
+
+    #[test]
+    fn test_statistical_rule_scope_isolation() {
+        let rule = StatisticalRule::new(
+            "test_scope_isolation",
+            "network",
+            "latency_p99_ms",
+            AnomalyType::OutlierDetection,
+            10,
+            2.0,
+            "Test scope isolation",
+            5,
+        );
+
+        // scope A 保持平稳
+        for i in 0..5 {
+            rule.add_history("scope-a", 10.0 + i as f64 * 0.1);
+        }
+
+        // scope B 产生突增
+        for _ in 0..5 {
+            rule.add_history("scope-b", 100.0);
+        }
+
+        // A 的下一个正常值不应被 B 污染
+        let a_evidence = create_test_evidence(10.0, "scope-a");
+        assert!(
+            rule.evaluate(&a_evidence).is_none(),
+            "scope A should remain stable"
+        );
+
+        // B 的异常值应触发
+        let b_evidence = create_test_evidence(200.0, "scope-b");
+        assert!(
+            rule.evaluate(&b_evidence).is_some(),
+            "scope B should trigger outlier"
+        );
     }
 }

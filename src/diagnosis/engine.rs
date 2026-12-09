@@ -1,12 +1,15 @@
-use crate::types::diagnosis::*;
-use crate::types::evidence::Evidence;
 use crate::diagnosis::correlation_rule::create_default_correlation_rules;
 use crate::diagnosis::statistical_rule::create_default_statistical_rules;
 use crate::diagnosis::trend_rule::create_default_trend_rules;
+use crate::types::diagnosis::*;
+use crate::types::evidence::Evidence;
+use std::collections::HashSet;
 
 /// 规则引擎 - 基于阈值型规则生成诊断结论（第 1 周 PoC）
 pub struct RuleEngine {
     rules: Vec<Box<dyn Rule>>,
+    /// 内置默认规则的 rule_id 集合，用于识别与动态规则同名冲突。
+    default_rule_ids: HashSet<String>,
 }
 
 /// 规则 trait
@@ -83,7 +86,11 @@ impl Rule for ThresholdRule {
             let confidence = calculate_confidence(*metric_value, self.threshold, self.operator);
 
             Some(Conclusion {
-                conclusion_id: format!("con-{}-{}", self.name, &evidence.evidence_id[..8.min(evidence.evidence_id.len())]),
+                conclusion_id: format!(
+                    "con-{}-{}",
+                    self.name,
+                    &evidence.evidence_id[..8.min(evidence.evidence_id.len())]
+                ),
                 title: self.conclusion_title.clone(),
                 confidence,
                 evidence_strength: if confidence > 0.8 {
@@ -131,14 +138,22 @@ fn calculate_confidence(value: f64, threshold: f64, op: ThresholdOperator) -> f6
 
 impl RuleEngine {
     pub fn new() -> Self {
-        let mut engine = Self { rules: Vec::new() };
+        let mut engine = Self {
+            rules: Vec::new(),
+            default_rule_ids: HashSet::new(),
+        };
         engine.register_default_rules();
+        // 记录所有默认规则的名称，用于后续冲突检测。
+        engine.default_rule_ids = engine.rules.iter().map(|r| r.name().to_string()).collect();
         engine
     }
 
     /// 创建空的规则引擎（用于动态规则管理）
     pub fn new_empty() -> Self {
-        Self { rules: Vec::new() }
+        Self {
+            rules: Vec::new(),
+            default_rule_ids: HashSet::new(),
+        }
     }
 
     /// 注册默认规则集（第 1 周 PoC 最小规则集）
@@ -390,6 +405,21 @@ impl RuleEngine {
         self.rules.push(rule);
     }
 
+    /// 返回 true 当 rule_id 与内置默认规则同名。
+    pub fn contains_rule(&self, id: &str) -> bool {
+        self.default_rule_ids.contains(id)
+    }
+
+    /// 返回所有内置默认规则的 rule_id 列表（用于冲突检测与状态展示）。
+    pub fn rule_ids(&self) -> Vec<String> {
+        self.default_rule_ids.iter().cloned().collect()
+    }
+
+    /// 返回当前引擎中规则数量（含默认规则与动态规则）
+    pub fn rule_count(&self) -> usize {
+        self.rules.len()
+    }
+
     /// 运行诊断引擎
     pub fn diagnose(&self, evidence_list: &[Evidence]) -> DiagnosisResult {
         let mut conclusions = Vec::new();
@@ -443,7 +473,9 @@ impl RuleEngine {
                 for event in &evidence.events_topology {
                     let (title, severity) = match event.event_type.as_str() {
                         "softirq_latency_high" => ("软中断处理延迟异常，报文处理可能被阻塞", 8),
-                        "ksoftirqd_active" => ("ksoftirqd 内核线程活动频繁，软中断已卸载到进程上下文", 9),
+                        "ksoftirqd_active" => {
+                            ("ksoftirqd 内核线程活动频繁，软中断已卸载到进程上下文", 9)
+                        }
                         "softirq_imbalance" => ("软中断 CPU 分布严重不均，部分 CPU 过载", 7),
                         _ => continue,
                     };
@@ -497,22 +529,25 @@ impl RuleEngine {
         }
 
         // 按置信度排序
-        conclusions.sort_by(|a, b| b.confidence.partial_cmp(&a.confidence).unwrap_or(std::cmp::Ordering::Equal));
+        conclusions.sort_by(|a, b| {
+            b.confidence
+                .partial_cmp(&a.confidence)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
         recommendations.sort_by(|a, b| a.priority.cmp(&b.priority));
 
         // 构建可追溯性
         let traceability = build_traceability(&conclusions, &evidence_refs);
 
         // 确定状态
-        let status = if conclusions.is_empty() {
-            DiagnosisStatus::Done
-        } else {
-            DiagnosisStatus::Done
-        };
+        let status = DiagnosisStatus::Done;
 
         DiagnosisResult {
             schema_version: "diagnosis.v0.2".to_string(),
-            task_id: evidence_list.first().map(|e| e.task_id.clone()).unwrap_or_default(),
+            task_id: evidence_list
+                .first()
+                .map(|e| e.task_id.clone())
+                .unwrap_or_default(),
             status,
             runtime: None,
             trigger: TriggerInfo {
@@ -557,9 +592,7 @@ fn generate_recommendation(conclusion: &Conclusion, evidence: &Evidence) -> Reco
                 "优化系统调用模式，考虑使用缓存或减少不必要的调用"
             }
         }
-        "fs_stall" => {
-            "检查文件系统类型、挂载参数、底层存储性能"
-        }
+        "fs_stall" => "检查文件系统类型、挂载参数、底层存储性能",
         "cgroup_contention" => {
             if conclusion.title.contains("CPU") {
                 "调整 CPU limit/request 配比，考虑横向扩容或优化代码效率"
@@ -582,9 +615,7 @@ fn generate_recommendation(conclusion: &Conclusion, evidence: &Evidence) -> Reco
                 "检查网络吞吐量和软中断分布，考虑启用 RPS/RFS/XDP 优化"
             }
         }
-        "oom_events" => {
-            "紧急扩容内存限制、检查内存泄漏、优化内存使用模式"
-        }
+        "oom_events" => "紧急扩容内存限制、检查内存泄漏、优化内存使用模式",
         _ => "查看相关监控指标，定位异常根因",
     };
 
@@ -613,10 +644,7 @@ fn build_traceability(conclusions: &[Conclusion], evidence_refs: &[EvidenceRef])
         references.push(TraceabilityRef {
             conclusion_id: conclusion.conclusion_id.clone(),
             evidence_ids: supporting_evidence,
-            reasoning_summary: Some(format!(
-                "基于 {} 的阈值规则触发",
-                conclusion.title
-            )),
+            reasoning_summary: Some(format!("基于 {} 的阈值规则触发", conclusion.title)),
         });
     }
 
@@ -629,5 +657,48 @@ fn build_traceability(conclusions: &[Conclusion], evidence_refs: &[EvidenceRef])
 impl Default for RuleEngine {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_rule_ids_contains_builtin_rules() {
+        let engine = RuleEngine::new();
+        let ids = engine.rule_ids();
+        assert!(!ids.is_empty());
+        assert!(ids.contains(&"network_latency_p99_high".to_string()));
+        assert!(ids.contains(&"block_io_latency_p99_high".to_string()));
+    }
+
+    #[test]
+    fn test_contains_rule_distinguishes_builtin_and_dynamic() {
+        let mut engine = RuleEngine::new_empty();
+        assert!(!engine.contains_rule("network_latency_p99_high"));
+        assert!(engine.rule_ids().is_empty());
+
+        engine.add_rule(Box::new(ThresholdRule::new(
+            "dynamic_rule",
+            "network",
+            "latency_ms",
+            100.0,
+            ThresholdOperator::GreaterThan,
+            "Dynamic",
+            5,
+        )));
+
+        // 动态规则不应被识别为内置规则
+        assert!(!engine.contains_rule("dynamic_rule"));
+        assert!(engine.rule_ids().is_empty());
+    }
+
+    #[test]
+    fn test_new_engine_has_builtin_rules() {
+        let engine = RuleEngine::new();
+        assert!(engine.rule_count() > 0);
+        assert!(engine.contains_rule("network_latency_p99_high"));
+        assert!(!engine.contains_rule("nonexistent_rule"));
     }
 }

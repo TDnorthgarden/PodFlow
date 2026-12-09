@@ -3,12 +3,7 @@
 //! 通过 `X-API-Key` 或 `Authorization: Bearer <key>` 请求头验证 API 访问。
 //! 若配置中未设置 api_key，则跳过认证（开发模式）。
 
-use axum::{
-    extract::Request,
-    http::StatusCode,
-    middleware::Next,
-    response::Response,
-};
+use axum::{extract::Request, http::StatusCode, middleware::Next, response::Response};
 
 /// API Key 认证配置
 #[derive(Clone)]

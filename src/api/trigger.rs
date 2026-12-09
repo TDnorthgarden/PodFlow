@@ -1,20 +1,24 @@
-use axum::{extract::{Json, State}, routing::post, Router};
+use axum::{
+    extract::{Json, State},
+    routing::post,
+    Router,
+};
 use serde::Deserialize;
 use std::sync::Arc;
 
-use crate::ai::async_bridge::{AiTaskQueue, AiTask, AiTaskPriority};
+use crate::ai::async_bridge::{AiTask, AiTaskPriority, AiTaskQueue};
 use crate::ai::{AiAdapter, EvidenceSufficiency};
+use crate::api::blocking::spawn_blocking_collect;
+use crate::api::condition::TriggerError;
 use crate::collector::block_io::{run_block_io_collect_poc, BlockIoCollectorConfig};
 use crate::collector::cgroup_contention::{collect_from_base_path, CgroupContentionConfig};
+use crate::collector::fs_stall::{run_fs_stall_collect_poc, FsStallCollectorConfig};
 use crate::collector::network::{run_network_collect_poc, NetworkCollectorConfig};
 use crate::collector::nri_mapping_v2::NriMappingTableV2;
 use crate::collector::syscall_latency::{run_syscall_collect_poc, SyscallCollectorConfig};
-use crate::collector::fs_stall::{run_fs_stall_collect_poc, FsStallCollectorConfig};
-use crate::diagnosis::engine::RuleEngine;
+use crate::diagnosis::rule_manager::RuleManager;
 use crate::publisher::ResultPublisher;
-use crate::types::evidence::{NetworkTarget, PodInfo, TimeWindow, Evidence};
-use crate::api::condition::TriggerError;
-use crate::api::blocking::spawn_blocking_collect;
+use crate::types::evidence::{Evidence, NetworkTarget, PodInfo, TimeWindow};
 
 #[derive(Debug, Deserialize)]
 pub struct TriggerRequest {
@@ -51,25 +55,36 @@ pub struct CollectionOptions {
     pub target_pids: Option<Vec<u32>>,
 }
 
+/// 触发器路由共享状态
+#[derive(Clone)]
+pub struct TriggerState {
+    pub nri_table: Arc<NriMappingTableV2>,
+    pub rule_manager: Arc<RuleManager>,
+    pub ai_queue: Option<Arc<AiTaskQueue>>,
+    pub ai_adapter: Option<Arc<AiAdapter>>,
+    pub publisher: Arc<ResultPublisher>,
+}
+
 /// 创建触发器路由
 ///
-/// 需要传入共享的 NriMappingTableV2 用于证据采集
-/// 可选传入 AI 任务队列和 AI 适配器用于异步 AI 增强
-pub fn router(nri_table: Arc<NriMappingTableV2>, ai_queue: Option<Arc<AiTaskQueue>>, ai_adapter: Option<Arc<AiAdapter>>) -> Router {
+/// 需要传入共享的 TriggerState，包含 NRI 映射表、规则管理器、
+/// 可选的 AI 任务队列和 AI 适配器，以及结果发布器。
+pub fn router(state: TriggerState) -> Router {
     Router::new()
         .route("/v1/diagnostics:trigger", post(trigger_handler))
-        .with_state((nri_table, ai_queue, ai_adapter))
+        .with_state(state)
 }
 
 async fn trigger_handler(
-    State((nri_table, ai_queue, ai_adapter)): State<(Arc<NriMappingTableV2>, Option<Arc<AiTaskQueue>>, Option<Arc<AiAdapter>>)>,
-    Json(req): Json<TriggerRequest>
+    State(state): State<TriggerState>,
+    Json(req): Json<TriggerRequest>,
 ) -> Result<Json<serde_json::Value>, TriggerError> {
     let task_id = uuid::Uuid::new_v4().to_string();
     let start_time = chrono::Utc::now().timestamp_millis();
 
     // 确定需要采集的证据类型
-    let evidence_types = req.collection_options
+    let evidence_types = req
+        .collection_options
         .as_ref()
         .and_then(|o| o.requested_evidence_types.clone())
         .unwrap_or_else(|| vec!["network".to_string(), "block_io".to_string()]);
@@ -77,7 +92,7 @@ async fn trigger_handler(
     let mut evidences: Vec<Evidence> = Vec::new();
 
     // NRI 映射表已接入：通过 axum State 从全局状态传入
-    let nri_table: Option<Arc<NriMappingTableV2>> = Some(nri_table);
+    let nri_table: Option<Arc<NriMappingTableV2>> = Some(Arc::clone(&state.nri_table));
 
     // 采集 network 证据
     if evidence_types.contains(&"network".to_string()) {
@@ -96,15 +111,25 @@ async fn trigger_handler(
             container_id: None,
             cgroup_id: req.target.as_ref().and_then(|t| t.cgroup_id.clone()),
             network_target: req.target.as_ref().and_then(|t| t.network_target.clone()),
-            requested_metrics: extract_string_list(&req.collection_options, "network", "requested_metrics_by_type"),
-            requested_events: extract_string_list(&req.collection_options, "network", "requested_events_by_type"),
+            requested_metrics: extract_string_list(
+                &req.collection_options,
+                "network",
+                "requested_metrics_by_type",
+            ),
+            requested_events: extract_string_list(
+                &req.collection_options,
+                "network",
+                "requested_events_by_type",
+            ),
             nri_table: nri_table.clone(),
-            target_pids: req.collection_options.as_ref().and_then(|o| o.target_pids.clone()),
+            target_pids: req
+                .collection_options
+                .as_ref()
+                .and_then(|o| o.target_pids.clone()),
         };
 
-        let evidence = spawn_blocking_collect(move || {
-            Ok(run_network_collect_poc(network_cfg)?)
-        }).await?;
+        let evidence =
+            spawn_blocking_collect(move || Ok(run_network_collect_poc(network_cfg)?)).await?;
         evidences.push(evidence);
     }
 
@@ -124,15 +149,25 @@ async fn trigger_handler(
             }),
             container_id: None,
             cgroup_id: req.target.as_ref().and_then(|t| t.cgroup_id.clone()),
-            requested_metrics: extract_string_list(&req.collection_options, "block_io", "requested_metrics_by_type"),
-            requested_events: extract_string_list(&req.collection_options, "block_io", "requested_events_by_type"),
+            requested_metrics: extract_string_list(
+                &req.collection_options,
+                "block_io",
+                "requested_metrics_by_type",
+            ),
+            requested_events: extract_string_list(
+                &req.collection_options,
+                "block_io",
+                "requested_events_by_type",
+            ),
             nri_table: nri_table.clone(),
-            target_pids: req.collection_options.as_ref().and_then(|o| o.target_pids.clone()),
+            target_pids: req
+                .collection_options
+                .as_ref()
+                .and_then(|o| o.target_pids.clone()),
         };
 
-        let evidence = spawn_blocking_collect(move || {
-            Ok(run_block_io_collect_poc(block_io_cfg)?)
-        }).await?;
+        let evidence =
+            spawn_blocking_collect(move || Ok(run_block_io_collect_poc(block_io_cfg)?)).await?;
         evidences.push(evidence);
     }
 
@@ -152,14 +187,21 @@ async fn trigger_handler(
             }),
             container_id: None,
             cgroup_id: req.target.as_ref().and_then(|t| t.cgroup_id.clone()),
-            requested_metrics: extract_string_list(&req.collection_options, "syscall_latency", "requested_metrics_by_type"),
-            requested_events: extract_string_list(&req.collection_options, "syscall_latency", "requested_events_by_type"),
+            requested_metrics: extract_string_list(
+                &req.collection_options,
+                "syscall_latency",
+                "requested_metrics_by_type",
+            ),
+            requested_events: extract_string_list(
+                &req.collection_options,
+                "syscall_latency",
+                "requested_events_by_type",
+            ),
             nri_table: nri_table.clone(),
         };
 
-        let evidence = spawn_blocking_collect(move || {
-            Ok(run_syscall_collect_poc(syscall_cfg)?)
-        }).await?;
+        let evidence =
+            spawn_blocking_collect(move || Ok(run_syscall_collect_poc(syscall_cfg)?)).await?;
         evidences.push(evidence);
     }
 
@@ -179,14 +221,21 @@ async fn trigger_handler(
             }),
             container_id: None,
             cgroup_id: req.target.as_ref().and_then(|t| t.cgroup_id.clone()),
-            requested_metrics: extract_string_list(&req.collection_options, "fs_stall", "requested_metrics_by_type"),
-            requested_events: extract_string_list(&req.collection_options, "fs_stall", "requested_events_by_type"),
+            requested_metrics: extract_string_list(
+                &req.collection_options,
+                "fs_stall",
+                "requested_metrics_by_type",
+            ),
+            requested_events: extract_string_list(
+                &req.collection_options,
+                "fs_stall",
+                "requested_events_by_type",
+            ),
             nri_table: nri_table.clone(),
         };
 
-        let evidence = spawn_blocking_collect(move || {
-            Ok(run_fs_stall_collect_poc(fs_stall_cfg)?)
-        }).await?;
+        let evidence =
+            spawn_blocking_collect(move || Ok(run_fs_stall_collect_poc(fs_stall_cfg)?)).await?;
         evidences.push(evidence);
     }
 
@@ -206,25 +255,41 @@ async fn trigger_handler(
             }),
             container_id: None,
             cgroup_id: req.target.as_ref().and_then(|t| t.cgroup_id.clone()),
-            requested_metrics: extract_string_list(&req.collection_options, "cgroup_contention", "requested_metrics_by_type"),
-            requested_events: extract_string_list(&req.collection_options, "cgroup_contention", "requested_events_by_type"),
+            requested_metrics: extract_string_list(
+                &req.collection_options,
+                "cgroup_contention",
+                "requested_metrics_by_type",
+            ),
+            requested_events: extract_string_list(
+                &req.collection_options,
+                "cgroup_contention",
+                "requested_events_by_type",
+            ),
             nri_table: nri_table.clone(),
         };
 
         match spawn_blocking_collect(move || {
-            Ok(collect_from_base_path(&cgroup_cfg, std::path::Path::new("/sys/fs/cgroup"))?)
-        }).await {
+            Ok(collect_from_base_path(
+                &cgroup_cfg,
+                std::path::Path::new("/sys/fs/cgroup"),
+            )?)
+        })
+        .await
+        {
             Ok(evidence) => evidences.push(evidence),
             Err(e) => tracing::warn!("Failed to collect cgroup_contention: {:?}", e),
         }
     }
 
-    // 运行诊断引擎
-    let engine = RuleEngine::new();
-    let diagnosis = engine.diagnose(&evidences);
+    // 运行诊断引擎（使用共享 RuleManager 中的规则引擎）
+    let diagnosis = {
+        let engine_arc = state.rule_manager.get_engine();
+        let engine = engine_arc.read().await;
+        engine.diagnose(&evidences)
+    };
 
     // 发布结果（同步写文件包入 spawn_blocking，避免阻塞 async 运行时）
-    let publisher = ResultPublisher::new("/tmp/podflow");
+    let publisher = Arc::clone(&state.publisher);
     let evidences_for_publish = evidences.clone();
     let diagnosis_for_publish = diagnosis.clone();
     tokio::task::spawn_blocking(move || {
@@ -236,17 +301,27 @@ async fn trigger_handler(
         if let Err(e) = publisher.publish_diagnosis(&diagnosis_for_publish) {
             tracing::warn!("Failed to publish diagnosis: {:?}", e);
         }
-        let _payload = publisher.generate_alert_payload(&diagnosis_for_publish);
+    });
+
+    // 发布告警（异步，仅推送告警，本地文件已在 spawn_blocking 中写入）
+    let publisher = Arc::clone(&state.publisher);
+    let diagnosis_for_alert = diagnosis.clone();
+    tokio::spawn(async move {
+        if let Err(e) = publisher.push_alerts_only(&diagnosis_for_alert).await {
+            tracing::warn!("Failed to publish alert: {:?}", e);
+        }
     });
 
     // 提交 AI 增强任务（异步处理，带证据充分性门控）
-    let ai_skip_reason = if let Some(ref queue) = ai_queue {
+    let ai_skip_reason = if let Some(ref queue) = state.ai_queue {
         // 先做证据充分性检查
-        if let Some(ref adapter) = ai_adapter {
+        if let Some(ref adapter) = state.ai_adapter {
             match adapter.check_evidence_sufficiency(&diagnosis, &evidences) {
                 EvidenceSufficiency::Sufficient => {
                     // 根据严重程度决定优先级
-                    let max_severity = diagnosis.conclusions.iter()
+                    let max_severity = diagnosis
+                        .conclusions
+                        .iter()
                         .filter_map(|c| c.severity)
                         .max()
                         .unwrap_or(0);
@@ -266,7 +341,11 @@ async fn trigger_handler(
                     );
                     match queue.submit(ai_task).await {
                         Ok(_) => {
-                            tracing::info!("[Trigger] AI enhancement task submitted: {} (priority={:?})", task_id, priority);
+                            tracing::info!(
+                                "[Trigger] AI enhancement task submitted: {} (priority={:?})",
+                                task_id,
+                                priority
+                            );
                             None
                         }
                         Err(e) => {
@@ -331,4 +410,3 @@ fn extract_string_list(
         })
         .unwrap_or_default()
 }
-

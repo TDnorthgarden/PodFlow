@@ -93,7 +93,7 @@ pub async fn list_cases_handler(
 ) -> Result<Json<CaseListResponse>, PodflowError> {
     let page = params.page.unwrap_or(1).max(1);
     let page_size = params.page_size.unwrap_or(20).clamp(1, 1000);
-    
+
     let cases = if let Some(evidence_type) = params.evidence_type {
         library.find_cases_by_evidence(&evidence_type)
     } else {
@@ -101,9 +101,10 @@ pub async fn list_cases_handler(
     };
 
     let total = cases.len();
-    let start = (page - 1) * page_size;
+    let start = (page - 1).saturating_mul(page_size);
     let _end = std::cmp::min(start + page_size, total);
-    let paginated_cases: Vec<crate::diagnosis::case_library::FaultCase> = cases.iter().skip(start).take(page_size).cloned().collect();
+    let paginated_cases: Vec<crate::diagnosis::case_library::FaultCase> =
+        cases.iter().skip(start).take(page_size).cloned().collect();
 
     let response = CaseListResponse {
         cases: paginated_cases,
@@ -132,7 +133,7 @@ pub async fn match_cases_handler(
     Query(params): Query<CaseQueryParams>,
 ) -> Result<Json<CaseMatchResponse>, PodflowError> {
     let metrics_str = params.metrics.unwrap_or_default();
-    
+
     // 解析指标参数
     let mut metrics = std::collections::HashMap::new();
     for metric_str in metrics_str.split(',') {
@@ -195,7 +196,7 @@ mod tests {
     use super::*;
     use axum::{
         body::Body,
-        http::{Request, StatusCode, Method},
+        http::{Method, Request, StatusCode},
     };
     use tower::ServiceExt;
 

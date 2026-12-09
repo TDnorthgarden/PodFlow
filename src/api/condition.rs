@@ -1,14 +1,14 @@
+use crate::api::blocking::spawn_blocking_collect;
 use crate::collector::block_io::{run_block_io_collect_poc, BlockIoCollectorConfig};
 use crate::collector::cgroup_contention::{collect_from_base_path, CgroupContentionConfig};
-use crate::collector::network::{run_network_collect_poc, NetworkCollectorConfig};
-use crate::collector::syscall_latency::{run_syscall_collect_poc, SyscallCollectorConfig};
 use crate::collector::fs_stall::{run_fs_stall_collect_poc, FsStallCollectorConfig};
+use crate::collector::network::{run_network_collect_poc, NetworkCollectorConfig};
 use crate::collector::nri_mapping_v2::NriMappingTableV2;
-use crate::diagnosis::engine::RuleEngine;
+use crate::collector::syscall_latency::{run_syscall_collect_poc, SyscallCollectorConfig};
+use crate::diagnosis::rule_manager::RuleManager;
 use crate::publisher::ResultPublisher;
-use crate::types::evidence::{PodInfo, TimeWindow, Evidence, CollectionError};
 use crate::types::error::PodflowError;
-use crate::api::blocking::spawn_blocking_collect;
+use crate::types::evidence::{CollectionError, Evidence, PodInfo, TimeWindow};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -67,6 +67,9 @@ pub enum ComparisonOperator {
 
 impl ComparisonOperator {
     /// 从字符串解析操作符
+    // This is an intentional convenience constructor returning Option; implementing
+    // std::str::FromStr would require a Result type and break the existing call sites.
+    #[allow(clippy::should_implement_trait)]
     pub fn from_str(s: &str) -> Option<Self> {
         match s {
             ">" => Some(ComparisonOperator::GreaterThan),
@@ -93,6 +96,10 @@ pub struct ConditionTrigger {
     config: ConditionTriggerConfig,
     /// NRI 映射表
     nri_table: Option<Arc<NriMappingTableV2>>,
+    /// 共享的规则管理器
+    rule_manager: Arc<RuleManager>,
+    /// 结果发布器
+    publisher: Arc<ResultPublisher>,
     /// 已触发记录（用于幂等）
     triggered_records: Arc<Mutex<HashMap<String, i64>>>,
     /// 冷却期（毫秒）- 同一条件在冷却期内不重复触发
@@ -101,10 +108,17 @@ pub struct ConditionTrigger {
 
 impl ConditionTrigger {
     /// 创建新的条件触发器
-    pub fn new(config: ConditionTriggerConfig, nri_table: Option<Arc<NriMappingTableV2>>) -> Self {
+    pub fn new(
+        config: ConditionTriggerConfig,
+        nri_table: Option<Arc<NriMappingTableV2>>,
+        rule_manager: Arc<RuleManager>,
+        publisher: Arc<ResultPublisher>,
+    ) -> Self {
         Self {
             config,
             nri_table,
+            rule_manager,
+            publisher,
             triggered_records: Arc::new(Mutex::new(HashMap::new())),
             cooldown_ms: 60000, // 默认 60 秒冷却期
         }
@@ -129,7 +143,7 @@ impl ConditionTrigger {
 
         loop {
             ticker.tick().await;
-            
+
             if let Err(e) = self.check_and_trigger().await {
                 tracing::warn!("Condition trigger check failed: {:?}", e);
             }
@@ -171,13 +185,16 @@ impl ConditionTrigger {
                             "latency_p99_ms".into(),
                             "connectivity_success_rate".into(),
                         ],
-                        requested_events: vec!["latency_spike".into(), "connectivity_failure_burst".into()],
+                        requested_events: vec![
+                            "latency_spike".into(),
+                            "connectivity_failure_burst".into(),
+                        ],
                         nri_table: self.nri_table.clone(),
                         target_pids: None,
                     };
-                    let evidence = spawn_blocking_collect(move || {
-                        Ok(run_network_collect_poc(network_cfg)?)
-                    }).await?;
+                    let evidence =
+                        spawn_blocking_collect(move || Ok(run_network_collect_poc(network_cfg)?))
+                            .await?;
                     evidences.push(evidence);
                 }
                 "block_io" => {
@@ -196,9 +213,9 @@ impl ConditionTrigger {
                         nri_table: self.nri_table.clone(),
                         target_pids: None,
                     };
-                    let evidence = spawn_blocking_collect(move || {
-                        Ok(run_block_io_collect_poc(block_io_cfg)?)
-                    }).await?;
+                    let evidence =
+                        spawn_blocking_collect(move || Ok(run_block_io_collect_poc(block_io_cfg)?))
+                            .await?;
                     evidences.push(evidence);
                 }
                 "syscall_latency" => {
@@ -212,9 +229,9 @@ impl ConditionTrigger {
                         requested_events: vec!["syscall_latency_spike".into()],
                         nri_table: self.nri_table.clone(),
                     };
-                    let evidence = spawn_blocking_collect(move || {
-                        Ok(run_syscall_collect_poc(syscall_cfg)?)
-                    }).await?;
+                    let evidence =
+                        spawn_blocking_collect(move || Ok(run_syscall_collect_poc(syscall_cfg)?))
+                            .await?;
                     evidences.push(evidence);
                 }
                 "fs_stall" => {
@@ -224,16 +241,13 @@ impl ConditionTrigger {
                         pod: Some(pod_info.clone()),
                         container_id: None,
                         cgroup_id: self.config.cgroup_id.clone(),
-                        requested_metrics: vec![
-                            "fs_stall_p99_ms".into(),
-                            "fs_stall_p90_ms".into(),
-                        ],
+                        requested_metrics: vec!["fs_stall_p99_ms".into(), "fs_stall_p90_ms".into()],
                         requested_events: vec!["fs_stall_spike".into()],
                         nri_table: self.nri_table.clone(),
                     };
-                    let evidence = spawn_blocking_collect(move || {
-                        Ok(run_fs_stall_collect_poc(fs_stall_cfg)?)
-                    }).await?;
+                    let evidence =
+                        spawn_blocking_collect(move || Ok(run_fs_stall_collect_poc(fs_stall_cfg)?))
+                            .await?;
                     evidences.push(evidence);
                 }
                 "cgroup_contention" => {
@@ -258,12 +272,20 @@ impl ConditionTrigger {
                             "memory_pressure_score".into(),
                             "contention_score".into(),
                         ],
-                        requested_events: vec!["cpu_throttle_high".into(), "memory_pressure_high".into()],
+                        requested_events: vec![
+                            "cpu_throttle_high".into(),
+                            "memory_pressure_high".into(),
+                        ],
                         nri_table: self.nri_table.clone(),
                     };
                     match spawn_blocking_collect(move || {
-                        Ok(collect_from_base_path(&cgroup_cfg, std::path::Path::new("/sys/fs/cgroup"))?)
-                    }).await {
+                        Ok(collect_from_base_path(
+                            &cgroup_cfg,
+                            std::path::Path::new("/sys/fs/cgroup"),
+                        )?)
+                    })
+                    .await
+                    {
                         Ok(evidence) => evidences.push(evidence),
                         Err(e) => tracing::warn!("Failed to collect cgroup_contention: {:?}", e),
                     }
@@ -280,9 +302,12 @@ impl ConditionTrigger {
         if !triggered_rules.is_empty() {
             // 检查冷却期
             let trigger_key = format!("{}-{}", self.config.trigger_id, self.config.pod_uid);
-            
+
             let should_trigger = {
-                let records = self.triggered_records.lock().map_err(|_| TriggerError::LockError)?;
+                let records = self
+                    .triggered_records
+                    .lock()
+                    .map_err(|_| TriggerError::LockError)?;
                 if let Some(last_trigger) = records.get(&trigger_key) {
                     now - last_trigger > self.cooldown_ms
                 } else {
@@ -291,12 +316,15 @@ impl ConditionTrigger {
             };
 
             if should_trigger {
-                // 运行诊断引擎
-                let engine = RuleEngine::new();
-                let diagnosis = engine.diagnose(&evidences);
+                // 运行诊断引擎（使用共享 RuleManager 中的规则引擎）
+                let diagnosis = {
+                    let engine_arc = self.rule_manager.get_engine();
+                    let engine = engine_arc.read().await;
+                    engine.diagnose(&evidences)
+                };
 
                 // 发布结果（同步写文件包入 spawn_blocking，避免阻塞 async 运行时）
-                let publisher = ResultPublisher::new("/tmp/podflow");
+                let publisher = Arc::clone(&self.publisher);
                 let evidences_for_publish = evidences.clone();
                 let diagnosis_for_publish = diagnosis.clone();
                 tokio::task::spawn_blocking(move || {
@@ -310,9 +338,21 @@ impl ConditionTrigger {
                     }
                 });
 
+                // 发布告警（异步，仅推送告警，本地文件已在 spawn_blocking 中写入）
+                let publisher = Arc::clone(&self.publisher);
+                let diagnosis_for_alert = diagnosis.clone();
+                tokio::spawn(async move {
+                    if let Err(e) = publisher.push_alerts_only(&diagnosis_for_alert).await {
+                        tracing::warn!("Failed to publish alert: {:?}", e);
+                    }
+                });
+
                 // 更新触发记录
                 {
-                    let mut records = self.triggered_records.lock().map_err(|_| TriggerError::LockError)?;
+                    let mut records = self
+                        .triggered_records
+                        .lock()
+                        .map_err(|_| TriggerError::LockError)?;
                     records.insert(trigger_key, now);
                 }
 
@@ -340,7 +380,10 @@ impl ConditionTrigger {
 
         for rule in &self.config.thresholds {
             // 查找对应证据
-            if let Some(evidence) = evidences.iter().find(|e| e.evidence_type == rule.evidence_type) {
+            if let Some(evidence) = evidences
+                .iter()
+                .find(|e| e.evidence_type == rule.evidence_type)
+            {
                 // 查找指标
                 if let Some(value) = evidence.metric_summary.get(&rule.metric_name) {
                     if rule.operator.eval(*value, rule.threshold) {
@@ -401,11 +444,20 @@ impl From<CollectionError> for TriggerError {
 impl axum::response::IntoResponse for TriggerError {
     fn into_response(self) -> axum::response::Response {
         let (status, message) = match self {
-            TriggerError::LockError => (axum::http::StatusCode::INTERNAL_SERVER_ERROR, "Failed to acquire lock".to_string()),
-            TriggerError::CollectionFailed(msg) => (axum::http::StatusCode::INTERNAL_SERVER_ERROR, format!("Collection failed: {}", msg)),
-            TriggerError::PublishFailed(msg) => (axum::http::StatusCode::INTERNAL_SERVER_ERROR, format!("Publish failed: {}", msg)),
+            TriggerError::LockError => (
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                "Failed to acquire lock".to_string(),
+            ),
+            TriggerError::CollectionFailed(msg) => (
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Collection failed: {}", msg),
+            ),
+            TriggerError::PublishFailed(msg) => (
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Publish failed: {}", msg),
+            ),
         };
-        
+
         (status, message).into_response()
     }
 }
@@ -414,8 +466,8 @@ impl axum::response::IntoResponse for TriggerError {
 /// 格式: "<evidence_type>.<metric_name> <operator> <value>"
 /// 例如: "block_io.io_latency_p99_ms > 100"
 pub fn parse_threshold_expression(expr: &str) -> Result<ThresholdRule, String> {
-    let parts: Vec<&str> = expr.trim().split_whitespace().collect();
-    
+    let parts: Vec<&str> = expr.split_whitespace().collect();
+
     if parts.len() != 3 {
         return Err(format!(
             "Invalid expression format: '{}'. Expected: '<evidence_type>.<metric_name> <operator> <value>'",
@@ -444,12 +496,7 @@ pub fn parse_threshold_expression(expr: &str) -> Result<ThresholdRule, String> {
         .parse::<f64>()
         .map_err(|_| format!("Invalid threshold value: '{}'", parts[2]))?;
 
-    let description = format!(
-        "{} {} {} triggers",
-        metric_name,
-        parts[1],
-        threshold
-    );
+    let description = format!("{} {} {} triggers", metric_name, parts[1], threshold);
 
     Ok(ThresholdRule {
         metric_name,
@@ -468,13 +515,13 @@ mod tests {
     fn test_comparison_operator_eval() {
         assert!(ComparisonOperator::GreaterThan.eval(101.0, 100.0));
         assert!(!ComparisonOperator::GreaterThan.eval(99.0, 100.0));
-        
+
         assert!(ComparisonOperator::LessThan.eval(99.0, 100.0));
         assert!(!ComparisonOperator::LessThan.eval(101.0, 100.0));
-        
+
         assert!(ComparisonOperator::GreaterThanOrEqual.eval(100.0, 100.0));
         assert!(ComparisonOperator::GreaterThanOrEqual.eval(101.0, 100.0));
-        
+
         assert!(ComparisonOperator::LessThanOrEqual.eval(100.0, 100.0));
         assert!(ComparisonOperator::LessThanOrEqual.eval(99.0, 100.0));
     }
@@ -493,7 +540,8 @@ mod tests {
         assert_eq!(rule.operator, ComparisonOperator::LessThan);
         assert_eq!(rule.threshold, 0.95);
 
-        let rule = parse_threshold_expression("syscall_latency.syscall_latency_p99_ms >= 10").unwrap();
+        let rule =
+            parse_threshold_expression("syscall_latency.syscall_latency_p99_ms >= 10").unwrap();
         assert_eq!(rule.evidence_type, "syscall_latency");
         assert_eq!(rule.operator, ComparisonOperator::GreaterThanOrEqual);
     }

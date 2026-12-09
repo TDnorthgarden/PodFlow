@@ -6,11 +6,14 @@
 //! - 预测性告警（基于趋势预测未来状态）
 //! - 趋势变化点检测
 
+use crate::diagnosis::engine::Rule;
 use crate::types::diagnosis::*;
 use crate::types::evidence::Evidence;
-use crate::diagnosis::engine::Rule;
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
+
+/// scope -> 时间序列的映射
+type ScopeTimeSeries = HashMap<String, VecDeque<(i64, f64)>>;
 
 /// 趋势方向
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -80,10 +83,14 @@ pub struct TrendRule {
     pub config: TrendRuleConfig,
     pub conclusion_title: String,
     pub severity: u8,
-    /// 时间序列数据点（时间戳，值）
-    time_series: Arc<Mutex<VecDeque<(i64, f64)>>>,
-    /// 最大缓存大小
+    /// 每个 scope 的时间序列数据点（时间戳，值）
+    time_series: Arc<Mutex<ScopeTimeSeries>>,
+    /// scope 访问顺序，用于 LRU 淘汰
+    scope_lru: Arc<Mutex<VecDeque<String>>>,
+    /// 每个 scope 的最大缓存大小
     max_cache_size: usize,
+    /// 最大 scope 数量，防止内存无界增长
+    max_scopes: usize,
 }
 
 /// 趋势分析结果
@@ -117,7 +124,7 @@ impl TrendRule {
         severity: u8,
     ) -> Self {
         let max_cache_size = config.window_size * 2;
-        
+
         Self {
             name: name.to_string(),
             evidence_type: evidence_type.to_string(),
@@ -125,19 +132,45 @@ impl TrendRule {
             config,
             conclusion_title: conclusion_title.to_string(),
             severity,
-            time_series: Arc::new(Mutex::new(VecDeque::with_capacity(max_cache_size))),
+            time_series: Arc::new(Mutex::new(HashMap::new())),
+            scope_lru: Arc::new(Mutex::new(VecDeque::new())),
             max_cache_size,
+            max_scopes: 1024,
         }
     }
 
     /// 添加数据点
-    pub fn add_data_point(&self, timestamp: i64, value: f64) {
-        if let Ok(mut series) = self.time_series.lock() {
-            if series.len() >= self.max_cache_size {
-                series.pop_front();
-            }
-            series.push_back((timestamp, value));
+    pub fn add_data_point(&self, scope_key: &str, timestamp: i64, value: f64) {
+        let mut series = self.time_series.lock().unwrap_or_else(|e| e.into_inner());
+        let mut lru = self.scope_lru.lock().unwrap_or_else(|e| e.into_inner());
+
+        if !series.contains_key(scope_key) {
+            series.insert(
+                scope_key.to_string(),
+                VecDeque::with_capacity(self.max_cache_size),
+            );
         }
+
+        // 更新 LRU 顺序
+        if let Some(pos) = lru.iter().position(|k| k == scope_key) {
+            lru.remove(pos);
+        }
+        lru.push_back(scope_key.to_string());
+
+        // 淘汰最久未使用的 scope
+        while series.len() > self.max_scopes {
+            if let Some(oldest) = lru.pop_front() {
+                series.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+
+        let deque = series.get_mut(scope_key).expect("scope_key just inserted");
+        if deque.len() >= self.max_cache_size {
+            deque.pop_front();
+        }
+        deque.push_back((timestamp, value));
     }
 
     /// 执行线性回归分析
@@ -147,7 +180,7 @@ impl TrendRule {
         }
 
         let n = points.len() as f64;
-        
+
         // 标准化时间戳（从第一个点开始）
         let base_time = points[0].0 as f64;
         let x_values: Vec<f64> = points
@@ -158,7 +191,11 @@ impl TrendRule {
 
         let sum_x: f64 = x_values.iter().sum();
         let sum_y: f64 = y_values.iter().sum();
-        let sum_xy: f64 = x_values.iter().zip(y_values.iter()).map(|(x, y)| x * y).sum();
+        let sum_xy: f64 = x_values
+            .iter()
+            .zip(y_values.iter())
+            .map(|(x, y)| x * y)
+            .sum();
         let sum_x2: f64 = x_values.iter().map(|x| x * x).sum();
         let _sum_y2: f64 = y_values.iter().map(|y| y * y).sum();
 
@@ -241,39 +278,44 @@ impl TrendRule {
     }
 
     /// 执行趋势分析
-    fn analyze_trend(&self) -> Option<TrendAnalysisResult> {
+    fn analyze_trend(&self, scope_key: &str) -> Option<TrendAnalysisResult> {
         let series = self.time_series.lock().ok()?;
-        
-        if series.len() < self.config.window_size {
+        let deque = series.get(scope_key)?;
+
+        if deque.len() < self.config.window_size {
             return None;
         }
 
         // 获取最近的窗口数据
-        let points: Vec<_> = series.iter().rev().take(self.config.window_size).rev().copied().collect();
+        let points: Vec<_> = deque
+            .iter()
+            .rev()
+            .take(self.config.window_size)
+            .rev()
+            .copied()
+            .collect();
 
         let (slope, intercept, r_squared) = self.linear_regression(&points)?;
-        
+
         let direction = self.detect_trend_direction(slope);
         let trend_type = self.detect_trend_type(direction, slope, r_squared);
-        
+
         let forecast_value = self.forecast_value(intercept, slope);
-        
+
         // 计算置信度（基于R²和趋势清晰度）
         let confidence = r_squared * 0.8 + 0.2;
-        
+
         // 判断是否应触发告警
         let should_alert = match self.config.direction {
             TrendDirection::Increasing => {
-                direction == TrendDirection::Increasing 
+                direction == TrendDirection::Increasing
                     && forecast_value > self.config.forecast_threshold
             }
             TrendDirection::Decreasing => {
                 direction == TrendDirection::Decreasing
                     && forecast_value < self.config.forecast_threshold
             }
-            TrendDirection::Stable => {
-                forecast_value.abs() < self.config.forecast_threshold
-            }
+            TrendDirection::Stable => forecast_value.abs() < self.config.forecast_threshold,
             TrendDirection::Fluctuating => true,
         };
 
@@ -321,11 +363,12 @@ impl Rule for TrendRule {
         // 获取当前指标值
         let current_value = evidence.metric_summary.get(&self.metric_name)?;
 
-        // 添加数据点
-        self.add_data_point(evidence.time_window.end_time_ms, *current_value);
+        // 按 scope 隔离时间序列
+        let scope_key = &evidence.scope.scope_key;
+        self.add_data_point(scope_key, evidence.time_window.end_time_ms, *current_value);
 
         // 执行趋势分析
-        let result = self.analyze_trend()?;
+        let result = self.analyze_trend(scope_key)?;
 
         // 检查是否应该告警
         if !result.should_alert {
@@ -365,9 +408,9 @@ pub fn create_default_trend_rules() -> Vec<Box<dyn Rule>> {
             TrendRuleConfig {
                 direction: TrendDirection::Increasing,
                 trend_type: TrendType::SustainedGrowth,
-                min_slope: 0.5,  // 每秒增长0.5%
-                forecast_window_secs: 300,  // 5分钟预测
-                forecast_threshold: 90.0,   // 预测超过90%告警
+                min_slope: 0.5,            // 每秒增长0.5%
+                forecast_window_secs: 300, // 5分钟预测
+                forecast_threshold: 90.0,  // 预测超过90%告警
                 window_size: 20,
             },
             "内存使用率呈持续上升趋势，预测5分钟后将超过90%，存在OOM风险",
@@ -381,61 +424,13 @@ pub fn create_default_trend_rules() -> Vec<Box<dyn Rule>> {
             TrendRuleConfig {
                 direction: TrendDirection::Increasing,
                 trend_type: TrendType::SustainedGrowth,
-                min_slope: 2.0,  // 每秒增长2ms
-                forecast_window_secs: 180,  // 3分钟预测
-                forecast_threshold: 200.0,    // 预测超过200ms告警
+                min_slope: 2.0,            // 每秒增长2ms
+                forecast_window_secs: 180, // 3分钟预测
+                forecast_threshold: 200.0, // 预测超过200ms告警
                 window_size: 15,
             },
             "网络延迟呈上升趋势，预测3分钟后将超过200ms，可能存在网络拥塞",
             7,
-        )),
-        // CPU使用率加速增长
-        Box::new(TrendRule::new(
-            "cpu_usage_accelerating_trend",
-            "cgroup_contention",
-            "cpu_usage_percent",
-            TrendRuleConfig {
-                direction: TrendDirection::Increasing,
-                trend_type: TrendType::AcceleratingGrowth,
-                min_slope: 1.0,
-                forecast_window_secs: 120,
-                forecast_threshold: 95.0,
-                window_size: 15,
-            },
-            "CPU使用率加速增长，预测2分钟后将超过95%，存在CPU耗尽风险",
-            9,
-        )),
-        // 软中断速率持续增长趋势
-        Box::new(TrendRule::new(
-            "net_rx_softirq_growth_trend",
-            "softirq_contention",
-            "net_rx_softirq_rate",
-            TrendRuleConfig {
-                direction: TrendDirection::Increasing,
-                trend_type: TrendType::SustainedGrowth,
-                min_slope: 100.0,  // 每秒增长 100 次
-                forecast_window_secs: 120,  // 2分钟预测
-                forecast_threshold: 20000.0,  // 预测超过 20000/秒告警
-                window_size: 15,
-            },
-            "NET_RX 软中断速率持续增长，预测 2 分钟后将超过 20000/秒，可能触发软中断风暴",
-            8,
-        )),
-        // 软中断延迟加速增长
-        Box::new(TrendRule::new(
-            "softirq_latency_accelerating_trend",
-            "softirq_contention",
-            "softirq_latency_p99_us",
-            TrendRuleConfig {
-                direction: TrendDirection::Increasing,
-                trend_type: TrendType::AcceleratingGrowth,
-                min_slope: 50.0,  // 每秒增长 50us
-                forecast_window_secs: 180,
-                forecast_threshold: 3000.0,  // 预测超过 3ms 告警
-                window_size: 15,
-            },
-            "软中断处理延迟加速增长，预测 3 分钟后将超过 3ms，网络报文处理可能出现严重阻塞",
-            8,
         )),
     ]
 }
@@ -444,20 +439,17 @@ pub fn create_default_trend_rules() -> Vec<Box<dyn Rule>> {
 mod tests {
     use super::*;
     use std::collections::HashMap;
-    use crate::types::error::PodflowError;
-    use crate::types::evidence::{CollectionMeta, TimeWindow, Scope, Attribution};
 
-    fn create_test_evidence_with_time(
-        timestamp: i64,
-        value: f64,
-    ) -> Evidence {
+    use crate::types::evidence::{Attribution, CollectionMeta, Scope, TimeWindow};
+
+    fn create_test_evidence(timestamp: i64, value: f64, scope_key: &str) -> Evidence {
         let mut metric_summary = HashMap::new();
         metric_summary.insert("memory_usage_percent".to_string(), value);
 
         Evidence {
             schema_version: "evidence.v0.2".to_string(),
-            task_id: "task-001".to_string(),
-            evidence_id: "test-001".to_string(),
+            task_id: "task-trend".to_string(),
+            evidence_id: format!("ev-{}-{}", scope_key, timestamp),
             evidence_type: "cgroup_contention".to_string(),
             collection: CollectionMeta {
                 collection_id: "test-collection".to_string(),
@@ -466,11 +458,14 @@ mod tests {
                 errors: vec![],
             },
             time_window: TimeWindow {
-                start_time_ms: timestamp - 60000,
+                start_time_ms: timestamp - 1000,
                 end_time_ms: timestamp,
                 collection_interval_ms: Some(1000),
             },
-            scope: Scope::default(),
+            scope: Scope {
+                scope_key: scope_key.to_string(),
+                ..Default::default()
+            },
             selection: None,
             metric_summary,
             events_topology: vec![],
@@ -480,29 +475,50 @@ mod tests {
     }
 
     #[test]
-    fn test_trend_rule_linear_regression() -> Result<(), Box<dyn std::error::Error>> {
+    fn test_trend_rule_scope_isolation() {
         let rule = TrendRule::new(
-            "test_trend",
+            "memory_growth",
             "cgroup_contention",
             "memory_usage_percent",
-            TrendRuleConfig::default(),
-            "Test trend",
+            TrendRuleConfig {
+                direction: TrendDirection::Increasing,
+                trend_type: TrendType::SustainedGrowth,
+                min_slope: 0.01,
+                forecast_window_secs: 60,
+                forecast_threshold: 50.0,
+                window_size: 5,
+            },
+            "Memory growing",
             5,
         );
 
-        // 添加线性增长的数据点 (每秒增长1%)
-        let base_time = chrono::Utc::now().timestamp_millis();
-        for i in 0..15 {
-            rule.add_data_point(base_time + i * 1000, 50.0 + i as f64 * 1.0);
+        let base = chrono::Utc::now().timestamp_millis();
+        // scope A 平稳
+        for i in 0..5 {
+            let _ = rule.evaluate(&create_test_evidence(base + i * 1000, 20.0, "scope-a"));
         }
 
-        // 验证斜率计算
-        let series = rule.time_series.lock().map_err(|_| PodflowError::lock_error("Failed to acquire lock"))?;
-        let points: Vec<_> = series.iter().copied().collect();
-        let result = rule.linear_regression(&points).unwrap();
-        
-        // 斜率应该接近1.0
-        assert!(result.0 > 0.8 && result.0 < 1.2, "Slope should be ~1.0, got {}", result.0);
-        Ok(())
+        // scope B 持续增长
+        for i in 0..5 {
+            let _ = rule.evaluate(&create_test_evidence(
+                base + i * 1000,
+                10.0 + i as f64 * 5.0,
+                "scope-b",
+            ));
+        }
+
+        // A 继续平稳，不应触发
+        let a_result = rule.evaluate(&create_test_evidence(base + 5000, 20.0, "scope-a"));
+        assert!(
+            a_result.is_none(),
+            "scope A should stay stable and not trigger"
+        );
+
+        // B 继续增长，应触发
+        let b_result = rule.evaluate(&create_test_evidence(base + 5000, 40.0, "scope-b"));
+        assert!(
+            b_result.is_some(),
+            "scope B should trigger increasing trend"
+        );
     }
 }

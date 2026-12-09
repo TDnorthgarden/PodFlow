@@ -8,16 +8,29 @@
 //! 5. 内存不足故障模拟
 //! 6. 故障恢复和自愈能力测试
 
+// Fault-injection harness keeps helper types/fields/methods for future scenarios.
+#![allow(
+    dead_code,
+    unused_variables,
+    private_interfaces,
+    clippy::new_without_default
+)]
+
 use std::collections::HashMap;
-use std::sync::{Arc, atomic::{AtomicBool, AtomicU64, Ordering}};
+use std::sync::{
+    atomic::{AtomicBool, AtomicU64, Ordering},
+    Arc,
+};
 use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
 use tokio::time::sleep;
 
 // 引入被测模块
-use podflow::collector::nri_mapping_v2::{NriMappingTableV2, NriPodEvent, NriContainerInfo, NriEvent};
 #[cfg(feature = "nri-grpc")]
 use podflow::collector::nri_grpc::NriGrpcService;
+use podflow::collector::nri_mapping_v2::{
+    NriContainerInfo, NriEvent, NriMappingTableV2, NriPodEvent,
+};
 use podflow::types::evidence::Evidence;
 
 /// 故障类型枚举
@@ -88,6 +101,12 @@ pub struct FaultInjectionTestSuite {
     disk_io_counter: AtomicU64,
 }
 
+impl Default for FaultInjectionTestSuite {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl FaultInjectionTestSuite {
     pub fn new() -> Self {
         Self {
@@ -123,13 +142,11 @@ impl FaultInjectionTestSuite {
                 pod_uid: format!("fault-test-pod-{}", i),
                 pod_name: format!("fault-test-app-{}", i),
                 namespace: "fault-test-ns".to_string(),
-                containers: vec![
-                    NriContainerInfo {
-                        container_id: format!("fault-test-container-{}", i),
-                        cgroup_ids: vec![format!("fault-test-cgroup-{}", i)],
-                        pids: vec![20000 + i as u32],
-                    },
-                ],
+                containers: vec![NriContainerInfo {
+                    container_id: format!("fault-test-container-{}", i),
+                    cgroup_ids: vec![format!("fault-test-cgroup-{}", i)],
+                    pids: vec![20000 + i as u32],
+                }],
             };
 
             self.nri_table.update_from_nri(NriEvent::AddOrUpdate(pod))?;
@@ -139,7 +156,10 @@ impl FaultInjectionTestSuite {
     }
 
     /// 注入 Socket 断开故障（桩函数，保留以兼容 run_all_fault_tests 调用）
-    async fn inject_socket_disconnect_fault(&self, _config: FaultConfig) -> Result<FaultResult, Box<dyn std::error::Error>> {
+    async fn inject_socket_disconnect_fault(
+        &self,
+        _config: FaultConfig,
+    ) -> Result<FaultResult, Box<dyn std::error::Error>> {
         println!("🔌 注入 Socket 断开故障...");
 
         let start_time = Instant::now();
@@ -158,7 +178,10 @@ impl FaultInjectionTestSuite {
     }
 
     /// 注入 Containerd 重启故障
-    async fn inject_containerd_restart_fault(&self, config: FaultConfig) -> Result<FaultResult, Box<dyn std::error::Error>> {
+    async fn inject_containerd_restart_fault(
+        &self,
+        config: FaultConfig,
+    ) -> Result<FaultResult, Box<dyn std::error::Error>> {
         println!("🔄 注入 Containerd 重启故障...");
 
         let start_time = Instant::now();
@@ -206,7 +229,10 @@ impl FaultInjectionTestSuite {
             result.end_time = Some(Instant::now());
             result.data_loss_count = (pre_restart_pods - post_restart_pods) as u64;
 
-            println!("✅ Containerd 状态已恢复，恢复时间: {}ms", result.response_time_ms);
+            println!(
+                "✅ Containerd 状态已恢复，恢复时间: {}ms",
+                result.response_time_ms
+            );
             println!("   - 重启前 Pod 数: {}", pre_restart_pods);
             println!("   - 重启后 Pod 数: {}", post_restart_pods);
             println!("   - 数据丢失: {}", result.data_loss_count);
@@ -216,7 +242,10 @@ impl FaultInjectionTestSuite {
     }
 
     /// 注入网络分区故障
-    async fn inject_network_partition_fault(&self, config: FaultConfig) -> Result<FaultResult, Box<dyn std::error::Error>> {
+    async fn inject_network_partition_fault(
+        &self,
+        config: FaultConfig,
+    ) -> Result<FaultResult, Box<dyn std::error::Error>> {
         println!("🌐 注入网络分区故障...");
 
         let start_time = Instant::now();
@@ -276,14 +305,20 @@ impl FaultInjectionTestSuite {
             result.end_time = Some(Instant::now());
 
             println!("✅ 网络已恢复，恢复时间: {}ms", result.response_time_ms);
-            println!("   - 故障期间失败请求: {}/{}", failed_requests, total_requests);
+            println!(
+                "   - 故障期间失败请求: {}/{}",
+                failed_requests, total_requests
+            );
         }
 
         Ok(result)
     }
 
     /// 注入磁盘 I/O 故障
-    async fn inject_disk_io_fault(&self, config: FaultConfig) -> Result<FaultResult, Box<dyn std::error::Error>> {
+    async fn inject_disk_io_fault(
+        &self,
+        config: FaultConfig,
+    ) -> Result<FaultResult, Box<dyn std::error::Error>> {
         println!("💾 注入磁盘 I/O 故障...");
 
         let start_time = Instant::now();
@@ -342,8 +377,14 @@ impl FaultInjectionTestSuite {
             result.response_time_ms = recovery_start.elapsed().as_millis() as u64;
             result.end_time = Some(Instant::now());
 
-            println!("✅ 磁盘 I/O 已恢复，恢复时间: {}ms", result.response_time_ms);
-            println!("   - 故障期间 I/O 错误: {}/{}", io_errors, total_io_operations);
+            println!(
+                "✅ 磁盘 I/O 已恢复，恢复时间: {}ms",
+                result.response_time_ms
+            );
+            println!(
+                "   - 故障期间 I/O 错误: {}/{}",
+                io_errors, total_io_operations
+            );
         }
 
         Ok(result)
@@ -363,7 +404,7 @@ impl FaultInjectionTestSuite {
         sleep(Duration::from_millis(50)).await;
 
         let count = self.network_request_counter.fetch_add(1, Ordering::Relaxed) + 1;
-        if count % 3 == 0 {
+        if count.is_multiple_of(3) {
             Err("Network request failed due to partition".into())
         } else {
             Ok(())
@@ -376,7 +417,7 @@ impl FaultInjectionTestSuite {
         sleep(Duration::from_millis(20)).await;
 
         let count = self.disk_io_counter.fetch_add(1, Ordering::Relaxed) + 1;
-        if count % 3 == 0 {
+        if count.is_multiple_of(3) {
             Err("Disk I/O operation failed".into())
         } else {
             Ok(())
@@ -431,7 +472,9 @@ impl FaultInjectionTestSuite {
     }
 
     /// 运行所有故障注入测试
-    pub async fn run_all_fault_tests(&mut self) -> Result<Vec<FaultResult>, Box<dyn std::error::Error>> {
+    pub async fn run_all_fault_tests(
+        &mut self,
+    ) -> Result<Vec<FaultResult>, Box<dyn std::error::Error>> {
         println!("🚀 开始故障注入测试套件...");
 
         // 设置测试环境
@@ -463,7 +506,9 @@ impl FaultInjectionTestSuite {
             auto_recovery: true,
         };
 
-        let containerd_result = self.inject_containerd_restart_fault(containerd_config).await?;
+        let containerd_result = self
+            .inject_containerd_restart_fault(containerd_config)
+            .await?;
         all_results.push(containerd_result);
 
         // 等待系统稳定
@@ -509,8 +554,22 @@ impl FaultInjectionTestSuite {
 
         for (i, result) in results.iter().enumerate() {
             println!("\n{}. {:?} 故障:", i + 1, result.fault_type);
-            println!("   - 注入成功: {}", if result.injection_success { "✅" } else { "❌" });
-            println!("   - 恢复成功: {}", if result.recovery_success { "✅" } else { "❌" });
+            println!(
+                "   - 注入成功: {}",
+                if result.injection_success {
+                    "✅"
+                } else {
+                    "❌"
+                }
+            );
+            println!(
+                "   - 恢复成功: {}",
+                if result.recovery_success {
+                    "✅"
+                } else {
+                    "❌"
+                }
+            );
             println!("   - 响应时间: {}ms", result.response_time_ms);
             println!("   - 数据丢失: {}", result.data_loss_count);
             println!("   - 错误日志: {}", result.error_log_count);
@@ -522,9 +581,8 @@ impl FaultInjectionTestSuite {
         }
 
         // 验证故障恢复能力
-        let recovery_success_rate = results.iter()
-            .filter(|r| r.recovery_success)
-            .count() as f64 / results.len() as f64;
+        let recovery_success_rate =
+            results.iter().filter(|r| r.recovery_success).count() as f64 / results.len() as f64;
 
         println!("\n🔍 故障恢复能力评估:");
         println!("   - 恢复成功率: {:.1}%", recovery_success_rate * 100.0);
@@ -555,7 +613,10 @@ mod fault_injection_tests {
     #[tokio::test]
     async fn test_containerd_restart_fault() {
         let mut test_suite = FaultInjectionTestSuite::new();
-        test_suite.setup_test_environment().await.expect("Setup failed");
+        test_suite
+            .setup_test_environment()
+            .await
+            .expect("Setup failed");
 
         let config = FaultConfig {
             fault_type: FaultType::ContainerdRestart,
@@ -565,7 +626,9 @@ mod fault_injection_tests {
             auto_recovery: true,
         };
 
-        let result = test_suite.inject_containerd_restart_fault(config).await
+        let result = test_suite
+            .inject_containerd_restart_fault(config)
+            .await
             .expect("Containerd restart test failed");
 
         assert!(result.injection_success);
@@ -577,7 +640,10 @@ mod fault_injection_tests {
     #[tokio::test]
     async fn test_network_partition_fault() {
         let mut test_suite = FaultInjectionTestSuite::new();
-        test_suite.setup_test_environment().await.expect("Setup failed");
+        test_suite
+            .setup_test_environment()
+            .await
+            .expect("Setup failed");
 
         let config = FaultConfig {
             fault_type: FaultType::NetworkPartition,
@@ -587,7 +653,9 @@ mod fault_injection_tests {
             auto_recovery: true,
         };
 
-        let result = test_suite.inject_network_partition_fault(config).await
+        let result = test_suite
+            .inject_network_partition_fault(config)
+            .await
             .expect("Network partition test failed");
 
         assert!(result.injection_success);
@@ -599,7 +667,10 @@ mod fault_injection_tests {
     #[tokio::test]
     async fn test_disk_io_fault() {
         let mut test_suite = FaultInjectionTestSuite::new();
-        test_suite.setup_test_environment().await.expect("Setup failed");
+        test_suite
+            .setup_test_environment()
+            .await
+            .expect("Setup failed");
 
         let config = FaultConfig {
             fault_type: FaultType::DiskIOFailure,
@@ -609,7 +680,9 @@ mod fault_injection_tests {
             auto_recovery: true,
         };
 
-        let result = test_suite.inject_disk_io_fault(config).await
+        let result = test_suite
+            .inject_disk_io_fault(config)
+            .await
             .expect("Disk I/O test failed");
 
         assert!(result.injection_success);
@@ -622,16 +695,20 @@ mod fault_injection_tests {
     #[ignore] // 默认忽略，避免CI时间过长
     async fn test_full_fault_injection_suite() {
         let mut test_suite = FaultInjectionTestSuite::new();
-        let results = test_suite.run_all_fault_tests().await
+        let results = test_suite
+            .run_all_fault_tests()
+            .await
             .expect("Full fault injection suite failed");
 
         // 验证所有故障都成功注入和恢复
         assert!(!results.is_empty());
 
-        let recovery_success_rate = results.iter()
-            .filter(|r| r.recovery_success)
-            .count() as f64 / results.len() as f64;
+        let recovery_success_rate =
+            results.iter().filter(|r| r.recovery_success).count() as f64 / results.len() as f64;
 
-        assert!(recovery_success_rate >= 0.8, "Recovery success rate should be >= 80%");
+        assert!(
+            recovery_success_rate >= 0.8,
+            "Recovery success rate should be >= 80%"
+        );
     }
 }

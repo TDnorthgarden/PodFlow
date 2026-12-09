@@ -7,8 +7,8 @@
 mod nri_integration_tests {
     use std::sync::Arc;
     use std::time::Duration;
-    use tokio::time::sleep;
     use tempfile::TempDir;
+    use tokio::time::sleep;
 
     /// 在 deadline 内轮询条件，替代固定 sleep。
     async fn wait_for<F: FnMut() -> bool>(mut f: F) {
@@ -21,10 +21,12 @@ mod nri_integration_tests {
         }
     }
 
-    use podflow::collector::nri_mapping_v2::{NriEvent, NriPodEvent, NriContainerInfo, AttributionError};
-    use podflow::collector::nri_v3::{NriV3, NriV3Config, CapacityConfig};
-    use podflow::collector::nri_persist::PersistConfig;
     use podflow::collector::nri_batch::BatchProcessorConfig;
+    use podflow::collector::nri_mapping_v2::{
+        AttributionError, NriContainerInfo, NriEvent, NriPodEvent,
+    };
+    use podflow::collector::nri_persist::PersistConfig;
+    use podflow::collector::nri_v3::{CapacityConfig, NriV3, NriV3Config};
 
     /// Test 1: Basic NRI V3 functionality
     #[tokio::test]
@@ -61,7 +63,11 @@ mod nri_integration_tests {
 
         // Create NRI V3 instance
         let nri_v3_result = NriV3::new(config).await;
-        assert!(nri_v3_result.is_ok(), "Failed to create NRI V3 instance: {:?}", nri_v3_result.err());
+        assert!(
+            nri_v3_result.is_ok(),
+            "Failed to create NRI V3 instance: {:?}",
+            nri_v3_result.err()
+        );
 
         let nri_v3 = Arc::new(nri_v3_result.unwrap());
 
@@ -81,7 +87,11 @@ mod nri_integration_tests {
         });
 
         let submit_result = nri_v3.try_submit_event(add_event);
-        assert!(submit_result.is_ok(), "Failed to submit event: {:?}", submit_result.err());
+        assert!(
+            submit_result.is_ok(),
+            "Failed to submit event: {:?}",
+            submit_result.err()
+        );
 
         // Wait for event processing
         sleep(Duration::from_millis(200)).await;
@@ -89,7 +99,11 @@ mod nri_integration_tests {
         // Verify mapping table is updated
         let table = nri_v3.table();
         assert_eq!(table.pod_count(), 1, "Expected 1 pod in mapping table");
-        assert_eq!(table.container_count(), 1, "Expected 1 container in mapping table");
+        assert_eq!(
+            table.container_count(),
+            1,
+            "Expected 1 container in mapping table"
+        );
 
         // Test pod retrieval
         let pod_details = table.get_pod_details(test_pod_uid);
@@ -107,24 +121,35 @@ mod nri_integration_tests {
         };
 
         let remove_result = nri_v3.try_submit_event(remove_event);
-        assert!(remove_result.is_ok(), "Failed to submit remove event: {:?}", remove_result.err());
+        assert!(
+            remove_result.is_ok(),
+            "Failed to submit remove event: {:?}",
+            remove_result.err()
+        );
 
         // Wait for processing
         sleep(Duration::from_millis(200)).await;
 
         // Verify container is removed but pod remains
         let updated_details = table.get_pod_details(test_pod_uid);
-        assert!(updated_details.is_some(), "Pod should still exist after container removal");
+        assert!(
+            updated_details.is_some(),
+            "Pod should still exist after container removal"
+        );
         let (_, remaining_containers) = updated_details.unwrap();
         assert_eq!(remaining_containers.len(), 0, "Container should be removed");
 
         // Test pod deletion
-        let delete_event = NriEvent::Delete { 
-            pod_uid: test_pod_uid.to_string() 
+        let delete_event = NriEvent::Delete {
+            pod_uid: test_pod_uid.to_string(),
         };
 
         let delete_result = nri_v3.try_submit_event(delete_event);
-        assert!(delete_result.is_ok(), "Failed to submit delete event: {:?}", delete_result.err());
+        assert!(
+            delete_result.is_ok(),
+            "Failed to submit delete event: {:?}",
+            delete_result.err()
+        );
 
         // Wait for processing
         sleep(Duration::from_millis(200)).await;
@@ -136,8 +161,14 @@ mod nri_integration_tests {
         // Test metrics
         let metrics = nri_v3.metrics();
         let metrics_export = metrics.export_prometheus();
-        assert!(metrics_export.contains("nri_events_total"), "Metrics should contain event count");
-        assert!(metrics_export.contains("nri_mapping_table_size"), "Metrics should contain table size");
+        assert!(
+            metrics_export.contains("nri_events_total"),
+            "Metrics should contain event count"
+        );
+        assert!(
+            metrics_export.contains("nri_mapping_table_size"),
+            "Metrics should contain table size"
+        );
 
         // Cleanup
         if let Ok(nri_v3) = Arc::try_unwrap(nri_v3) {
@@ -199,20 +230,39 @@ mod nri_integration_tests {
         let table = nri_v3.table();
 
         // Verify all events were processed
-        assert_eq!(table.pod_count(), event_count, 
-                   "Expected {} pods, got {}", event_count, table.pod_count());
-        assert_eq!(table.container_count(), event_count, 
-                   "Expected {} containers, got {}", event_count, table.container_count());
+        assert_eq!(
+            table.pod_count(),
+            event_count,
+            "Expected {} pods, got {}",
+            event_count,
+            table.pod_count()
+        );
+        assert_eq!(
+            table.container_count(),
+            event_count,
+            "Expected {} containers, got {}",
+            event_count,
+            table.container_count()
+        );
 
         // Verify performance (should be fast due to batching)
-        assert!(processing_time < Duration::from_secs(2), 
-                  "Batch processing took too long: {:?}", processing_time);
+        assert!(
+            processing_time < Duration::from_secs(2),
+            "Batch processing took too long: {:?}",
+            processing_time
+        );
 
         // Test metrics for batch processing
         let metrics = nri_v3.metrics();
         let metrics_export = metrics.export_prometheus();
-        assert!(metrics_export.contains("nri_events_total"), "Should track total events");
-        assert!(metrics_export.contains("nri_batch_queue_depth"), "Should track queue depth");
+        assert!(
+            metrics_export.contains("nri_events_total"),
+            "Should track total events"
+        );
+        assert!(
+            metrics_export.contains("nri_batch_queue_depth"),
+            "Should track queue depth"
+        );
 
         if let Ok(nri_v3) = Arc::try_unwrap(nri_v3) {
             nri_v3.shutdown().await;
@@ -264,8 +314,16 @@ mod nri_integration_tests {
         let table = nri_v3_2.table();
 
         // Verify data was recovered
-        assert_eq!(table.pod_count(), 1, "Should recover 1 pod from persistence");
-        assert_eq!(table.container_count(), 1, "Should recover 1 container from persistence");
+        assert_eq!(
+            table.pod_count(),
+            1,
+            "Should recover 1 pod from persistence"
+        );
+        assert_eq!(
+            table.container_count(),
+            1,
+            "Should recover 1 container from persistence"
+        );
 
         let recovered_details = table.get_pod_details(test_pod_uid);
         assert!(recovered_details.is_some(), "Should recover pod details");
@@ -323,26 +381,37 @@ mod nri_integration_tests {
 
         // Test attribution by pod UID
         let attribution_by_pod = table.resolve_attribution(Some(test_pod_uid), None, None);
-        assert!(attribution_by_pod.is_ok(), "Should resolve attribution by pod UID");
+        assert!(
+            attribution_by_pod.is_ok(),
+            "Should resolve attribution by pod UID"
+        );
         let pod_attribution = attribution_by_pod.unwrap();
         assert_eq!(pod_attribution.pod_uid, Some(test_pod_uid.to_string()));
 
         // Test attribution by cgroup
         let attribution_by_cgroup = table.resolve_attribution(None, Some(test_cgroup_id), None);
-        assert!(attribution_by_cgroup.is_ok(), "Should resolve attribution by cgroup");
+        assert!(
+            attribution_by_cgroup.is_ok(),
+            "Should resolve attribution by cgroup"
+        );
         let cgroup_attribution = attribution_by_cgroup.unwrap();
         assert_eq!(cgroup_attribution.pod_uid, Some(test_pod_uid.to_string()));
 
         // Test attribution by PID
         let attribution_by_pid = table.resolve_attribution(None, None, Some(test_pid));
-        assert!(attribution_by_pid.is_ok(), "Should resolve attribution by PID");
+        assert!(
+            attribution_by_pid.is_ok(),
+            "Should resolve attribution by PID"
+        );
         let pid_attribution = attribution_by_pid.unwrap();
         assert_eq!(pid_attribution.pod_uid, Some(test_pod_uid.to_string()));
 
         // Test non-existent attribution: should report MappingMissing so callers can skip via .ok()
         let missing_attribution = table.resolve_attribution(None, None, Some(99999));
-        assert!(matches!(missing_attribution, Err(AttributionError::MappingMissing)),
-                "Missing attribution should return MappingMissing");
+        assert!(
+            matches!(missing_attribution, Err(AttributionError::MappingMissing)),
+            "Missing attribution should return MappingMissing"
+        );
 
         if let Ok(nri_v3) = Arc::try_unwrap(nri_v3) {
             nri_v3.shutdown().await;

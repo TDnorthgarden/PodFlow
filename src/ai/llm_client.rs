@@ -114,7 +114,10 @@ impl LlmConfig {
 #[async_trait]
 pub trait LlmClient: Send + Sync {
     /// 发送聊天完成请求
-    async fn chat_completion(&self, request: ChatCompletionRequest) -> Result<ChatCompletionResponse, LlmError>;
+    async fn chat_completion(
+        &self,
+        request: ChatCompletionRequest,
+    ) -> Result<ChatCompletionResponse, LlmError>;
 
     /// 健康检查
     async fn health_check(&self) -> Result<(), LlmError>;
@@ -210,7 +213,11 @@ impl LlmError {
 
 impl std::fmt::Display for LlmError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "LlmError[{}]: {} (retryable: {})", self.code, self.message, self.retryable)
+        write!(
+            f,
+            "LlmError[{}]: {} (retryable: {})",
+            self.code, self.message, self.retryable
+        )
     }
 }
 
@@ -234,18 +241,25 @@ impl OpenAiClient {
 
     /// 从 API key 快速创建
     pub fn with_api_key(api_key: &str) -> Result<Self, LlmError> {
-        let config = LlmConfig::for_provider(LlmProvider::OpenAi)
-            .with_api_key(api_key);
+        let config = LlmConfig::for_provider(LlmProvider::OpenAi).with_api_key(api_key);
         Self::new(config)
     }
 }
 
 #[async_trait]
 impl LlmClient for OpenAiClient {
-    async fn chat_completion(&self, request: ChatCompletionRequest) -> Result<ChatCompletionResponse, LlmError> {
+    async fn chat_completion(
+        &self,
+        request: ChatCompletionRequest,
+    ) -> Result<ChatCompletionResponse, LlmError> {
         let api_key = match self.config.api_key.as_ref() {
             Some(key) => key,
-            None => return Err(LlmError::non_retryable("API_KEY_MISSING", "API key not configured")),
+            None => {
+                return Err(LlmError::non_retryable(
+                    "API_KEY_MISSING",
+                    "API key not configured",
+                ))
+            }
         };
 
         let request_body = serde_json::json!({
@@ -255,7 +269,8 @@ impl LlmClient for OpenAiClient {
             "max_tokens": request.max_tokens.unwrap_or(self.config.max_tokens),
         });
 
-        let response = self.client
+        let response = self
+            .client
             .post(&self.config.endpoint)
             .header("Content-Type", "application/json")
             .header("Authorization", format!("Bearer {}", api_key))
@@ -280,9 +295,10 @@ impl LlmClient for OpenAiClient {
         }
 
         // 解析 OpenAI 格式响应
-        let openai_response: OpenAiResponse = response.json().await.map_err(|e| {
-            LlmError::non_retryable("PARSE_ERROR", &e.to_string())
-        })?;
+        let openai_response: OpenAiResponse = response
+            .json()
+            .await
+            .map_err(|e| LlmError::non_retryable("PARSE_ERROR", &e.to_string()))?;
 
         let content = openai_response
             .choices
@@ -299,7 +315,10 @@ impl LlmClient for OpenAiClient {
                 completion_tokens: u.completion_tokens,
                 total_tokens: u.total_tokens,
             }),
-            finish_reason: openai_response.choices.first().and_then(|c| c.finish_reason.clone()),
+            finish_reason: openai_response
+                .choices
+                .first()
+                .and_then(|c| c.finish_reason.clone()),
         })
     }
 
@@ -352,7 +371,10 @@ impl OllamaClient {
 
 #[async_trait]
 impl LlmClient for OllamaClient {
-    async fn chat_completion(&self, request: ChatCompletionRequest) -> Result<ChatCompletionResponse, LlmError> {
+    async fn chat_completion(
+        &self,
+        request: ChatCompletionRequest,
+    ) -> Result<ChatCompletionResponse, LlmError> {
         let request_body = serde_json::json!({
             "model": request.model,
             "messages": request.messages,
@@ -360,26 +382,25 @@ impl LlmClient for OllamaClient {
             "max_tokens": request.max_tokens.unwrap_or(self.config.max_tokens),
         });
 
-        let mut request_builder = self.client
+        let mut request_builder = self
+            .client
             .post(&self.config.endpoint)
             .header("Content-Type", "application/json")
             .json(&request_body);
 
         // Ollama 可选支持 API key（用于代理场景）
         if let Some(ref api_key) = self.config.api_key {
-            request_builder = request_builder.header("Authorization", format!("Bearer {}", api_key));
+            request_builder =
+                request_builder.header("Authorization", format!("Bearer {}", api_key));
         }
 
-        let response = request_builder
-            .send()
-            .await
-            .map_err(|e| {
-                if e.is_timeout() {
-                    LlmError::retryable("TIMEOUT", &e.to_string())
-                } else {
-                    LlmError::retryable("REQUEST_FAILED", &e.to_string())
-                }
-            })?;
+        let response = request_builder.send().await.map_err(|e| {
+            if e.is_timeout() {
+                LlmError::retryable("TIMEOUT", &e.to_string())
+            } else {
+                LlmError::retryable("REQUEST_FAILED", &e.to_string())
+            }
+        })?;
 
         let status = response.status();
         if !status.is_success() {
@@ -391,9 +412,10 @@ impl LlmClient for OllamaClient {
         }
 
         // Ollama OpenAI 兼容格式响应与 OpenAI 相同
-        let openai_response: OpenAiResponse = response.json().await.map_err(|e| {
-            LlmError::non_retryable("PARSE_ERROR", &e.to_string())
-        })?;
+        let openai_response: OpenAiResponse = response
+            .json()
+            .await
+            .map_err(|e| LlmError::non_retryable("PARSE_ERROR", &e.to_string()))?;
 
         let content = openai_response
             .choices
@@ -410,7 +432,10 @@ impl LlmClient for OllamaClient {
                 completion_tokens: u.completion_tokens,
                 total_tokens: u.total_tokens,
             }),
-            finish_reason: openai_response.choices.first().and_then(|c| c.finish_reason.clone()),
+            finish_reason: openai_response
+                .choices
+                .first()
+                .and_then(|c| c.finish_reason.clone()),
         })
     }
 
@@ -456,18 +481,21 @@ impl AnthropicClient {
 
     /// 快速创建 Claude 客户端
     pub fn claude(api_key: &str) -> Result<Self, LlmError> {
-        let config = LlmConfig::for_provider(LlmProvider::Anthropic)
-            .with_api_key(api_key);
+        let config = LlmConfig::for_provider(LlmProvider::Anthropic).with_api_key(api_key);
         Self::new(config)
     }
 }
 
 #[async_trait]
 impl LlmClient for AnthropicClient {
-    async fn chat_completion(&self, request: ChatCompletionRequest) -> Result<ChatCompletionResponse, LlmError> {
+    async fn chat_completion(
+        &self,
+        request: ChatCompletionRequest,
+    ) -> Result<ChatCompletionResponse, LlmError> {
         // Anthropic 使用 x-api-key 头而非 Bearer token
-        let api_key = self.config.api_key.as_ref()
-            .ok_or_else(|| LlmError::non_retryable("MISSING_API_KEY", "Anthropic requires API key"))?;
+        let api_key = self.config.api_key.as_ref().ok_or_else(|| {
+            LlmError::non_retryable("MISSING_API_KEY", "Anthropic requires API key")
+        })?;
 
         // Anthropic 的消息格式与 OpenAI 类似，但 system 消息需要特殊处理
         let mut messages = Vec::new();
@@ -501,7 +529,8 @@ impl LlmClient for AnthropicClient {
             request_body["temperature"] = serde_json::json!(temp);
         }
 
-        let response = self.client
+        let response = self
+            .client
             .post(&self.config.endpoint)
             .header("x-api-key", api_key)
             .header("anthropic-version", "2023-06-01")
@@ -527,9 +556,10 @@ impl LlmClient for AnthropicClient {
         }
 
         // Anthropic 响应格式与 OpenAI 不同
-        let anthropic_response: AnthropicResponse = response.json().await.map_err(|e| {
-            LlmError::non_retryable("PARSE_ERROR", &e.to_string())
-        })?;
+        let anthropic_response: AnthropicResponse = response
+            .json()
+            .await
+            .map_err(|e| LlmError::non_retryable("PARSE_ERROR", &e.to_string()))?;
 
         let content = anthropic_response
             .content
@@ -655,8 +685,7 @@ impl LlmClientFactory {
 
     /// 快速创建 OpenAI 客户端
     pub fn openai(api_key: &str) -> Result<Box<dyn LlmClient>, LlmError> {
-        let config = LlmConfig::for_provider(LlmProvider::OpenAi)
-            .with_api_key(api_key);
+        let config = LlmConfig::for_provider(LlmProvider::OpenAi).with_api_key(api_key);
         OpenAiClient::new(config).map(|client| Box::new(client) as Box<dyn LlmClient>)
     }
 }

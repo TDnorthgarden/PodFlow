@@ -87,9 +87,7 @@ pub enum CheckMethod {
         threshold: f64,
     },
     /// 模式匹配
-    PatternMatch {
-        pattern: String,
-    },
+    PatternMatch { pattern: String },
     /// 相关性分析
     CorrelationCheck {
         metrics: Vec<String>,
@@ -200,7 +198,7 @@ impl CaseLibrary {
             "./cases/cases.yaml",
             "../cases/cases.yaml",
         ];
-        
+
         let mut loaded = false;
         for path in &possible_paths {
             match library.load_cases_from_file(path) {
@@ -213,27 +211,29 @@ impl CaseLibrary {
                 }
             }
         }
-        
+
         if !loaded {
-            eprintln!("[INFO] No external cases loaded, using {} default cases", library.cases.len());
+            eprintln!(
+                "[INFO] No external cases loaded, using {} default cases",
+                library.cases.len()
+            );
         }
-        
+
         library
     }
 
     /// 从YAML文件加载案例
     pub fn load_cases_from_file(&mut self, path: &str) -> Result<(), CaseLibraryError> {
-        let content = std::fs::read_to_string(path)
-            .map_err(|e| CaseLibraryError::IoError(e))?;
-        
+        let content = std::fs::read_to_string(path).map_err(CaseLibraryError::IoError)?;
+
         let config: CasesConfig = serde_yaml::from_str(&content)
             .map_err(|e| CaseLibraryError::ParseError(e.to_string()))?;
-        
+
         let loaded_count = config.cases.len();
         for case in config.cases {
             self.register_case(case);
         }
-        
+
         tracing::info!("Loaded {} cases from {}", loaded_count, path);
         Ok(())
     }
@@ -244,13 +244,13 @@ impl CaseLibrary {
         self.cases.clear();
         self.skill_index.clear();
         self.evidence_index.clear();
-        
+
         // 重新加载
         self.load_default_cases();
         if let Err(e) = self.load_cases_from_file("cases/cases.yaml") {
             tracing::warn!("Failed to reload cases from file: {}", e);
         }
-        
+
         tracing::info!("Case library reloaded, total cases: {}", self.cases.len());
         Ok(())
     }
@@ -265,7 +265,7 @@ impl CaseLibrary {
         let total_cases = self.cases.len();
         let mut by_evidence_type: HashMap<String, usize> = HashMap::new();
         let mut by_severity: HashMap<u8, usize> = HashMap::new();
-        
+
         for case in self.cases.values() {
             // 按证据类型统计
             for etype in &case.evidence_types {
@@ -274,7 +274,7 @@ impl CaseLibrary {
             // 按严重程度统计
             *by_severity.entry(case.severity).or_insert(0) += 1;
         }
-        
+
         CaseLibraryStats {
             total_cases,
             by_evidence_type,
@@ -290,7 +290,8 @@ impl CaseLibrary {
             case_id: "euler-cpu-contention-001".to_string(),
             title: "容器CPU throttle导致服务延迟升高".to_string(),
             description: "多个容器共享CPU核心时，由于cgroup的cpu.cfs_quota限制，
-                         触发CPU throttle，导致服务响应延迟P99异常升高".to_string(),
+                         触发CPU throttle，导致服务响应延迟P99异常升高"
+                .to_string(),
             evidence_types: vec!["cgroup_contention".to_string()],
             metric_patterns: vec![
                 MetricPattern {
@@ -306,20 +307,21 @@ impl CaseLibrary {
                     description: "CPU使用率超过80%".to_string(),
                 },
             ],
-            skills: vec![
-                DiagnosisSkill {
-                    skill_id: "check_cpu_throttle".to_string(),
-                    name: "检查CPU throttle".to_string(),
-                    description: "检查cgroup的cpu.stat中的nr_throttled和throttled_usec".to_string(),
-                    required_evidence: vec!["cgroup_contention".to_string()],
-                    check_method: CheckMethod::ThresholdCheck {
-                        metric: "cpu_throttle_rate".to_string(),
-                        operator: ">".to_string(),
-                        threshold: 5.0,
-                    },
-                    metrics: vec!["cpu_throttle_rate".to_string(), "cpu_throttle_count".to_string()],
+            skills: vec![DiagnosisSkill {
+                skill_id: "check_cpu_throttle".to_string(),
+                name: "检查CPU throttle".to_string(),
+                description: "检查cgroup的cpu.stat中的nr_throttled和throttled_usec".to_string(),
+                required_evidence: vec!["cgroup_contention".to_string()],
+                check_method: CheckMethod::ThresholdCheck {
+                    metric: "cpu_throttle_rate".to_string(),
+                    operator: ">".to_string(),
+                    threshold: 5.0,
                 },
-            ],
+                metrics: vec![
+                    "cpu_throttle_rate".to_string(),
+                    "cpu_throttle_count".to_string(),
+                ],
+            }],
             root_causes: vec![
                 RootCause {
                     description: "cgroup cpu.cfs_quota_us限制过于严格".to_string(),
@@ -347,7 +349,7 @@ impl CaseLibrary {
                 },
             ],
             references: vec![
-                "https://gitee.com/openeuler/witty-ops-cases/cpu-contention".to_string(),
+                "https://gitee.com/openeuler/witty-ops-cases/cpu-contention".to_string()
             ],
             severity: 7,
             confidence: 0.85,
@@ -358,7 +360,8 @@ impl CaseLibrary {
             case_id: "euler-oom-pressure-001".to_string(),
             title: "容器内存压力触发OOM Kill".to_string(),
             description: "容器内存使用量接近limit，触发内核OOM killer，
-                         导致业务进程被强制终止".to_string(),
+                         导致业务进程被强制终止"
+                .to_string(),
             evidence_types: vec!["cgroup_contention".to_string(), "oom_events".to_string()],
             metric_patterns: vec![
                 MetricPattern {
@@ -385,7 +388,10 @@ impl CaseLibrary {
                         operator: ">".to_string(),
                         threshold: 80.0,
                     },
-                    metrics: vec!["memory_usage_percent".to_string(), "memory_pressure_score".to_string()],
+                    metrics: vec![
+                        "memory_usage_percent".to_string(),
+                        "memory_pressure_score".to_string(),
+                    ],
                 },
                 DiagnosisSkill {
                     skill_id: "detect_oom_kill".to_string(),
@@ -402,7 +408,8 @@ impl CaseLibrary {
                 RootCause {
                     description: "容器内存limit设置不足".to_string(),
                     confidence: 0.9,
-                    verification: "对比container_memory_working_set_bytes和memory.limit_in_bytes".to_string(),
+                    verification: "对比container_memory_working_set_bytes和memory.limit_in_bytes"
+                        .to_string(),
                 },
                 RootCause {
                     description: "应用存在内存泄漏".to_string(),
@@ -424,9 +431,7 @@ impl CaseLibrary {
                     risk: None,
                 },
             ],
-            references: vec![
-                "https://gitee.com/openeuler/witty-ops-cases/oom-analysis".to_string(),
-            ],
+            references: vec!["https://gitee.com/openeuler/witty-ops-cases/oom-analysis".to_string()],
             severity: 9,
             confidence: 0.9,
         };
@@ -436,7 +441,8 @@ impl CaseLibrary {
             case_id: "euler-network-latency-001".to_string(),
             title: "容器网络延迟P99异常升高".to_string(),
             description: "网络延迟P99超过100ms，可能原因包括：
-                         1) TCP重传率升高 2) 网络队列拥塞 3) DNS解析延迟".to_string(),
+                         1) TCP重传率升高 2) 网络队列拥塞 3) DNS解析延迟"
+                .to_string(),
             evidence_types: vec!["network".to_string()],
             metric_patterns: vec![
                 MetricPattern {
@@ -452,20 +458,18 @@ impl CaseLibrary {
                     description: "TCP重传率超过1%".to_string(),
                 },
             ],
-            skills: vec![
-                DiagnosisSkill {
-                    skill_id: "check_tcp_retransmit".to_string(),
-                    name: "检查TCP重传".to_string(),
-                    description: "使用bpftrace跟踪tcp_retransmit_skb".to_string(),
-                    required_evidence: vec!["network".to_string()],
-                    check_method: CheckMethod::ThresholdCheck {
-                        metric: "tcp_retransmit_count".to_string(),
-                        operator: ">".to_string(),
-                        threshold: 10.0,
-                    },
-                    metrics: vec!["retransmit_rate".to_string(), "tcp_rto".to_string()],
+            skills: vec![DiagnosisSkill {
+                skill_id: "check_tcp_retransmit".to_string(),
+                name: "检查TCP重传".to_string(),
+                description: "使用bpftrace跟踪tcp_retransmit_skb".to_string(),
+                required_evidence: vec!["network".to_string()],
+                check_method: CheckMethod::ThresholdCheck {
+                    metric: "tcp_retransmit_count".to_string(),
+                    operator: ">".to_string(),
+                    threshold: 10.0,
                 },
-            ],
+                metrics: vec!["retransmit_rate".to_string(), "tcp_rto".to_string()],
+            }],
             root_causes: vec![
                 RootCause {
                     description: "网络丢包导致TCP重传".to_string(),
@@ -504,7 +508,8 @@ impl CaseLibrary {
             case_id: "euler-io-latency-001".to_string(),
             title: "块设备I/O延迟导致应用卡顿".to_string(),
             description: "块设备I/O延迟P99超过100ms，
-                         可能是存储设备性能瓶颈或I/O队列深度不足".to_string(),
+                         可能是存储设备性能瓶颈或I/O队列深度不足"
+                .to_string(),
             evidence_types: vec!["block_io".to_string()],
             metric_patterns: vec![
                 MetricPattern {
@@ -520,20 +525,21 @@ impl CaseLibrary {
                     description: "存在I/O超时".to_string(),
                 },
             ],
-            skills: vec![
-                DiagnosisSkill {
-                    skill_id: "check_io_latency".to_string(),
-                    name: "检查块设备I/O延迟".to_string(),
-                    description: "使用bpftrace跟踪blk_account_io_start/done".to_string(),
-                    required_evidence: vec!["block_io".to_string()],
-                    check_method: CheckMethod::ThresholdCheck {
-                        metric: "io_latency_p99_ms".to_string(),
-                        operator: ">".to_string(),
-                        threshold: 100.0,
-                    },
-                    metrics: vec!["io_latency_p50_ms".to_string(), "io_latency_p99_ms".to_string()],
+            skills: vec![DiagnosisSkill {
+                skill_id: "check_io_latency".to_string(),
+                name: "检查块设备I/O延迟".to_string(),
+                description: "使用bpftrace跟踪blk_account_io_start/done".to_string(),
+                required_evidence: vec!["block_io".to_string()],
+                check_method: CheckMethod::ThresholdCheck {
+                    metric: "io_latency_p99_ms".to_string(),
+                    operator: ">".to_string(),
+                    threshold: 100.0,
                 },
-            ],
+                metrics: vec![
+                    "io_latency_p50_ms".to_string(),
+                    "io_latency_p99_ms".to_string(),
+                ],
+            }],
             root_causes: vec![
                 RootCause {
                     description: "存储设备性能不足".to_string(),
@@ -560,9 +566,7 @@ impl CaseLibrary {
                     risk: None,
                 },
             ],
-            references: vec![
-                "https://gitee.com/openeuler/witty-ops-cases/io-latency".to_string(),
-            ],
+            references: vec!["https://gitee.com/openeuler/witty-ops-cases/io-latency".to_string()],
             severity: 7,
             confidence: 0.8,
         };
@@ -577,7 +581,7 @@ impl CaseLibrary {
     /// 注册单个案例并更新索引
     fn register_case(&mut self, case: FaultCase) {
         let case_id = case.case_id.clone();
-        
+
         // 更新证据类型索引
         for etype in &case.evidence_types {
             self.evidence_index
@@ -585,7 +589,7 @@ impl CaseLibrary {
                 .or_default()
                 .push(case_id.clone());
         }
-        
+
         // 更新技能索引
         for skill in &case.skills {
             self.skill_index
@@ -593,7 +597,7 @@ impl CaseLibrary {
                 .or_default()
                 .push(case_id.clone());
         }
-        
+
         // 存储案例
         self.cases.insert(case_id, case);
     }
@@ -623,11 +627,11 @@ impl CaseLibrary {
     /// 根据指标模式匹配案例
     pub fn match_cases_by_metrics(&self, metrics: &HashMap<String, f64>) -> Vec<(&FaultCase, f64)> {
         let mut matches = Vec::new();
-        
+
         for case in self.cases.values() {
             let mut match_score = 0.0;
             let total_patterns = case.metric_patterns.len() as f64;
-            
+
             for pattern in &case.metric_patterns {
                 if let Some(value) = metrics.get(&pattern.metric_name) {
                     let matched = match pattern.operator.as_str() {
@@ -638,7 +642,7 @@ impl CaseLibrary {
                         "==" => (*value - pattern.threshold).abs() < 0.001,
                         _ => false,
                     };
-                    
+
                     if matched {
                         // 根据超出阈值的程度计算匹配分数
                         let ratio = if pattern.threshold > 0.0 {
@@ -650,13 +654,13 @@ impl CaseLibrary {
                     }
                 }
             }
-            
+
             if match_score > 0.0 && total_patterns > 0.0 {
                 let confidence = (match_score / total_patterns).min(1.0);
                 matches.push((case, confidence));
             }
         }
-        
+
         // 按置信度排序
         matches.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
         matches
@@ -697,10 +701,10 @@ mod tests {
         let library = CaseLibrary::new();
         let mut metrics = HashMap::new();
         metrics.insert("cpu_throttle_rate".to_string(), 10.0); // 超过阈值5.0
-        
+
         let matches = library.match_cases_by_metrics(&metrics);
         assert!(!matches.is_empty());
-        
+
         // 第一个匹配应该是置信度最高的
         let (case, confidence) = &matches[0];
         assert!(*confidence > 0.0);

@@ -2,11 +2,15 @@
 //!
 //! 接收来自 NRI 的 Pod/容器元信息更新事件，维护归属映射表
 
-use axum::{extract::{Json, Path, Query, State}, routing::{get, post}, Router};
+use axum::{
+    extract::{Json, Path, Query, State},
+    routing::{get, post},
+    Router,
+};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
-use crate::collector::nri_mapping_v2::{NriEvent, NriPodEvent, NriContainerInfo};
+use crate::collector::nri_mapping_v2::{NriContainerInfo, NriEvent, NriPodEvent};
 use crate::collector::nri_v3::NriV3;
 
 /// NRI Pod 事件请求体
@@ -99,11 +103,14 @@ async fn nri_event_handler(
 ) -> Json<NriEventResponse> {
     tracing::info!(
         "Received NRI event: {} for pod {} in namespace {}",
-        req.event_type, req.pod_name, req.namespace
+        req.event_type,
+        req.pod_name,
+        req.namespace
     );
 
     // 转换请求为内部事件格式
-    let containers: Vec<NriContainerInfo> = req.containers
+    let containers: Vec<NriContainerInfo> = req
+        .containers
         .into_iter()
         .map(|c| NriContainerInfo {
             container_id: c.container_id,
@@ -113,17 +120,15 @@ async fn nri_event_handler(
         .collect();
 
     let event = match req.event_type.as_str() {
-        "ADD" | "UPDATE" | "Add" | "Update" => {
-            NriEvent::AddOrUpdate(NriPodEvent {
-                pod_uid: req.pod_uid.clone(),
-                pod_name: req.pod_name,
-                namespace: req.namespace,
-                containers,
-            })
-        }
-        "DELETE" | "Delete" => {
-            NriEvent::Delete { pod_uid: req.pod_uid.clone() }
-        }
+        "ADD" | "UPDATE" | "Add" | "Update" => NriEvent::AddOrUpdate(NriPodEvent {
+            pod_uid: req.pod_uid.clone(),
+            pod_name: req.pod_name,
+            namespace: req.namespace,
+            containers,
+        }),
+        "DELETE" | "Delete" => NriEvent::Delete {
+            pod_uid: req.pod_uid.clone(),
+        },
         _ => {
             return Json(NriEventResponse {
                 status: "error".to_string(),
@@ -168,7 +173,7 @@ async fn nri_event_handler(
 }
 
 /// 查询映射表状态
-/// 
+///
 /// 用于健康检查和调试
 pub async fn get_mapping_stats(
     axum::extract::State(nri_v3): axum::extract::State<Arc<NriV3>>,
@@ -226,9 +231,7 @@ pub struct PodSearchQuery {
 }
 
 /// 列出所有Pod
-async fn list_pods_handler(
-    State(nri_v3): State<Arc<NriV3>>,
-) -> Json<PodListResponse> {
+async fn list_pods_handler(State(nri_v3): State<Arc<NriV3>>) -> Json<PodListResponse> {
     let table = nri_v3.table();
     let pods = table.list_all_pods();
     let summaries: Vec<PodSummary> = pods
@@ -255,7 +258,9 @@ async fn search_pods_handler(
     let table = nri_v3.table();
     let pods = if let Some(name) = &query.name {
         // 精确匹配模式
-        if let Some(pod) = table.find_pod_by_name_namespace(name, query.namespace.as_deref().unwrap_or("default")) {
+        if let Some(pod) =
+            table.find_pod_by_name_namespace(name, query.namespace.as_deref().unwrap_or("default"))
+        {
             vec![pod]
         } else {
             vec![]
@@ -265,7 +270,8 @@ async fn search_pods_handler(
         table.find_pods_by_name(prefix)
     } else {
         // 命名空间过滤模式
-        table.list_all_pods()
+        table
+            .list_all_pods()
             .into_iter()
             .filter(|pod| {
                 if let Some(ns) = &query.namespace {
@@ -327,31 +333,33 @@ mod tests {
     #[test]
     fn test_nri_event_conversion() {
         let nri_table = Arc::new(NriMappingTableV2::new());
-        
+
         // 模拟 ADD 事件
         let event = NriPodEvent {
             pod_uid: "test-pod-001".to_string(),
             pod_name: "test-pod".to_string(),
             namespace: "default".to_string(),
-            containers: vec![
-                NriContainerInfo {
-                    container_id: "container-001".to_string(),
-                    cgroup_ids: vec!["cgroup-001".to_string()],
-                    pids: vec![1001, 1002],
-                },
-            ],
+            containers: vec![NriContainerInfo {
+                container_id: "container-001".to_string(),
+                cgroup_ids: vec!["cgroup-001".to_string()],
+                pids: vec![1001, 1002],
+            }],
         };
-        
-        nri_table.update_from_nri(NriEvent::AddOrUpdate(event)).unwrap();
-        
+
+        nri_table
+            .update_from_nri(NriEvent::AddOrUpdate(event))
+            .unwrap();
+
         // 验证统计
         assert_eq!(nri_table.pod_count(), 1);
         assert_eq!(nri_table.container_count(), 1);
         assert_eq!(nri_table.cgroup_count(), 1);
         assert_eq!(nri_table.pid_count(), 2);
-        
+
         // 验证查询
-        let info = nri_table.resolve_attribution(Some("test-pod-001"), None, None).unwrap();
+        let info = nri_table
+            .resolve_attribution(Some("test-pod-001"), None, None)
+            .unwrap();
         assert_eq!(info.pod_uid, Some("test-pod-001".to_string()));
     }
 }

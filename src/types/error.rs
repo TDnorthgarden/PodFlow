@@ -1,8 +1,8 @@
 //! 统一的错误类型定义
 
-use std::io;
 use serde_json;
 use serde_yaml;
+use std::io;
 use thiserror::Error;
 
 // Axum response support
@@ -18,7 +18,7 @@ pub enum PodflowError {
     /// IO error
     #[error("IO error: {0}")]
     Io(#[from] io::Error),
-    
+
     /// JSON serialization/deserialization error
     #[error("JSON error: {0}")]
     Json(#[from] serde_json::Error),
@@ -93,37 +93,37 @@ impl PodflowError {
     pub fn request_error(msg: &str) -> Self {
         PodflowError::RequestError(msg.to_string())
     }
-    
+
     /// Create lock error
     pub fn lock_error(msg: &str) -> Self {
         PodflowError::LockError(msg.to_string())
     }
-    
+
     /// Create network error
     pub fn network(msg: &str) -> Self {
         PodflowError::NetworkError(msg.to_string())
     }
-    
+
     /// Create config error
     pub fn config(msg: &str) -> Self {
         PodflowError::ConfigError(msg.to_string())
     }
-    
+
     /// Create validation error
     pub fn validation(msg: &str) -> Self {
         PodflowError::Validation(msg.to_string())
     }
-    
+
     /// Create not-found error
     pub fn not_found(msg: &str) -> Self {
         PodflowError::NotFound(msg.to_string())
     }
-    
+
     /// Create internal error
     pub fn internal(msg: &str) -> Self {
         PodflowError::InternalError(msg.to_string())
     }
-    
+
     /// Create custom error
     pub fn custom(msg: &str) -> Self {
         PodflowError::Custom(msg.to_string())

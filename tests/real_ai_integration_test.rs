@@ -3,8 +3,8 @@
 //! 测试 OpenAI 和 Anthropic 的真实 AI 调用、缓存、重试和降级
 
 use podflow::ai::{
-    AiCallManager, AiResponseCache, OpenAiServiceClient, AnthropicServiceClient,
-    RetryPolicy, AiServiceClient,
+    AiCallManager, AiResponseCache, AiServiceClient, AnthropicServiceClient, OpenAiServiceClient,
+    RetryPolicy,
 };
 use std::sync::Arc;
 
@@ -16,18 +16,30 @@ async fn test_ai_response_cache() {
     let cache = AiResponseCache::new(60);
 
     // 测试缓存设置和获取
-    cache.set("prompt1", "model1", "response1".to_string()).await;
+    cache
+        .set("prompt1", "model1", "response1".to_string())
+        .await;
     let result = cache.get("prompt1", "model1").await;
-    assert_eq!(result, Some("response1".to_string()), "缓存应该返回正确的响应");
+    assert_eq!(
+        result,
+        Some("response1".to_string()),
+        "缓存应该返回正确的响应"
+    );
 
     // 测试缓存未命中
     let result = cache.get("prompt2", "model1").await;
     assert_eq!(result, None, "不同的 prompt 应该缓存未命中");
 
     // 测试不同模型的缓存隔离
-    cache.set("prompt1", "model2", "response2".to_string()).await;
+    cache
+        .set("prompt1", "model2", "response2".to_string())
+        .await;
     let result = cache.get("prompt1", "model1").await;
-    assert_eq!(result, Some("response1".to_string()), "不同模型应该有独立的缓存");
+    assert_eq!(
+        result,
+        Some("response1".to_string()),
+        "不同模型应该有独立的缓存"
+    );
 
     // 测试统计
     let (total, expired) = cache.stats().await;
@@ -251,10 +263,7 @@ fn test_openai_client_creation() {
     println!("🔍 测试 OpenAI 客户端创建...");
 
     // 测试有效的 API key
-    let result = OpenAiServiceClient::new(
-        "sk-test-key".to_string(),
-        "gpt-4".to_string(),
-    );
+    let result = OpenAiServiceClient::new("sk-test-key".to_string(), "gpt-4".to_string());
     assert!(result.is_ok(), "应该能创建 OpenAI 客户端");
 
     let client = result.unwrap();
@@ -318,14 +327,17 @@ async fn test_complete_ai_call_flow() {
     let result2 = manager.call_with_retry(prompt).await;
     assert!(result2.success, "第二次调用应该成功");
     assert!(result2.cached, "第二次调用应该来自缓存");
-    assert!(result2.duration_ms <= result1.duration_ms, "缓存调用应该不慢于首次调用");
-    println!("✅ 第二次调用成功（从缓存，耗时: {}ms）", result2.duration_ms);
+    assert!(
+        result2.duration_ms <= result1.duration_ms,
+        "缓存调用应该不慢于首次调用"
+    );
+    println!(
+        "✅ 第二次调用成功（从缓存，耗时: {}ms）",
+        result2.duration_ms
+    );
 
     // 4. 验证响应一致性
-    assert_eq!(
-        result1.response, result2.response,
-        "两次调用的响应应该一致"
-    );
+    assert_eq!(result1.response, result2.response, "两次调用的响应应该一致");
     println!("✅ 响应一致性验证通过");
 
     // 5. 缓存统计

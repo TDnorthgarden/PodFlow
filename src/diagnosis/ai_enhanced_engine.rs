@@ -4,13 +4,13 @@
 //! 异步处理已统一使用 async_bridge 的 AiTaskQueue，不再维护独立通道。
 
 use crate::ai::{
-    AiAdapter, AiAdapterConfig, AiEnhancedDiagnosis, AiFallbackMode,
-    EvidenceSufficiency, EvidenceCheckConfig,
-    async_bridge::{AiTaskQueue, AiTask, AiTaskPriority, AiResultStore},
+    async_bridge::{AiResultStore, AiTask, AiTaskPriority, AiTaskQueue},
     llm_client::LlmConfig,
+    AiAdapter, AiAdapterConfig, AiEnhancedDiagnosis, AiFallbackMode, EvidenceCheckConfig,
+    EvidenceSufficiency,
 };
 use crate::diagnosis::engine::RuleEngine;
-use crate::types::diagnosis::{DiagnosisResult, AiStatus};
+use crate::types::diagnosis::{AiStatus, DiagnosisResult};
 use crate::types::evidence::Evidence;
 use std::sync::Arc;
 use tracing::{info, warn};
@@ -70,7 +70,10 @@ impl AiEnhancedEngine {
 
         let ai_adapter = if config.enabled {
             if let Some(ai_config) = config.ai_config {
-                Some(AiAdapter::with_evidence_check(ai_config, evidence_check_config.clone()))
+                Some(AiAdapter::with_evidence_check(
+                    ai_config,
+                    evidence_check_config.clone(),
+                ))
             } else {
                 warn!("AI enabled but no config provided");
                 None
@@ -89,25 +92,29 @@ impl AiEnhancedEngine {
     }
 
     /// 绑定统一的异步任务队列（由外部 async_bridge 管理）
-    pub fn with_task_queue(mut self, queue: Arc<AiTaskQueue>, result_store: Arc<AiResultStore>) -> Self {
+    pub fn with_task_queue(
+        mut self,
+        queue: Arc<AiTaskQueue>,
+        result_store: Arc<AiResultStore>,
+    ) -> Self {
         self.ai_task_queue = Some(queue);
         self.ai_results = result_store;
         self
     }
 
-    /// 快速创建（从环境变量读取配置）
+    /// 快速创建（从环境变量读取配置，新名 PODFLOW_AI_*，兼容旧名 NUTS_AI_*）
     pub fn from_env(rule_engine: RuleEngine) -> Self {
-        let enabled = std::env::var("NUTS_AI_ENABLED")
+        let enabled = crate::utils::env::var_legacy("PODFLOW_AI_ENABLED", "NUTS_AI_ENABLED")
             .map(|v| v == "true" || v == "1")
             .unwrap_or(false);
 
-        let api_key = std::env::var("NUTS_AI_API_KEY").ok();
-        let endpoint = std::env::var("NUTS_AI_ENDPOINT")
-            .unwrap_or_else(|_| "http://localhost:8080/v1/chat/completions".to_string());
-        let result_ttl_secs = std::env::var("NUTS_AI_RESULT_TTL_SECS")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(3600);
+        let api_key = crate::utils::env::var_legacy("PODFLOW_AI_API_KEY", "NUTS_AI_API_KEY");
+        let endpoint = crate::utils::env::var_legacy("PODFLOW_AI_ENDPOINT", "NUTS_AI_ENDPOINT")
+            .unwrap_or_else(|| "http://localhost:8080/v1/chat/completions".to_string());
+        let result_ttl_secs =
+            crate::utils::env::var_legacy("PODFLOW_AI_RESULT_TTL_SECS", "NUTS_AI_RESULT_TTL_SECS")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(3600);
 
         let config = AiEngineConfig {
             enabled,
@@ -144,7 +151,9 @@ impl AiEnhancedEngine {
                 EvidenceSufficiency::Sufficient => {
                     if let Some(ref queue) = self.ai_task_queue {
                         // 异步处理：通过统一的 async_bridge 队列提交
-                        let max_severity = base_diagnosis.conclusions.iter()
+                        let max_severity = base_diagnosis
+                            .conclusions
+                            .iter()
                             .filter_map(|c| c.severity)
                             .max()
                             .unwrap_or(0);
@@ -213,7 +222,9 @@ impl AiEnhancedEngine {
 
     /// 按状态查询 AI 诊断结果
     pub async fn find_by_status(&self, status: AiStatus) -> Vec<(String, AiEnhancedDiagnosis)> {
-        self.ai_results.list_all().await
+        self.ai_results
+            .list_all()
+            .await
             .into_iter()
             .filter(|(_, v)| v.ai_status == status)
             .collect()
@@ -274,22 +285,21 @@ impl DiagnosisEnhancer {
         for conclusion in &mut diagnosis.conclusions {
             // 如果 AI 提供了更详细的根因分析，添加进去
             if !ai_output.root_cause_analysis.is_empty() {
-                let enhanced_details = format!(
-                    "{}",
-                    ai_output.root_cause_analysis
-                );
+                let enhanced_details = ai_output.root_cause_analysis.to_string();
                 conclusion.details = Some(serde_json::json!(enhanced_details));
             }
         }
 
         // 添加 AI 建议
         for step in &ai_output.troubleshooting_steps {
-            diagnosis.recommendations.push(crate::types::diagnosis::Recommendation {
-                action: step.clone(),
-                priority: 1,
-                expected_impact: Some("AI建议".to_string()),
-                verification: None,
-            });
+            diagnosis
+                .recommendations
+                .push(crate::types::diagnosis::Recommendation {
+                    action: step.clone(),
+                    priority: 1,
+                    expected_impact: Some("AI建议".to_string()),
+                    verification: None,
+                });
         }
     }
 }

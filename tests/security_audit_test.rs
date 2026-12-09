@@ -15,7 +15,6 @@ use std::path::Path;
 use std::process::Command;
 
 // 引入被测模块
-use podflow::config::Config;
 
 /// 安全审计结果
 #[derive(Debug, Clone)]
@@ -70,20 +69,26 @@ impl SecurityAuditResult {
 
 /// 安全审计测试套件
 pub struct SecurityAuditTestSuite {
-    config: Config,
     results: Vec<SecurityAuditResult>,
+}
+
+impl Default for SecurityAuditTestSuite {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl SecurityAuditTestSuite {
     pub fn new() -> Self {
         Self {
-            config: Config::default(),
             results: Vec::new(),
         }
     }
 
     /// 运行完整的安全审计
-    pub async fn run_full_security_audit(&mut self) -> Result<Vec<SecurityAuditResult>, Box<dyn std::error::Error>> {
+    pub async fn run_full_security_audit(
+        &mut self,
+    ) -> Result<Vec<SecurityAuditResult>, Box<dyn std::error::Error>> {
         println!("🔒 开始安全审计测试...");
 
         // 1. 权限检查
@@ -164,11 +169,7 @@ impl SecurityAuditTestSuite {
         }
 
         // 检查可执行文件权限
-        let executable_paths = vec![
-            "/usr/bin/containerd",
-            "/usr/bin/docker",
-            "/usr/bin/kubectl",
-        ];
+        let executable_paths = vec!["/usr/bin/containerd", "/usr/bin/docker", "/usr/bin/kubectl"];
 
         for exec_path in executable_paths {
             if Path::new(exec_path).exists() {
@@ -232,7 +233,7 @@ impl SecurityAuditTestSuite {
         // 检查能力集 (capabilities)
         if let Ok(output) = Command::new("capsh").arg("--print").output() {
             let caps_output = String::from_utf8_lossy(&output.stdout);
-            
+
             if caps_output.contains("cap_sys_admin") {
                 self.results.push(SecurityAuditResult::new(
                     "进程权限检查 - Capabilities".to_string(),
@@ -260,9 +261,9 @@ impl SecurityAuditTestSuite {
         println!("🌐 审计网络权限...");
 
         // 检查监听端口
-        if let Ok(output) = Command::new("netstat").args(&["-tlnp"]).output() {
+        if let Ok(output) = Command::new("netstat").args(["-tlnp"]).output() {
             let netstat_output = String::from_utf8_lossy(&output.stdout);
-            
+
             // 检查是否监听在所有接口上
             if netstat_output.contains("0.0.0.0:") {
                 self.results.push(SecurityAuditResult::new(
@@ -303,22 +304,26 @@ impl SecurityAuditTestSuite {
 
         // 检查环境变量中的敏感信息
         let sensitive_patterns = vec![
-            "PASSWORD", "SECRET", "KEY", "TOKEN", "API_KEY",
-            "DATABASE_URL", "REDIS_URL", "PRIVATE_KEY",
+            "PASSWORD",
+            "SECRET",
+            "KEY",
+            "TOKEN",
+            "API_KEY",
+            "DATABASE_URL",
+            "REDIS_URL",
+            "PRIVATE_KEY",
         ];
 
         for (key, value) in std::env::vars() {
             for pattern in &sensitive_patterns {
-                if key.contains(pattern) {
-                    if !value.is_empty() && value.len() < 20 {
-                        self.results.push(SecurityAuditResult::new(
-                            format!("Secret 处理检查 - 环境变量 {}", key),
-                            SecurityStatus::Warning,
-                            RiskLevel::High,
-                            format!("环境变量 {} 包含可能的敏感信息", key),
-                            "建议使用安全的密钥管理系统，如 Kubernetes Secrets".to_string(),
-                        ));
-                    }
+                if key.contains(pattern) && !value.is_empty() && value.len() < 20 {
+                    self.results.push(SecurityAuditResult::new(
+                        format!("Secret 处理检查 - 环境变量 {}", key),
+                        SecurityStatus::Warning,
+                        RiskLevel::High,
+                        format!("环境变量 {} 包含可能的敏感信息", key),
+                        "建议使用安全的密钥管理系统，如 Kubernetes Secrets".to_string(),
+                    ));
                 }
             }
         }
@@ -333,7 +338,7 @@ impl SecurityAuditTestSuite {
         for config_file in config_files {
             if Path::new(config_file).exists() {
                 let content = fs::read_to_string(config_file)?;
-                
+
                 for pattern in &sensitive_patterns {
                     if content.to_lowercase().contains(&pattern.to_lowercase()) {
                         self.results.push(SecurityAuditResult::new(
@@ -357,8 +362,12 @@ impl SecurityAuditTestSuite {
 
         // 检查危险的环境变量
         let dangerous_envs = vec![
-            "LD_PRELOAD", "LD_LIBRARY_PATH", "DYLD_INSERT_LIBRARIES",
-            "PYTHONPATH", "PERL5LIB", "RUBYLIB",
+            "LD_PRELOAD",
+            "LD_LIBRARY_PATH",
+            "DYLD_INSERT_LIBRARIES",
+            "PYTHONPATH",
+            "PERL5LIB",
+            "RUBYLIB",
         ];
 
         for env_var in dangerous_envs {
@@ -382,9 +391,12 @@ impl SecurityAuditTestSuite {
 
         // 检查 Kubernetes RBAC 配置（如果在 K8s 环境中）
         if Path::new("/var/run/secrets/kubernetes.io/serviceaccount").exists() {
-            if let Ok(output) = Command::new("kubectl").args(&["auth", "can-i", "--list"]).output() {
+            if let Ok(output) = Command::new("kubectl")
+                .args(["auth", "can-i", "--list"])
+                .output()
+            {
                 let rbac_output = String::from_utf8_lossy(&output.stdout);
-                
+
                 if rbac_output.contains("*") {
                     self.results.push(SecurityAuditResult::new(
                         "RBAC 配置检查 - 权限范围".to_string(),
@@ -429,7 +441,7 @@ impl SecurityAuditTestSuite {
         for endpoint in api_endpoints {
             // 这里应该实际测试 API 端点的认证
             // 为了测试，我们模拟检查
-            
+
             self.results.push(SecurityAuditResult::new(
                 format!("API 认证检查 - {}", endpoint),
                 SecurityStatus::Pass,
@@ -458,7 +470,7 @@ impl SecurityAuditTestSuite {
         for input in malicious_inputs {
             // 这里应该实际测试输入验证逻辑
             // 为了测试，我们模拟验证过程
-            
+
             self.results.push(SecurityAuditResult::new(
                 format!("输入验证检查 - {}", &input[..input.len().min(20)]),
                 SecurityStatus::Pass,
@@ -562,9 +574,9 @@ impl SecurityAuditTestSuite {
         println!("🔗 审计网络隔离...");
 
         // 检查防火墙规则
-        if let Ok(output) = Command::new("iptables").args(&["-L"]).output() {
+        if let Ok(output) = Command::new("iptables").args(["-L"]).output() {
             let iptables_output = String::from_utf8_lossy(&output.stdout);
-            
+
             if iptables_output.contains("ACCEPT") && !iptables_output.contains("DROP") {
                 self.results.push(SecurityAuditResult::new(
                     "网络隔离检查 - 防火墙规则".to_string(),
@@ -670,7 +682,7 @@ impl SecurityAuditTestSuite {
         // 检查命名空间隔离
         if let Ok(output) = Command::new("ls").arg("/proc/self/ns").output() {
             let ns_output = String::from_utf8_lossy(&output.stdout);
-            
+
             if ns_output.contains("pid") && ns_output.contains("mnt") && ns_output.contains("net") {
                 self.results.push(SecurityAuditResult::new(
                     "进程隔离检查 - 命名空间".to_string(),
@@ -710,7 +722,7 @@ impl SecurityAuditTestSuite {
             // 检查容器安全配置
             if let Ok(output) = Command::new("cat").arg("/proc/1/status").output() {
                 let status_output = String::from_utf8_lossy(&output.stdout);
-                
+
                 if status_output.contains("CapEff:\t0000000000000000") {
                     self.results.push(SecurityAuditResult::new(
                         "容器安全检查 - Capabilities".to_string(),
@@ -745,7 +757,7 @@ impl SecurityAuditTestSuite {
     /// 打印审计结果
     fn print_audit_results(&self) {
         println!("\n📊 安全审计结果:");
-        
+
         let mut pass_count = 0;
         let mut warning_count = 0;
         let mut fail_count = 0;
@@ -753,10 +765,22 @@ impl SecurityAuditTestSuite {
 
         for result in &self.results {
             let status_icon = match result.status {
-                SecurityStatus::Pass => { pass_count += 1; "✅" },
-                SecurityStatus::Warning => { warning_count += 1; "⚠️" },
-                SecurityStatus::Fail => { fail_count += 1; "❌" },
-                SecurityStatus::NotApplicable => { na_count += 1; "ℹ️" },
+                SecurityStatus::Pass => {
+                    pass_count += 1;
+                    "✅"
+                }
+                SecurityStatus::Warning => {
+                    warning_count += 1;
+                    "⚠️"
+                }
+                SecurityStatus::Fail => {
+                    fail_count += 1;
+                    "❌"
+                }
+                SecurityStatus::NotApplicable => {
+                    na_count += 1;
+                    "ℹ️"
+                }
             };
 
             let risk_icon = match result.risk_level {
@@ -774,10 +798,26 @@ impl SecurityAuditTestSuite {
         }
 
         println!("\n📈 审计统计:");
-        println!("   - 通过: {} ({:.1}%)", pass_count, pass_count as f64 / self.results.len() as f64 * 100.0);
-        println!("   - 警告: {} ({:.1}%)", warning_count, warning_count as f64 / self.results.len() as f64 * 100.0);
-        println!("   - 失败: {} ({:.1}%)", fail_count, fail_count as f64 / self.results.len() as f64 * 100.0);
-        println!("   - 不适用: {} ({:.1}%)", na_count, na_count as f64 / self.results.len() as f64 * 100.0);
+        println!(
+            "   - 通过: {} ({:.1}%)",
+            pass_count,
+            pass_count as f64 / self.results.len() as f64 * 100.0
+        );
+        println!(
+            "   - 警告: {} ({:.1}%)",
+            warning_count,
+            warning_count as f64 / self.results.len() as f64 * 100.0
+        );
+        println!(
+            "   - 失败: {} ({:.1}%)",
+            fail_count,
+            fail_count as f64 / self.results.len() as f64 * 100.0
+        );
+        println!(
+            "   - 不适用: {} ({:.1}%)",
+            na_count,
+            na_count as f64 / self.results.len() as f64 * 100.0
+        );
 
         // 安全评分
         let security_score = (pass_count as f64 / self.results.len() as f64) * 100.0;
@@ -803,30 +843,40 @@ mod security_audit_tests {
     #[tokio::test]
     async fn test_full_security_audit() {
         let mut audit_suite = SecurityAuditTestSuite::new();
-        let results = audit_suite.run_full_security_audit().await
+        let results = audit_suite
+            .run_full_security_audit()
+            .await
             .expect("Security audit failed");
 
         // 验证审计结果
         assert!(!results.is_empty());
-        
+
         // 检查关键安全项
-        let critical_items: Vec<_> = results.iter()
+        let critical_items: Vec<_> = results
+            .iter()
             .filter(|r| r.risk_level == RiskLevel::Critical || r.risk_level == RiskLevel::High)
             .collect();
 
         // 确保没有严重的安全问题
-        let critical_failures: Vec<_> = critical_items.iter()
+        let critical_failures: Vec<_> = critical_items
+            .iter()
             .filter(|r| r.status == SecurityStatus::Fail)
             .collect();
 
-        assert!(critical_failures.len() <= 1, "Too many critical security failures");
+        assert!(
+            critical_failures.len() <= 1,
+            "Too many critical security failures"
+        );
     }
 
     /// 文件权限审计测试
     #[tokio::test]
     async fn test_file_permissions_audit() {
         let mut audit_suite = SecurityAuditTestSuite::new();
-        audit_suite.audit_file_permissions().await.expect("File permissions audit failed");
+        audit_suite
+            .audit_file_permissions()
+            .await
+            .expect("File permissions audit failed");
 
         assert!(!audit_suite.results.is_empty());
     }
@@ -835,7 +885,10 @@ mod security_audit_tests {
     #[tokio::test]
     async fn test_secret_handling_audit() {
         let mut audit_suite = SecurityAuditTestSuite::new();
-        audit_suite.audit_secret_handling().await.expect("Secret handling audit failed");
+        audit_suite
+            .audit_secret_handling()
+            .await
+            .expect("Secret handling audit failed");
 
         assert!(!audit_suite.results.is_empty());
     }
@@ -844,7 +897,10 @@ mod security_audit_tests {
     #[tokio::test]
     async fn test_rbac_configuration_audit() {
         let mut audit_suite = SecurityAuditTestSuite::new();
-        audit_suite.audit_rbac_configuration().await.expect("RBAC audit failed");
+        audit_suite
+            .audit_rbac_configuration()
+            .await
+            .expect("RBAC audit failed");
 
         assert!(!audit_suite.results.is_empty());
     }
@@ -853,7 +909,10 @@ mod security_audit_tests {
     #[tokio::test]
     async fn test_input_validation_audit() {
         let mut audit_suite = SecurityAuditTestSuite::new();
-        audit_suite.audit_input_validation().await.expect("Input validation audit failed");
+        audit_suite
+            .audit_input_validation()
+            .await
+            .expect("Input validation audit failed");
 
         assert!(!audit_suite.results.is_empty());
     }

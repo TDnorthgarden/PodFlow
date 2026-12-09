@@ -6,9 +6,9 @@
 //! - 时间序列关联（因果推断）
 //! - 跨证据类型关联（网络 + 存储）
 
+use crate::diagnosis::engine::Rule;
 use crate::types::diagnosis::*;
 use crate::types::evidence::Evidence;
-use crate::diagnosis::engine::Rule;
 use std::sync::{Arc, Mutex};
 
 /// 关联条件
@@ -58,6 +58,8 @@ pub struct CorrelationRule {
     pub time_window_ms: i64,
     /// 关联证据缓存
     evidence_cache: Arc<Mutex<Vec<Evidence>>>,
+    /// 缓存条目上限，防止内存无界增长
+    max_cache_size: usize,
 }
 
 /// 关联分析结果
@@ -86,6 +88,7 @@ impl CorrelationRule {
             related_evidence_types: vec![],
             time_window_ms: 60000, // 默认60秒窗口
             evidence_cache: Arc::new(Mutex::new(Vec::new())),
+            max_cache_size: 2048,
         }
     }
 
@@ -105,19 +108,32 @@ impl CorrelationRule {
     pub fn cache_evidence(&self, evidence: &Evidence) {
         if let Ok(mut cache) = self.evidence_cache.lock() {
             cache.push(evidence.clone());
-            
+
             // 清理过期证据
             let now = chrono::Utc::now().timestamp_millis();
             cache.retain(|e| now - e.time_window.end_time_ms < self.time_window_ms);
+
+            // 如果超出总条数上限，按时间淘汰最旧的证据
+            while cache.len() > self.max_cache_size {
+                if let Some(idx) = cache
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|(_, e)| e.time_window.end_time_ms)
+                    .map(|(i, _)| i)
+                {
+                    cache.remove(idx);
+                } else {
+                    break;
+                }
+            }
         }
     }
 
     /// 评估单一条件
-    fn evaluate_condition(
-        &self,
-        condition: &CorrelationCondition,
-        evidence: &Evidence,
-    ) -> bool {
+    // `&self` is required for recursive calls through `self.evaluate_condition`;
+    // clippy's `only_used_in_recursion` is a false positive for this recursive method.
+    #[allow(clippy::only_used_in_recursion)]
+    fn evaluate_condition(&self, condition: &CorrelationCondition, evidence: &Evidence) -> bool {
         match condition {
             CorrelationCondition::MetricThreshold {
                 metric_name,
@@ -136,12 +152,12 @@ impl CorrelationRule {
                     false
                 }
             }
-            CorrelationCondition::All(conditions) => {
-                conditions.iter().all(|c| self.evaluate_condition(c, evidence))
-            }
-            CorrelationCondition::Any(conditions) => {
-                conditions.iter().any(|c| self.evaluate_condition(c, evidence))
-            }
+            CorrelationCondition::All(conditions) => conditions
+                .iter()
+                .all(|c| self.evaluate_condition(c, evidence)),
+            CorrelationCondition::Any(conditions) => conditions
+                .iter()
+                .any(|c| self.evaluate_condition(c, evidence)),
             CorrelationCondition::Ratio {
                 numerator,
                 denominator,
@@ -177,27 +193,36 @@ impl CorrelationRule {
     ) -> Option<CorrelationResult> {
         // 检查主条件是否匹配
         let primary_match = self.evaluate_condition(&self.conditions, primary_evidence);
-        
+
         if !primary_match {
             return None;
         }
 
+        let primary_scope = &primary_evidence.scope.scope_key;
         let mut related_matches = Vec::new();
         let mut matched_ids = vec![primary_evidence.evidence_id.clone()];
-        
-        // 检查关联证据
+
+        // 检查关联证据，必须同时满足同 scope、同时间窗，且不能是主证据自身
         if let Ok(cache) = self.evidence_cache.lock() {
             for related_type in &self.related_evidence_types {
                 let has_match = cache.iter().any(|e| {
-                    e.evidence_type == *related_type 
-                        && (e.time_window.end_time_ms - primary_evidence.time_window.end_time_ms).abs() < self.time_window_ms
+                    e.evidence_id != primary_evidence.evidence_id
+                        && e.evidence_type == *related_type
+                        && e.scope.scope_key == *primary_scope
+                        && (e.time_window.end_time_ms - primary_evidence.time_window.end_time_ms)
+                            .abs()
+                            < self.time_window_ms
                 });
-                
+
                 related_matches.push((related_type.clone(), has_match));
-                
+
                 if let Some(matched) = cache.iter().find(|e| {
-                    e.evidence_type == *related_type 
-                        && (e.time_window.end_time_ms - primary_evidence.time_window.end_time_ms).abs() < self.time_window_ms
+                    e.evidence_id != primary_evidence.evidence_id
+                        && e.evidence_type == *related_type
+                        && e.scope.scope_key == *primary_scope
+                        && (e.time_window.end_time_ms - primary_evidence.time_window.end_time_ms)
+                            .abs()
+                            < self.time_window_ms
                 }) {
                     matched_ids.push(matched.evidence_id.clone());
                 }
@@ -260,11 +285,21 @@ impl Rule for CorrelationRule {
         // 缓存证据用于关联分析
         self.cache_evidence(evidence);
 
+        // 只处理匹配的主证据类型
+        if evidence.evidence_type != self.primary_evidence_type {
+            return None;
+        }
+
         // 执行关联分析
         let result = self.perform_correlation_analysis(evidence)?;
-        
+
         // 主条件必须匹配
         if !result.primary_match {
+            return None;
+        }
+
+        // 如果声明了关联证据但没有任何命中，则不产生关联结论
+        if !self.related_evidence_types.is_empty() && result.matched_evidence_ids.len() <= 1 {
             return None;
         }
 
@@ -416,19 +451,21 @@ pub fn create_default_correlation_rules() -> Vec<Box<dyn Rule>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::diagnosis::Conclusion;
-    use crate::types::evidence::{CollectionMeta, TimeWindow, Scope, Attribution};
+
+    use crate::types::evidence::{Attribution, CollectionMeta, Scope, TimeWindow};
     use std::collections::HashMap;
 
     fn create_test_evidence(
         evidence_type: &str,
         metrics: HashMap<String, f64>,
+        scope_key: &str,
+        end_time_ms: i64,
     ) -> Evidence {
-        let now = chrono::Utc::now().timestamp_millis();
+        let now = end_time_ms;
         Evidence {
             schema_version: "evidence.v0.2".to_string(),
             task_id: "test-task".to_string(),
-            evidence_id: format!("evidence-{}", now),
+            evidence_id: format!("evidence-{}-{}", evidence_type, now),
             evidence_type: evidence_type.to_string(),
             collection: CollectionMeta {
                 collection_id: "test-collection".to_string(),
@@ -442,12 +479,8 @@ mod tests {
                 collection_interval_ms: Some(1000),
             },
             scope: Scope {
-                pod: None,
-                container_id: None,
-                cgroup_id: None,
-                pid_scope: None,
-                scope_key: String::new(),
-                network_target: None,
+                scope_key: scope_key.to_string(),
+                ..Default::default()
             },
             selection: None,
             metric_summary: metrics,
@@ -482,8 +515,96 @@ mod tests {
         let mut metrics = HashMap::new();
         metrics.insert("latency".to_string(), 150.0);
         metrics.insert("loss".to_string(), 0.02);
-        let evidence = create_test_evidence("network", metrics);
+        let evidence = create_test_evidence(
+            "network",
+            metrics,
+            "scope-1",
+            chrono::Utc::now().timestamp_millis(),
+        );
         let result = rule.evaluate(&evidence);
         assert!(result.is_some());
+    }
+
+    #[test]
+    fn test_correlation_scope_isolation() {
+        let rule = CorrelationRule::new(
+            "io_wait_with_cpu_stall",
+            "block_io",
+            CorrelationCondition::All(vec![
+                CorrelationCondition::MetricThreshold {
+                    metric_name: "io_latency_p99_ms".to_string(),
+                    threshold: 100.0,
+                    operator: ComparisonOperator::GreaterThan,
+                },
+                CorrelationCondition::MetricThreshold {
+                    metric_name: "io_wait_time_ms".to_string(),
+                    threshold: 50.0,
+                    operator: ComparisonOperator::GreaterThan,
+                },
+            ]),
+            "IO wait with CPU stall",
+            8,
+        )
+        .with_related_types(vec!["cgroup_contention"]);
+
+        let now = chrono::Utc::now().timestamp_millis();
+
+        // 同 scope 的 cgroup_contention 证据
+        let mut cgroup_metrics = HashMap::new();
+        cgroup_metrics.insert("cpu_throttle_rate".to_string(), 20.0);
+        let cgroup_evidence =
+            create_test_evidence("cgroup_contention", cgroup_metrics, "scope-same", now);
+        rule.evaluate(&cgroup_evidence);
+
+        // 同 scope 的主证据应产生关联结论
+        let mut block_metrics = HashMap::new();
+        block_metrics.insert("io_latency_p99_ms".to_string(), 150.0);
+        block_metrics.insert("io_wait_time_ms".to_string(), 60.0);
+        let block_same = create_test_evidence("block_io", block_metrics, "scope-same", now);
+        let same_result = rule.evaluate(&block_same);
+        assert!(same_result.is_some(), "same scope should correlate");
+
+        // 不同 scope 的主证据不应与同 scope 缓存关联
+        let mut block_metrics_other = HashMap::new();
+        block_metrics_other.insert("io_latency_p99_ms".to_string(), 150.0);
+        block_metrics_other.insert("io_wait_time_ms".to_string(), 60.0);
+        let block_other = create_test_evidence("block_io", block_metrics_other, "scope-other", now);
+        let other_result = rule.evaluate(&block_other);
+        assert!(
+            other_result.is_none(),
+            "different scope should not correlate with cached evidence"
+        );
+    }
+
+    #[test]
+    fn test_correlation_cache_limit() {
+        let rule = CorrelationRule::new(
+            "cache_limit",
+            "block_io",
+            CorrelationCondition::MetricThreshold {
+                metric_name: "io_latency_p99_ms".to_string(),
+                threshold: 100.0,
+                operator: ComparisonOperator::GreaterThan,
+            },
+            "Cache limit test",
+            5,
+        )
+        .with_related_types(vec!["cgroup_contention"]);
+
+        // 填充缓存超过上限，使用未来时间戳避免被时间窗清理
+        let now = chrono::Utc::now().timestamp_millis();
+        for i in 0..(rule.max_cache_size + 10) {
+            let mut metrics = HashMap::new();
+            metrics.insert("io_latency_p99_ms".to_string(), 150.0);
+            let evidence =
+                create_test_evidence("block_io", metrics, "scope-limit", now + i as i64 * 1000);
+            rule.evaluate(&evidence);
+        }
+
+        let cache = rule.evidence_cache.lock().unwrap();
+        assert!(
+            cache.len() <= rule.max_cache_size,
+            "cache should not exceed max size"
+        );
     }
 }

@@ -111,7 +111,7 @@ async fn health_handler(State(state): State<Arc<AppState>>) -> Json<HealthRespon
     } else {
         "initialized (no pods)".to_string()
     };
-    
+
     // 检查权限控制状态
     let permission_status = if let Some(ctrl) = crate::collector::permission::global_controller() {
         let report = ctrl.status_report().await;
@@ -187,7 +187,12 @@ mod tests {
         let app = router(state);
 
         let response = app
-            .oneshot(Request::builder().uri("/health").body(Body::empty()).unwrap())
+            .oneshot(
+                Request::builder()
+                    .uri("/health")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
             .await
             .unwrap();
 
@@ -200,7 +205,12 @@ mod tests {
         let app = router(state);
 
         let response = app
-            .oneshot(Request::builder().uri("/health/ready").body(Body::empty()).unwrap())
+            .oneshot(
+                Request::builder()
+                    .uri("/health/ready")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
             .await
             .unwrap();
 
@@ -213,7 +223,12 @@ mod tests {
         let app = router(state);
 
         let response = app
-            .oneshot(Request::builder().uri("/health/stats").body(Body::empty()).unwrap())
+            .oneshot(
+                Request::builder()
+                    .uri("/health/stats")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
             .await
             .unwrap();
 

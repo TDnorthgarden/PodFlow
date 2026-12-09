@@ -130,4 +130,3 @@ pub struct Attribution {
     #[serde(default)]
     pub mapping_version: Option<String>,
 }
-

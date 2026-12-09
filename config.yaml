@@ -11,20 +11,49 @@ log_level: "info"
 # AI配置
 ai:
   enabled: false
-  provider: "openai"
-  model: "gpt-4"
-  api_key: ""
-  api_base: ""
-  timeout_secs: 30
+  endpoint: "http://localhost:8080/v1/chat/completions"
+  # api_key: "your-api-key"
+  model: "podflow-ai-diagnosis"
+  timeout_secs: 60
+  fallback_mode: "keep_original"
 
 # 告警配置
 alert:
   enabled: false
-  webhook_url: ""
-  throttle_secs: 60
+  endpoint: "http://localhost:8080/api/v1/alerts"
+  # api_key: "your-alert-api-key"
+  timeout_secs: 30
+  max_retries: 3
+  retry_interval_ms: 1000
+  # channels:
+  #   - name: "default-webhook"
+  #     type: webhook
+  #     enabled: true
+  #     url: "http://localhost:8080/api/v1/alerts"
+  #   - name: "dingtalk"
+  #     type: dingtalk
+  #     enabled: true
+  #     url: "https://oapi.dingtalk.com/robot/send?access_token=xxx"
+  #     secret: "SECxxx"
+  #     msg_type: "text"
+  #     timeout_secs: "30"
+  #     at_mobiles: "13800138000,13900139000"
+  #     at_all: "false"
+  #   - name: "wechat"
+  #     type: wechat
+  #     enabled: true
+  #     url: "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=xxx"
+  #     msg_type: "text"
+  #     timeout_secs: "30"
+  #     mentioned_list: "user1,user2"
 
 # 条件触发器配置
 condition_triggers: []
+
+# 规则管理配置
+# rules:
+#   # 规则持久化文件路径（可选）。配置后启动时会自动加载该文件中的规则。
+#   persist_path: "/var/lib/podflow/rules.yaml"
 
 # NRI (Node Resource Interface) 配置
 nri:

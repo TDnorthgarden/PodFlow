@@ -56,6 +56,12 @@ pub struct ReleaseProfileTestSuite {
     project_root: String,
 }
 
+impl Default for ReleaseProfileTestSuite {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl ReleaseProfileTestSuite {
     pub fn new() -> Self {
         Self {
@@ -65,7 +71,9 @@ impl ReleaseProfileTestSuite {
     }
 
     /// 运行完整的 release profile 验证
-    pub async fn run_full_verification(&mut self) -> Result<Vec<ReleaseVerificationResult>, Box<dyn std::error::Error>> {
+    pub async fn run_full_verification(
+        &mut self,
+    ) -> Result<Vec<ReleaseVerificationResult>, Box<dyn std::error::Error>> {
         println!("🚀 开始 Release Profile 编译验证...");
 
         // 1. 清理之前的构建
@@ -105,7 +113,7 @@ impl ReleaseProfileTestSuite {
 
         // 清理 target 目录
         let output = Command::new("cargo")
-            .args(&["clean"])
+            .args(["clean"])
             .current_dir(&self.project_root)
             .output()?;
 
@@ -136,7 +144,7 @@ impl ReleaseProfileTestSuite {
 
         // 编译 release 版本
         let output = Command::new("cargo")
-            .args(&["build", "--release", "--all-features"])
+            .args(["build", "--release", "--all-features"])
             .current_dir(&self.project_root)
             .output()?;
 
@@ -168,22 +176,20 @@ impl ReleaseProfileTestSuite {
         println!("📁 验证二进制文件...");
 
         let release_dir = format!("{}/target/release", self.project_root);
-        let expected_binaries = vec![
-            "podflow",
-            "podflow-adapters",
-            "podflow-collector",
-        ];
+        let expected_binaries = vec!["podflow", "podflow-adapters", "podflow-collector"];
 
         for binary in expected_binaries {
             let binary_path = format!("{}/{}", release_dir, binary);
-            
+
             if Path::new(&binary_path).exists() {
                 let metadata = fs::metadata(&binary_path)?;
                 let file_size = metadata.len();
-                
+
                 // 检查文件大小（应该在合理范围内）
-                if file_size > 1_000_000 { // 大于 1MB
-                    if file_size > 50_000_000 { // 大于 50MB 可能有问题
+                if file_size > 1_000_000 {
+                    // 大于 1MB
+                    if file_size > 50_000_000 {
+                        // 大于 50MB 可能有问题
                         self.results.push(ReleaseVerificationResult::new(
                             format!("二进制文件大小检查 - {}", binary),
                             VerificationStatus::Warning,
@@ -210,8 +216,9 @@ impl ReleaseProfileTestSuite {
                 // 检查文件权限
                 let permissions = metadata.permissions();
                 let mode = permissions.mode();
-                
-                if mode & 0o111 != 0 { // 检查可执行权限
+
+                if mode & 0o111 != 0 {
+                    // 检查可执行权限
                     self.results.push(ReleaseVerificationResult::new(
                         format!("二进制文件权限检查 - {}", binary),
                         VerificationStatus::Pass,
@@ -249,12 +256,12 @@ impl ReleaseProfileTestSuite {
         if Path::new(&binary_path).exists() {
             // 使用 objdump 检查优化标记
             let output = Command::new("objdump")
-                .args(&["-h", &binary_path])
+                .args(["-h", &binary_path])
                 .output()?;
 
             if output.status.success() {
                 let sections = String::from_utf8_lossy(&output.stdout);
-                
+
                 // 检查是否有调试符号
                 if sections.contains(".debug") {
                     self.results.push(ReleaseVerificationResult::new(
@@ -274,12 +281,12 @@ impl ReleaseProfileTestSuite {
 
                 // 检查优化选项
                 let output = Command::new("readelf")
-                    .args(&["-n", &binary_path])
+                    .args(["-n", &binary_path])
                     .output()?;
 
                 if output.status.success() {
                     let notes = String::from_utf8_lossy(&output.stdout);
-                    
+
                     if notes.contains("GNU") {
                         self.results.push(ReleaseVerificationResult::new(
                             "优化级别检查 - 编译标记".to_string(),
@@ -311,13 +318,11 @@ impl ReleaseProfileTestSuite {
 
         if Path::new(&binary_path).exists() {
             // 检查调试信息大小
-            let output = Command::new("size")
-                .arg(&binary_path)
-                .output()?;
+            let output = Command::new("size").arg(&binary_path).output()?;
 
             if output.status.success() {
                 let size_info = String::from_utf8_lossy(&output.stdout);
-                
+
                 // 解析大小信息
                 let lines: Vec<&str> = size_info.lines().collect();
                 if lines.len() >= 2 {
@@ -327,9 +332,10 @@ impl ReleaseProfileTestSuite {
                         let data_size: u64 = parts[1].parse().unwrap_or(0);
                         let bss_size: u64 = parts[2].parse().unwrap_or(0);
                         let total_size = text_size + data_size + bss_size;
-                        
+
                         // 检查是否过大（可能包含调试信息）
-                        if total_size > 10_000_000 { // 10MB
+                        if total_size > 10_000_000 {
+                            // 10MB
                             self.results.push(ReleaseVerificationResult::new(
                                 "调试信息检查 - 二进制大小".to_string(),
                                 VerificationStatus::Warning,
@@ -349,28 +355,19 @@ impl ReleaseProfileTestSuite {
             }
 
             // 检查字符串表中的调试信息
-            let output = Command::new("strings")
-                .args(&[&binary_path])
-                .output()?;
+            let output = Command::new("strings").args([&binary_path]).output()?;
 
             if output.status.success() {
                 let strings_output = String::from_utf8_lossy(&output.stdout);
-                
+
                 // 查找调试相关的字符串
-                let debug_patterns = vec![
-                    "debug",
-                    "Debug",
-                    "DEBUG",
-                    ".debug_",
-                    "__rust_",
-                    "rustc",
-                ];
-                
+                let debug_patterns = vec!["debug", "Debug", "DEBUG", ".debug_", "__rust_", "rustc"];
+
                 let mut debug_string_count = 0;
                 for pattern in debug_patterns {
                     debug_string_count += strings_output.matches(pattern).count();
                 }
-                
+
                 if debug_string_count > 100 {
                     self.results.push(ReleaseVerificationResult::new(
                         "调试信息检查 - 字符串表".to_string(),
@@ -398,10 +395,10 @@ impl ReleaseProfileTestSuite {
 
         // 检查 Cargo.toml 中的依赖项配置
         let cargo_toml_path = format!("{}/Cargo.toml", self.project_root);
-        
+
         if Path::new(&cargo_toml_path).exists() {
             let cargo_toml_content = fs::read_to_string(&cargo_toml_path)?;
-            
+
             // 检查是否有不必要的开发依赖在生产构建中
             if cargo_toml_content.contains("[dev-dependencies]") {
                 self.results.push(ReleaseVerificationResult::new(
@@ -425,14 +422,20 @@ impl ReleaseProfileTestSuite {
 
         // 检查编译后的依赖项
         let output = Command::new("cargo")
-            .args(&["tree", "--format", "{p}", "--target", "x86_64-unknown-linux-gnu"])
+            .args([
+                "tree",
+                "--format",
+                "{p}",
+                "--target",
+                "x86_64-unknown-linux-gnu",
+            ])
             .current_dir(&self.project_root)
             .output()?;
 
         if output.status.success() {
             let dependencies = String::from_utf8_lossy(&output.stdout);
             let dep_count = dependencies.lines().count();
-            
+
             if dep_count > 200 {
                 self.results.push(ReleaseVerificationResult::new(
                     "依赖项优化检查 - 依赖数量".to_string(),
@@ -459,13 +462,13 @@ impl ReleaseProfileTestSuite {
 
         // 运行基准测试
         let output = Command::new("cargo")
-            .args(&["bench", "--release"])
+            .args(["bench", "--release"])
             .current_dir(&self.project_root)
             .output()?;
 
         if output.status.success() {
             let benchmark_output = String::from_utf8_lossy(&output.stdout);
-            
+
             // 检查基准测试结果
             if benchmark_output.contains("test result: ok") {
                 self.results.push(ReleaseVerificationResult::new(
@@ -514,12 +517,12 @@ impl ReleaseProfileTestSuite {
         if Path::new(&binary_path).exists() {
             // 检查 RELRO (Relocation Read-Only)
             let output = Command::new("readelf")
-                .args(&["-l", &binary_path])
+                .args(["-l", &binary_path])
                 .output()?;
 
             if output.status.success() {
                 let program_headers = String::from_utf8_lossy(&output.stdout);
-                
+
                 if program_headers.contains("GNU_RELRO") {
                     self.results.push(ReleaseVerificationResult::new(
                         "安全加固检查 - RELRO".to_string(),
@@ -555,12 +558,12 @@ impl ReleaseProfileTestSuite {
 
             // 检查 FORTIFY_SOURCE
             let output = Command::new("objdump")
-                .args(&["-t", &binary_path])
+                .args(["-t", &binary_path])
                 .output()?;
 
             if output.status.success() {
                 let symbols = String::from_utf8_lossy(&output.stdout);
-                
+
                 if symbols.contains("__stack_chk_fail") {
                     self.results.push(ReleaseVerificationResult::new(
                         "安全加固检查 - 栈保护".to_string(),
@@ -585,16 +588,25 @@ impl ReleaseProfileTestSuite {
     /// 打印验证结果
     fn print_verification_results(&self) {
         println!("\n📊 Release Profile 验证结果:");
-        
+
         let mut pass_count = 0;
         let mut warning_count = 0;
         let mut fail_count = 0;
 
         for result in &self.results {
             let status_icon = match result.status {
-                VerificationStatus::Pass => { pass_count += 1; "✅" },
-                VerificationStatus::Warning => { warning_count += 1; "⚠️" },
-                VerificationStatus::Fail => { fail_count += 1; "❌" },
+                VerificationStatus::Pass => {
+                    pass_count += 1;
+                    "✅"
+                }
+                VerificationStatus::Warning => {
+                    warning_count += 1;
+                    "⚠️"
+                }
+                VerificationStatus::Fail => {
+                    fail_count += 1;
+                    "❌"
+                }
             };
 
             println!("\n{} {}", status_icon, result.verification_item);
@@ -604,13 +616,28 @@ impl ReleaseProfileTestSuite {
         }
 
         println!("\n📈 验证统计:");
-        println!("   - 通过: {} ({:.1}%)", pass_count, pass_count as f64 / self.results.len() as f64 * 100.0);
-        println!("   - 警告: {} ({:.1}%)", warning_count, warning_count as f64 / self.results.len() as f64 * 100.0);
-        println!("   - 失败: {} ({:.1}%)", fail_count, fail_count as f64 / self.results.len() as f64 * 100.0);
+        println!(
+            "   - 通过: {} ({:.1}%)",
+            pass_count,
+            pass_count as f64 / self.results.len() as f64 * 100.0
+        );
+        println!(
+            "   - 警告: {} ({:.1}%)",
+            warning_count,
+            warning_count as f64 / self.results.len() as f64 * 100.0
+        );
+        println!(
+            "   - 失败: {} ({:.1}%)",
+            fail_count,
+            fail_count as f64 / self.results.len() as f64 * 100.0
+        );
 
         // 整体评估
         let success_rate = pass_count as f64 / self.results.len() as f64;
-        println!("\n🎯 Release Profile 质量评分: {:.1}/100", success_rate * 100.0);
+        println!(
+            "\n🎯 Release Profile 质量评分: {:.1}/100",
+            success_rate * 100.0
+        );
 
         if success_rate >= 0.9 {
             println!("   ✅ Release Profile 配置优秀，可以用于生产部署");
@@ -633,18 +660,24 @@ mod release_profile_tests {
     #[ignore] // 默认忽略，避免CI编译时间过长
     async fn test_full_release_profile_verification() {
         let mut test_suite = ReleaseProfileTestSuite::new();
-        let results = test_suite.run_full_verification().await
+        let results = test_suite
+            .run_full_verification()
+            .await
             .expect("Release profile verification failed");
 
         // 验证所有检查都通过
         assert!(!results.is_empty());
-        
-        let pass_count = results.iter()
+
+        let pass_count = results
+            .iter()
             .filter(|r| r.status == VerificationStatus::Pass)
             .count();
-        
+
         let success_rate = pass_count as f64 / results.len() as f64;
-        assert!(success_rate >= 0.8, "Release profile success rate should be >= 80%");
+        assert!(
+            success_rate >= 0.8,
+            "Release profile success rate should be >= 80%"
+        );
     }
 
     /// Release 编译测试
@@ -652,10 +685,16 @@ mod release_profile_tests {
     #[ignore]
     async fn test_release_compilation() {
         let mut test_suite = ReleaseProfileTestSuite::new();
-        
-        test_suite.clean_previous_builds().await.expect("Clean failed");
-        test_suite.compile_release_profile().await.expect("Release compilation failed");
-        
+
+        test_suite
+            .clean_previous_builds()
+            .await
+            .expect("Clean failed");
+        test_suite
+            .compile_release_profile()
+            .await
+            .expect("Release compilation failed");
+
         // 验证二进制文件存在
         assert!(Path::new("./target/release/podflow").exists());
     }
@@ -665,8 +704,11 @@ mod release_profile_tests {
     #[ignore]
     async fn test_binary_verification() {
         let mut test_suite = ReleaseProfileTestSuite::new();
-        test_suite.verify_binary_files().await.expect("Binary verification failed");
-        
+        test_suite
+            .verify_binary_files()
+            .await
+            .expect("Binary verification failed");
+
         assert!(!test_suite.results.is_empty());
     }
 
@@ -675,8 +717,11 @@ mod release_profile_tests {
     #[ignore]
     async fn test_optimization_verification() {
         let mut test_suite = ReleaseProfileTestSuite::new();
-        test_suite.verify_optimization_level().await.expect("Optimization verification failed");
-        
+        test_suite
+            .verify_optimization_level()
+            .await
+            .expect("Optimization verification failed");
+
         assert!(!test_suite.results.is_empty());
     }
 
@@ -685,8 +730,11 @@ mod release_profile_tests {
     #[ignore]
     async fn test_debug_info_removal() {
         let mut test_suite = ReleaseProfileTestSuite::new();
-        test_suite.verify_debug_info().await.expect("Debug info verification failed");
-        
+        test_suite
+            .verify_debug_info()
+            .await
+            .expect("Debug info verification failed");
+
         assert!(!test_suite.results.is_empty());
     }
 
@@ -695,8 +743,11 @@ mod release_profile_tests {
     #[ignore]
     async fn test_security_hardening() {
         let mut test_suite = ReleaseProfileTestSuite::new();
-        test_suite.verify_security_hardening().await.expect("Security hardening verification failed");
-        
+        test_suite
+            .verify_security_hardening()
+            .await
+            .expect("Security hardening verification failed");
+
         assert!(!test_suite.results.is_empty());
     }
 }

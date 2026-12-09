@@ -8,22 +8,22 @@
 
 pub mod performance;
 
+use dashmap::DashMap;
 pub use performance::{
-    PerformanceMetrics, PerformanceBaseline, PerformanceRating, PerformanceMonitor,
-    PerformanceTimer, PerformanceReport, OperationSummary,
+    OperationSummary, PerformanceBaseline, PerformanceMetrics, PerformanceMonitor,
+    PerformanceRating, PerformanceReport, PerformanceTimer,
 };
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use dashmap::DashMap;
 
 /// 统一指标收集器
 #[derive(Debug)]
 pub struct UnifiedMetrics {
     /// NRI 事件指标
     pub nri: NriEventMetrics,
-    
+
     /// 性能指标
     pub performance: PerformanceMetrics,
-    
+
     /// 系统指标
     pub system: SystemMetrics,
 }
@@ -148,7 +148,9 @@ impl UnifiedMetrics {
 
     /// 设置连接状态
     pub fn set_connected(&self, connected: bool) {
-        self.nri.connected.store(connected as u32, Ordering::Relaxed);
+        self.nri
+            .connected
+            .store(connected as u32, Ordering::Relaxed);
     }
 
     /// 记录重试
@@ -159,10 +161,17 @@ impl UnifiedMetrics {
     /// 更新映射表大小指标
     pub fn update_mapping_table_size(&self, pods: u64, containers: u64, cgroups: u64, pids: u64) {
         self.nri.mapping_table_pods.store(pods, Ordering::Relaxed);
-        self.nri.mapping_table_containers.store(containers, Ordering::Relaxed);
-        self.nri.mapping_table_cgroups.store(cgroups, Ordering::Relaxed);
+        self.nri
+            .mapping_table_containers
+            .store(containers, Ordering::Relaxed);
+        self.nri
+            .mapping_table_cgroups
+            .store(cgroups, Ordering::Relaxed);
         self.nri.mapping_table_pids.store(pids, Ordering::Relaxed);
-        let total = pods.saturating_add(containers).saturating_add(cgroups).saturating_add(pids);
+        let total = pods
+            .saturating_add(containers)
+            .saturating_add(cgroups)
+            .saturating_add(pids);
         self.nri.mapping_table_size.store(total, Ordering::Relaxed);
     }
 
@@ -173,7 +182,9 @@ impl UnifiedMetrics {
 
     /// 导出为JSON格式
     pub fn export_json(&self) -> serde_json::Value {
-        let events_by_type: std::collections::HashMap<String, u64> = self.nri.events_by_type
+        let events_by_type: std::collections::HashMap<String, u64> = self
+            .nri
+            .events_by_type
             .iter()
             .map(|entry| (entry.key().clone(), entry.value().load(Ordering::Relaxed)))
             .collect();
@@ -254,21 +265,25 @@ impl UnifiedMetrics {
         ));
 
         // 归属查询统计
-        output.push_str("# HELP nri_attribution_queries_total Total number of attribution queries\n");
+        output
+            .push_str("# HELP nri_attribution_queries_total Total number of attribution queries\n");
         output.push_str("# TYPE nri_attribution_queries_total counter\n");
         output.push_str(&format!(
             "nri_attribution_queries_total {}\n",
             self.nri.attribution_queries_total.load(Ordering::Relaxed)
         ));
 
-        output.push_str("# HELP nri_attribution_cache_hits Total number of attribution cache hits\n");
+        output
+            .push_str("# HELP nri_attribution_cache_hits Total number of attribution cache hits\n");
         output.push_str("# TYPE nri_attribution_cache_hits counter\n");
         output.push_str(&format!(
             "nri_attribution_cache_hits {}\n",
             self.nri.attribution_cache_hits.load(Ordering::Relaxed)
         ));
 
-        output.push_str("# HELP nri_attribution_cache_misses Total number of attribution cache misses\n");
+        output.push_str(
+            "# HELP nri_attribution_cache_misses Total number of attribution cache misses\n",
+        );
         output.push_str("# TYPE nri_attribution_cache_misses counter\n");
         output.push_str(&format!(
             "nri_attribution_cache_misses {}\n",
@@ -283,7 +298,9 @@ impl UnifiedMetrics {
             self.nri.mapping_table_pods.load(Ordering::Relaxed)
         ));
 
-        output.push_str("# HELP nri_mapping_table_containers Number of containers in mapping table\n");
+        output.push_str(
+            "# HELP nri_mapping_table_containers Number of containers in mapping table\n",
+        );
         output.push_str("# TYPE nri_mapping_table_containers gauge\n");
         output.push_str(&format!(
             "nri_mapping_table_containers {}\n",
@@ -312,7 +329,9 @@ impl UnifiedMetrics {
             self.nri.mapping_table_size.load(Ordering::Relaxed)
         ));
 
-        output.push_str("# HELP nri_batch_queue_depth Current depth of the NRI batch processing queue\n");
+        output.push_str(
+            "# HELP nri_batch_queue_depth Current depth of the NRI batch processing queue\n",
+        );
         output.push_str("# TYPE nri_batch_queue_depth gauge\n");
         output.push_str(&format!(
             "nri_batch_queue_depth {}\n",

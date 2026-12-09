@@ -7,16 +7,16 @@
 //! 4. check_uid_permission 权限检查
 
 use std::fs;
+use std::os::unix::io::AsRawFd;
+use std::os::unix::net::UnixListener as StdUnixListener;
 use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
-use std::os::unix::io::AsRawFd;
-use tokio::time::sleep;
 use tokio::net::UnixStream;
-use std::os::unix::net::UnixListener as StdUnixListener;
+use tokio::time::sleep;
 
 // 直接导入核心认证类型
-use podflow::auth::{PeerUid, AuthenticatedStream, get_peer_uid, check_uid_permission};
+use podflow::auth::{check_uid_permission, get_peer_uid, AuthenticatedStream, PeerUid};
 
 /// 测试 PeerUid 类型的基本功能
 #[test]
@@ -53,24 +53,17 @@ async fn test_get_peer_uid_system_call() {
     #[cfg(unix)]
     {
         // 创建 socket pair
-        let (sock1, sock2) = std::os::unix::net::UnixStream::pair()
-            .expect("无法创建 socket pair");
+        let (sock1, sock2) = std::os::unix::net::UnixStream::pair().expect("无法创建 socket pair");
 
         // 转换为 tokio UnixStream
-        let tokio_stream1 = tokio::net::UnixStream::from_std(sock1)
-            .expect("无法转换为 tokio stream");
-        let tokio_stream2 = tokio::net::UnixStream::from_std(sock2)
-            .expect("无法转换为 tokio stream");
+        let tokio_stream1 =
+            tokio::net::UnixStream::from_std(sock1).expect("无法转换为 tokio stream");
+        let tokio_stream2 =
+            tokio::net::UnixStream::from_std(sock2).expect("无法转换为 tokio stream");
 
         // 获取两端的 UID
-        let uid1 = get_peer_uid(&tokio_stream1)
-            .expect("应该能获取 UID1");
-        let uid2 = get_peer_uid(&tokio_stream2)
-            .expect("应该能获取 UID2");
-
-        // 验证 UID 有效性
-        assert!(uid1 > 0 || uid1 == 0, "UID1 应该有效");
-        assert!(uid2 > 0 || uid2 == 0, "UID2 应该有效");
+        let uid1 = get_peer_uid(&tokio_stream1).expect("应该能获取 UID1");
+        let uid2 = get_peer_uid(&tokio_stream2).expect("应该能获取 UID2");
 
         // 同一进程的两个 socket 应该有相同的 UID
         assert_eq!(uid1, uid2, "同一进程的两个 socket 应该有相同的 UID");
@@ -89,22 +82,46 @@ fn test_check_uid_permission_logic() {
     // 正面测试：UID 在允许列表中
     let allowed_uids = vec![0, 1000, 1001];
     assert!(check_uid_permission(0, &allowed_uids), "root 应该被允许");
-    assert!(check_uid_permission(1000, &allowed_uids), "UID 1000 应该被允许");
-    assert!(check_uid_permission(1001, &allowed_uids), "UID 1001 应该被允许");
+    assert!(
+        check_uid_permission(1000, &allowed_uids),
+        "UID 1000 应该被允许"
+    );
+    assert!(
+        check_uid_permission(1001, &allowed_uids),
+        "UID 1001 应该被允许"
+    );
 
     // 负面测试：UID 不在允许列表中
-    assert!(!check_uid_permission(1002, &allowed_uids), "UID 1002 不应该被允许");
-    assert!(!check_uid_permission(999, &allowed_uids), "UID 999 不应该被允许");
+    assert!(
+        !check_uid_permission(1002, &allowed_uids),
+        "UID 1002 不应该被允许"
+    );
+    assert!(
+        !check_uid_permission(999, &allowed_uids),
+        "UID 999 不应该被允许"
+    );
 
     // 边界测试：空允许列表
     let empty_allowed: Vec<u32> = vec![];
-    assert!(!check_uid_permission(0, &empty_allowed), "空列表应该拒绝 root");
-    assert!(!check_uid_permission(1000, &empty_allowed), "空列表应该拒绝所有 UID");
+    assert!(
+        !check_uid_permission(0, &empty_allowed),
+        "空列表应该拒绝 root"
+    );
+    assert!(
+        !check_uid_permission(1000, &empty_allowed),
+        "空列表应该拒绝所有 UID"
+    );
 
     // 边界测试：单个 UID
     let single_uid = vec![1000];
-    assert!(check_uid_permission(1000, &single_uid), "单个 UID 应该被允许");
-    assert!(!check_uid_permission(1001, &single_uid), "其他 UID 不应该被允许");
+    assert!(
+        check_uid_permission(1000, &single_uid),
+        "单个 UID 应该被允许"
+    );
+    assert!(
+        !check_uid_permission(1001, &single_uid),
+        "其他 UID 不应该被允许"
+    );
 
     println!("✅ check_uid_permission 权限检查测试通过");
     println!("   - 正面测试: ✅");
@@ -120,24 +137,31 @@ async fn test_authenticated_stream_creation_success() {
     #[cfg(unix)]
     {
         // 创建 socket pair
-        let (sock1, _sock2) = std::os::unix::net::UnixStream::pair()
-            .expect("无法创建 socket pair");
+        let (sock1, _sock2) = std::os::unix::net::UnixStream::pair().expect("无法创建 socket pair");
 
-        let tokio_stream = tokio::net::UnixStream::from_std(sock1)
-            .expect("无法转换为 tokio stream");
+        let tokio_stream =
+            tokio::net::UnixStream::from_std(sock1).expect("无法转换为 tokio stream");
 
         // 获取当前进程的 UID
         let current_uid = unsafe { libc::getuid() };
 
         // 创建认证流（应该成功）
-        let auth_stream = AuthenticatedStream::new(tokio_stream, vec![current_uid])
-            .expect("应该能创建认证流");
+        let auth_stream =
+            AuthenticatedStream::new(tokio_stream, vec![current_uid]).expect("应该能创建认证流");
 
         // 验证 peer_uid
-        assert_eq!(auth_stream.peer_uid(), current_uid, "peer_uid 应该匹配当前 UID");
+        assert_eq!(
+            auth_stream.peer_uid(),
+            current_uid,
+            "peer_uid 应该匹配当前 UID"
+        );
 
         // 验证 allowed_uids
-        assert_eq!(auth_stream.allowed_uids(), &[current_uid], "allowed_uids 应该正确");
+        assert_eq!(
+            auth_stream.allowed_uids(),
+            &[current_uid],
+            "allowed_uids 应该正确"
+        );
 
         // 验证 stream 访问
         let _stream = auth_stream.stream();
@@ -159,18 +183,21 @@ async fn test_authenticated_stream_creation_failure() {
     #[cfg(unix)]
     {
         // 创建 socket pair
-        let (sock1, _sock2) = std::os::unix::net::UnixStream::pair()
-            .expect("无法创建 socket pair");
+        let (sock1, _sock2) = std::os::unix::net::UnixStream::pair().expect("无法创建 socket pair");
 
-        let tokio_stream = tokio::net::UnixStream::from_std(sock1)
-            .expect("无法转换为 tokio stream");
+        let tokio_stream =
+            tokio::net::UnixStream::from_std(sock1).expect("无法转换为 tokio stream");
 
         // 使用不在允许列表中的 UID（应该失败）
         let auth_stream = AuthenticatedStream::new(tokio_stream, vec![9999]);
         assert!(auth_stream.is_err(), "应该拒绝不在允许列表中的 UID");
 
         let err = auth_stream.unwrap_err();
-        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied, "错误类型应该是 PermissionDenied");
+        assert_eq!(
+            err.kind(),
+            std::io::ErrorKind::PermissionDenied,
+            "错误类型应该是 PermissionDenied"
+        );
 
         println!("✅ AuthenticatedStream 创建失败测试通过");
         println!("   - 权限拒绝: ✅");
@@ -186,11 +213,10 @@ async fn test_authenticated_stream_empty_allowed_list() {
     #[cfg(unix)]
     {
         // 创建 socket pair
-        let (sock1, _sock2) = std::os::unix::net::UnixStream::pair()
-            .expect("无法创建 socket pair");
+        let (sock1, _sock2) = std::os::unix::net::UnixStream::pair().expect("无法创建 socket pair");
 
-        let tokio_stream = tokio::net::UnixStream::from_std(sock1)
-            .expect("无法转换为 tokio stream");
+        let tokio_stream =
+            tokio::net::UnixStream::from_std(sock1).expect("无法转换为 tokio stream");
 
         // 空允许列表应该拒绝所有连接
         let auth_stream = AuthenticatedStream::new(tokio_stream, vec![]);
@@ -209,17 +235,16 @@ async fn test_authenticated_stream_into_inner() {
     #[cfg(unix)]
     {
         // 创建 socket pair
-        let (sock1, _sock2) = std::os::unix::net::UnixStream::pair()
-            .expect("无法创建 socket pair");
+        let (sock1, _sock2) = std::os::unix::net::UnixStream::pair().expect("无法创建 socket pair");
 
-        let tokio_stream = tokio::net::UnixStream::from_std(sock1)
-            .expect("无法转换为 tokio stream");
+        let tokio_stream =
+            tokio::net::UnixStream::from_std(sock1).expect("无法转换为 tokio stream");
 
         let current_uid = unsafe { libc::getuid() };
 
         // 创建认证流
-        let auth_stream = AuthenticatedStream::new(tokio_stream, vec![current_uid])
-            .expect("应该能创建认证流");
+        let auth_stream =
+            AuthenticatedStream::new(tokio_stream, vec![current_uid]).expect("应该能创建认证流");
 
         // 消费认证流并获取底层 stream
         let _inner_stream = auth_stream.into_inner();
@@ -244,9 +269,18 @@ log_level: "info"
 "#;
 
     // 验证配置包含必要字段
-    assert!(config_content.contains("allowed_uids"), "配置应该包含 allowed_uids 字段");
-    assert!(config_content.contains("socket_path"), "配置应该包含 socket_path 字段");
-    assert!(config_content.contains("[0, 1000, 1001]"), "配置应该包含 UID 列表");
+    assert!(
+        config_content.contains("allowed_uids"),
+        "配置应该包含 allowed_uids 字段"
+    );
+    assert!(
+        config_content.contains("socket_path"),
+        "配置应该包含 socket_path 字段"
+    );
+    assert!(
+        config_content.contains("[0, 1000, 1001]"),
+        "配置应该包含 UID 列表"
+    );
 
     // 验证 UID 列表解析
     let uids: Vec<u32> = vec![0, 1000, 1001];
@@ -268,7 +302,13 @@ async fn test_uid_validation_integration() {
     println!("📝 验证 collector_daemon 编译...");
 
     let check_result = Command::new("cargo")
-        .args(&["check", "--bin", "podflow-collector", "--features", "nri-grpc"])
+        .args([
+            "check",
+            "--bin",
+            "podflow-collector",
+            "--features",
+            "nri-grpc",
+        ])
         .output();
 
     assert!(check_result.is_ok(), "应该能够编译 collector_daemon");
@@ -279,7 +319,15 @@ async fn test_uid_validation_integration() {
     println!("🔍 验证参数处理...");
 
     let help_result = Command::new("cargo")
-        .args(&["run", "--bin", "podflow-collector", "--features", "nri-grpc", "--", "--help"])
+        .args([
+            "run",
+            "--bin",
+            "podflow-collector",
+            "--features",
+            "nri-grpc",
+            "--",
+            "--help",
+        ])
         .output();
 
     assert!(help_result.is_ok(), "应该能够处理 --help 参数");
@@ -288,7 +336,7 @@ async fn test_uid_validation_integration() {
     println!("🔍 验证错误处理...");
 
     let invalid_result = Command::new("cargo")
-        .args(&["run", "--bin", "podflow-collector", "--", "--invalid-flag"])
+        .args(["run", "--bin", "podflow-collector", "--", "--invalid-flag"])
         .output();
 
     assert!(invalid_result.is_ok(), "应该能够处理无效参数");
@@ -363,14 +411,12 @@ async fn test_uid_validation_complete_flow() {
         println!("📝 当前进程 UID: {}", current_uid);
 
         // 2. 创建 socket pair
-        let (sock1, _sock2) = std::os::unix::net::UnixStream::pair()
-            .expect("无法创建 socket pair");
-        let tokio_stream = tokio::net::UnixStream::from_std(sock1)
-            .expect("无法转换为 tokio stream");
+        let (sock1, _sock2) = std::os::unix::net::UnixStream::pair().expect("无法创建 socket pair");
+        let tokio_stream =
+            tokio::net::UnixStream::from_std(sock1).expect("无法转换为 tokio stream");
 
         // 3. 验证 get_peer_uid
-        let peer_uid = get_peer_uid(&tokio_stream)
-            .expect("应该能获取 peer UID");
+        let peer_uid = get_peer_uid(&tokio_stream).expect("应该能获取 peer UID");
         assert_eq!(peer_uid, current_uid, "peer UID 应该匹配当前 UID");
         println!("✅ get_peer_uid: {}", peer_uid);
 
@@ -381,8 +427,8 @@ async fn test_uid_validation_complete_flow() {
         println!("✅ check_uid_permission: true");
 
         // 5. 创建 AuthenticatedStream
-        let auth_stream = AuthenticatedStream::new(tokio_stream, allowed_uids)
-            .expect("应该能创建认证流");
+        let auth_stream =
+            AuthenticatedStream::new(tokio_stream, allowed_uids).expect("应该能创建认证流");
         assert_eq!(auth_stream.peer_uid(), current_uid, "peer_uid 应该匹配");
         println!("✅ AuthenticatedStream 创建成功");
 

@@ -2,10 +2,10 @@
 //!
 //! 提供性能监控、分析和优化建议
 
-use std::time::Instant;
-use std::sync::Arc;
-use tokio::sync::RwLock;
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
+use std::time::Instant;
+use tokio::sync::RwLock;
 
 /// 性能指标
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -33,6 +33,17 @@ impl PerformanceMetrics {
     pub fn with_memory(mut self, memory_bytes: u64) -> Self {
         self.memory_bytes = Some(memory_bytes);
         self
+    }
+}
+
+impl Default for PerformanceMetrics {
+    fn default() -> Self {
+        Self {
+            operation: String::new(),
+            duration_ms: 0.0,
+            memory_bytes: None,
+            timestamp_ms: chrono::Utc::now().timestamp_millis(),
+        }
     }
 }
 
@@ -68,11 +79,8 @@ impl PerformanceBaseline {
 
         let durations: Vec<f64> = metrics.iter().map(|m| m.duration_ms).collect();
         let avg = durations.iter().sum::<f64>() / durations.len() as f64;
-        let variance = durations
-            .iter()
-            .map(|d| (d - avg).powi(2))
-            .sum::<f64>()
-            / durations.len() as f64;
+        let variance =
+            durations.iter().map(|d| (d - avg).powi(2)).sum::<f64>() / durations.len() as f64;
         let std_dev = variance.sqrt();
 
         Self {
@@ -344,7 +352,10 @@ mod tests {
             std_dev_ms: 0.0,
             sample_count: 1,
         };
-        assert_eq!(baseline_excellent.get_rating(), PerformanceRating::Excellent);
+        assert_eq!(
+            baseline_excellent.get_rating(),
+            PerformanceRating::Excellent
+        );
 
         let baseline_good = PerformanceBaseline {
             operation: "op".to_string(),
@@ -407,16 +418,5 @@ mod tests {
 
         let elapsed_ms = timer.elapsed_ms();
         assert!(elapsed_ms >= 10.0);
-    }
-}
-
-impl Default for PerformanceMetrics {
-    fn default() -> Self {
-        Self {
-            operation: String::new(),
-            duration_ms: 0.0,
-            memory_bytes: None,
-            timestamp_ms: chrono::Utc::now().timestamp_millis(),
-        }
     }
 }
