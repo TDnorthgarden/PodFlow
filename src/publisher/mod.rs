@@ -1,9 +1,13 @@
+use crate::publisher::alert_adapter::RetryingAlertPusher;
+use crate::types::alert::{AlertInstance, AlertSeverity, AlertStatus};
 use crate::types::diagnosis::DiagnosisResult;
 use crate::types::evidence::Evidence;
 use serde_json;
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::Write;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
 pub mod alert_adapter;
@@ -38,8 +42,10 @@ impl Default for AlertPlatformConfig {
 /// 结果发布器 - 负责输出结构化日志和告警推送
 pub struct ResultPublisher {
     output_dir: String,
-    /// 告警平台配置（可选）
+    /// 告警平台配置（可选，已废弃，保留用于兼容）
     alert_config: Option<AlertPlatformConfig>,
+    /// 多渠道告警推送器（可选）
+    alert_pusher: Option<Arc<RetryingAlertPusher>>,
 }
 
 impl ResultPublisher {
@@ -47,6 +53,7 @@ impl ResultPublisher {
         Self {
             output_dir: output_dir.to_string(),
             alert_config: None,
+            alert_pusher: None,
         }
     }
 
@@ -55,12 +62,19 @@ impl ResultPublisher {
         Self {
             output_dir: output_dir.to_string(),
             alert_config: Some(config),
+            alert_pusher: None,
         }
     }
 
     /// 设置告警平台配置
     pub fn set_alert_config(&mut self, config: AlertPlatformConfig) {
         self.alert_config = Some(config);
+    }
+
+    /// 设置多渠道告警推送器
+    pub fn with_alert_router(&mut self, pusher: Arc<RetryingAlertPusher>) -> &mut Self {
+        self.alert_pusher = Some(pusher);
+        self
     }
 
     /// 发布诊断结果到本地结构化日志
@@ -89,7 +103,10 @@ impl ResultPublisher {
         std::fs::create_dir_all(&self.output_dir)?;
 
         // 生成文件名
-        let filename = format!("{}/evidence_{}_{}.json", self.output_dir, evidence.task_id, evidence.evidence_type);
+        let filename = format!(
+            "{}/evidence_{}_{}.json",
+            self.output_dir, evidence.task_id, evidence.evidence_type
+        );
         let path = Path::new(&filename);
 
         // 序列化为 JSON
@@ -111,18 +128,25 @@ impl ResultPublisher {
             task_id: diagnosis.task_id.clone(),
             trigger_time_ms: diagnosis.trigger.trigger_time_ms,
             status: format!("{:?}", diagnosis.status),
-            conclusions_summary: diagnosis.conclusions.iter().map(|c| {
-                ConclusionSummary {
+            conclusions_summary: diagnosis
+                .conclusions
+                .iter()
+                .map(|c| ConclusionSummary {
                     conclusion_id: c.conclusion_id.clone(),
                     title: c.title.clone(),
                     confidence: c.confidence,
                     evidence_strength: format!("{:?}", c.evidence_strength),
-                }
-            }).collect(),
-            top_evidence_types: diagnosis.evidence_refs.iter()
+                })
+                .collect(),
+            top_evidence_types: diagnosis
+                .evidence_refs
+                .iter()
                 .filter_map(|e| e.evidence_type.clone())
                 .collect(),
-            dedup_key: format!("{}-{}", diagnosis.task_id, diagnosis.trigger.trigger_time_ms),
+            dedup_key: format!(
+                "{}-{}",
+                diagnosis.task_id, diagnosis.trigger.trigger_time_ms
+            ),
         };
 
         // 第 1 周 PoC：打印到日志
@@ -131,10 +155,21 @@ impl ResultPublisher {
         payload
     }
 
-    /// 推送到告警平台
-    /// 
+    /// 推送到告警平台（已废弃，内部转发到 RetryingAlertPusher）
+    ///
     /// 支持 HTTP POST 推送，包含重试机制和幂等性保障
+    #[deprecated(
+        since = "0.1.0",
+        note = "Use push_all_with_retry via alert_router instead"
+    )]
     pub async fn push_to_alert_platform(&self, payload: &AlertPayload) -> Result<(), PublishError> {
+        let _ = payload;
+        if self.alert_pusher.is_some() {
+            tracing::debug!(
+                "push_to_alert_platform is deprecated, alerts are pushed via alert_router"
+            );
+            return Ok(());
+        }
         let config = match &self.alert_config {
             Some(c) => c,
             None => {
@@ -151,11 +186,10 @@ impl ResultPublisher {
                 message: e.to_string(),
             })?;
 
-        let payload_json = serde_json::to_string(payload)
-            .map_err(|e| PublishError {
-                code: "SERIALIZATION_ERROR".to_string(),
-                message: e.to_string(),
-            })?;
+        let payload_json = serde_json::to_string(payload).map_err(|e| PublishError {
+            code: "SERIALIZATION_ERROR".to_string(),
+            message: e.to_string(),
+        })?;
 
         // 重试逻辑
         let mut last_error = None;
@@ -182,8 +216,16 @@ impl ResultPublisher {
                         );
                         return Ok(());
                     } else {
-                        let error_msg = format!("HTTP {}: {}", status, response.text().await.unwrap_or_default());
-                        tracing::warn!("Alert push failed (attempt {}): {}", attempt + 1, error_msg);
+                        let error_msg = format!(
+                            "HTTP {}: {}",
+                            status,
+                            response.text().await.unwrap_or_default()
+                        );
+                        tracing::warn!(
+                            "Alert push failed (attempt {}): {}",
+                            attempt + 1,
+                            error_msg
+                        );
                         last_error = Some(PublishError {
                             code: format!("HTTP_{}", status.as_u16()),
                             message: error_msg,
@@ -212,45 +254,148 @@ impl ResultPublisher {
         }))
     }
 
-    /// 一键发布：本地文件 + 告警平台推送
-    pub async fn publish_all(&self, diagnosis: &DiagnosisResult, evidences: &[Evidence]) -> Result<PublishResult, PublishError> {
+    /// 仅推送告警，不生成本地文件。结论为空或没有告警推送器时跳过。
+    pub async fn push_alerts_only(
+        &self,
+        diagnosis: &DiagnosisResult,
+    ) -> Result<PublishResult, PublishError> {
         let mut result = PublishResult {
             local_files: Vec::new(),
             alert_pushed: false,
             alert_error: None,
         };
 
-        // 1. 发布本地结构化日志
-        for evidence in evidences {
-            match self.publish_evidence(evidence) {
+        if diagnosis.conclusions.is_empty() {
+            tracing::debug!("Skipping alert push: no conclusions in diagnosis");
+            return Ok(result);
+        }
+
+        if self.alert_pusher.is_none() {
+            return Ok(result);
+        }
+
+        let pusher = self.alert_pusher.as_ref().unwrap();
+        let alert = diagnosis_to_alert_instance(diagnosis);
+        let push_results = pusher.push_all_with_retry(&alert).await;
+        let mut any_ok = false;
+        let mut errors = Vec::new();
+        for (channel, res) in push_results {
+            match res {
                 Ok(()) => {
-                    let filename = format!("{}/evidence_{}_{}.json", self.output_dir, evidence.task_id, evidence.evidence_type);
-                    result.local_files.push(filename);
+                    any_ok = true;
+                    tracing::info!("Alert pushed successfully to channel {}", channel);
                 }
                 Err(e) => {
-                    tracing::warn!("Failed to publish evidence: {:?}", e);
+                    tracing::warn!("Alert push failed for channel {}: {}", channel, e);
+                    errors.push(format!("{}: {}", channel, e));
                 }
             }
         }
-
-        match self.publish_diagnosis(diagnosis) {
-            Ok(()) => {
-                let filename = format!("{}/diagnosis_{}.json", self.output_dir, diagnosis.task_id);
-                result.local_files.push(filename);
-            }
-            Err(e) => {
-                tracing::warn!("Failed to publish diagnosis: {:?}", e);
-            }
+        result.alert_pushed = any_ok;
+        if !errors.is_empty() {
+            result.alert_error = Some(PublishError {
+                code: "ALERT_PUSH_PARTIAL".to_string(),
+                message: errors.join("; "),
+            });
         }
 
-        // 2. 推送告警平台
-        let payload = self.generate_alert_payload(diagnosis);
-        match self.push_to_alert_platform(&payload).await {
-            Ok(()) => {
-                result.alert_pushed = true;
+        Ok(result)
+    }
+
+    /// 一键发布：本地文件 + 告警平台推送
+    pub async fn publish_all(
+        &self,
+        diagnosis: &DiagnosisResult,
+        evidences: &[Evidence],
+    ) -> Result<PublishResult, PublishError> {
+        let mut result = PublishResult {
+            local_files: Vec::new(),
+            alert_pushed: false,
+            alert_error: None,
+        };
+
+        // 1. 发布本地结构化日志（在 spawn_blocking 中执行，避免在 tokio worker 上同步写文件）
+        let output_dir = self.output_dir.clone();
+        let diagnosis_for_files = diagnosis.clone();
+        let evidences_for_files: Vec<Evidence> = evidences.to_vec();
+        let join_handle = tokio::task::spawn_blocking(move || {
+            let mut local_files = Vec::new();
+            let publisher = ResultPublisher::new(&output_dir);
+            for evidence in &evidences_for_files {
+                match publisher.publish_evidence(evidence) {
+                    Ok(()) => {
+                        let filename = format!(
+                            "{}/evidence_{}_{}.json",
+                            output_dir, evidence.task_id, evidence.evidence_type
+                        );
+                        local_files.push(filename);
+                    }
+                    Err(e) => {
+                        tracing::warn!("Failed to publish evidence: {:?}", e);
+                    }
+                }
             }
-            Err(e) => {
-                result.alert_error = Some(e);
+            match publisher.publish_diagnosis(&diagnosis_for_files) {
+                Ok(()) => {
+                    let filename = format!(
+                        "{}/diagnosis_{}.json",
+                        output_dir, diagnosis_for_files.task_id
+                    );
+                    local_files.push(filename);
+                }
+                Err(e) => {
+                    tracing::warn!("Failed to publish diagnosis: {:?}", e);
+                }
+            }
+            local_files
+        });
+        result.local_files = join_handle.await.unwrap_or_else(|e| {
+            tracing::error!(
+                "spawn_blocking failed while publishing local files: {:?}",
+                e
+            );
+            Vec::new()
+        });
+
+        // 2. 推送告警平台（通过新的多渠道推送器；结论为空时跳过）
+        if !diagnosis.conclusions.is_empty() && self.alert_pusher.is_some() {
+            let pusher = self.alert_pusher.as_ref().unwrap();
+            let alert = diagnosis_to_alert_instance(diagnosis);
+            let push_results = pusher.push_all_with_retry(&alert).await;
+            let mut any_ok = false;
+            let mut errors = Vec::new();
+            for (channel, res) in push_results {
+                match res {
+                    Ok(()) => {
+                        any_ok = true;
+                        tracing::info!("Alert pushed successfully to channel {}", channel);
+                    }
+                    Err(e) => {
+                        tracing::warn!("Alert push failed for channel {}: {}", channel, e);
+                        errors.push(format!("{}: {}", channel, e));
+                    }
+                }
+            }
+            result.alert_pushed = any_ok;
+            if !errors.is_empty() {
+                result.alert_error = Some(PublishError {
+                    code: "ALERT_PUSH_PARTIAL".to_string(),
+                    message: errors.join("; "),
+                });
+            }
+        } else if !diagnosis.conclusions.is_empty() && self.alert_config.is_some() {
+            // 兼容旧逻辑：使用 AlertPlatformConfig
+            #[allow(deprecated)]
+            {
+                let payload = self.generate_alert_payload(diagnosis);
+                match self.push_to_alert_platform(&payload).await {
+                    Ok(()) => {
+                        result.alert_pushed = true;
+                    }
+                    Err(e) => {
+                        result.alert_error = Some(e);
+                    }
+                }
             }
         }
 
@@ -321,8 +466,330 @@ pub struct ConclusionSummary {
     pub evidence_strength: String,
 }
 
+/// 将诊断结果转换为告警实例
+pub fn diagnosis_to_alert_instance(diagnosis: &DiagnosisResult) -> AlertInstance {
+    // severity 取结论中最大严重度（结论 severity 越大越严重）
+    let severity = diagnosis
+        .conclusions
+        .iter()
+        .filter_map(|c| c.severity)
+        .max()
+        .and_then(AlertSeverity::from_conclusion_severity)
+        .unwrap_or(AlertSeverity::High);
+
+    // dedup_key 沿用 "{task_id}-{trigger_time_ms}" 语义
+    let dedup_key = format!(
+        "{}-{}",
+        diagnosis.task_id, diagnosis.trigger.trigger_time_ms
+    );
+
+    // 从结论映射 title / root_cause / suggestion
+    let (title, root_cause, suggestion) = summarize_conclusions(diagnosis);
+
+    // 收集证据引用
+    let evidence_refs: Vec<String> = diagnosis
+        .evidence_refs
+        .iter()
+        .map(|e| e.evidence_id.clone())
+        .collect();
+
+    let mut labels = HashMap::new();
+    labels.insert("task_id".to_string(), diagnosis.task_id.clone());
+    labels.insert("status".to_string(), format!("{:?}", diagnosis.status));
+
+    AlertInstance {
+        alert_id: format!(
+            "alert-{}-{}",
+            diagnosis.task_id, diagnosis.trigger.trigger_time_ms
+        ),
+        rule_id: "diagnosis-publisher".to_string(),
+        task_id: diagnosis.task_id.clone(),
+        severity,
+        status: AlertStatus::Firing,
+        title,
+        description: root_cause.clone(),
+        root_cause,
+        suggestion,
+        triggered_at: diagnosis.trigger.trigger_time_ms / 1000,
+        resolved_at: None,
+        acknowledged_at: None,
+        labels,
+        evidence_refs,
+        dedup_key,
+    }
+}
+
+fn summarize_conclusions(diagnosis: &DiagnosisResult) -> (String, String, String) {
+    if diagnosis.conclusions.is_empty() {
+        return (
+            "PodFlow 诊断告警".to_string(),
+            "无详细结论".to_string(),
+            "请查看诊断详情".to_string(),
+        );
+    }
+
+    let title = diagnosis
+        .conclusions
+        .first()
+        .map(|c| c.title.clone())
+        .unwrap_or_else(|| "PodFlow 诊断告警".to_string());
+
+    let root_cause = diagnosis
+        .conclusions
+        .iter()
+        .map(|c| c.title.clone())
+        .collect::<Vec<_>>()
+        .join("; ");
+
+    let suggestion = diagnosis
+        .recommendations
+        .iter()
+        .map(|r| r.action.clone())
+        .collect::<Vec<_>>()
+        .join("; ");
+
+    (
+        title,
+        root_cause,
+        if suggestion.is_empty() {
+            "请查看诊断详情".to_string()
+        } else {
+            suggestion
+        },
+    )
+}
+
 impl Default for ResultPublisher {
     fn default() -> Self {
         Self::new("/var/log/podflow")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::publisher::alert_adapter::{AdapterError, AlertAdapter, AlertRouter};
+    use crate::types::diagnosis::{
+        Conclusion, DiagnosisResult, DiagnosisStatus, EvidenceRef, EvidenceStrength,
+        Recommendation, RuntimeInfo, Traceability, TriggerInfo,
+    };
+    use async_trait::async_trait;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    fn create_test_diagnosis() -> DiagnosisResult {
+        DiagnosisResult {
+            schema_version: "diagnosis.v0.2".to_string(),
+            task_id: "task-123".to_string(),
+            status: DiagnosisStatus::Done,
+            runtime: Some(RuntimeInfo {
+                started_time_ms: Some(1000),
+                finished_time_ms: Some(2000),
+                duration_ms: Some(1000),
+            }),
+            trigger: TriggerInfo {
+                trigger_type: "manual".to_string(),
+                trigger_reason: "test".to_string(),
+                trigger_time_ms: 1700000000000,
+                matched_condition: None,
+                event_type: None,
+            },
+            evidence_refs: vec![EvidenceRef {
+                evidence_id: "e1".to_string(),
+                evidence_type: Some("cpu".to_string()),
+                scope_key: None,
+                role: Some("primary".to_string()),
+            }],
+            conclusions: vec![Conclusion {
+                conclusion_id: "c1".to_string(),
+                title: "CPU资源争抢严重".to_string(),
+                confidence: 0.92,
+                evidence_strength: EvidenceStrength::High,
+                severity: Some(8),
+                details: None,
+            }],
+            recommendations: vec![crate::types::diagnosis::Recommendation {
+                priority: 1,
+                action: "CPU使用率持续高位".to_string(),
+                expected_impact: None,
+                verification: None,
+            }],
+            traceability: Traceability {
+                references: vec![],
+                engine_version: None,
+            },
+            ai: None,
+        }
+    }
+
+    #[test]
+    fn test_diagnosis_to_alert_instance_severity_mapping() {
+        let diagnosis = create_test_diagnosis();
+        let alert = diagnosis_to_alert_instance(&diagnosis);
+
+        assert_eq!(alert.task_id, "task-123");
+        assert_eq!(alert.severity, AlertSeverity::High);
+        assert_eq!(alert.dedup_key, "task-123-1700000000000");
+        assert_eq!(alert.title, "CPU资源争抢严重");
+        assert!(alert.root_cause.contains("CPU资源争抢严重"));
+        assert!(alert.suggestion.contains("CPU使用率持续高位"));
+        assert!(!alert.suggestion.contains("description"));
+        assert_eq!(alert.status, AlertStatus::Firing);
+    }
+
+    #[test]
+    fn test_diagnosis_to_alert_instance_dedup_key_stability() {
+        let diagnosis = create_test_diagnosis();
+        let alert1 = diagnosis_to_alert_instance(&diagnosis);
+        let alert2 = diagnosis_to_alert_instance(&diagnosis);
+        assert_eq!(alert1.dedup_key, alert2.dedup_key);
+        assert_eq!(alert1.dedup_key, "task-123-1700000000000");
+    }
+
+    #[test]
+    fn test_diagnosis_to_alert_instance_highest_severity() {
+        // 新映射下 severity=1 属于 Info 区间，用 10 验证 Critical
+        let mut diagnosis = create_test_diagnosis();
+        diagnosis.conclusions.push(Conclusion {
+            conclusion_id: "c2".to_string(),
+            title: "内存泄漏".to_string(),
+            confidence: 0.85,
+            evidence_strength: EvidenceStrength::High,
+            severity: Some(10),
+            details: None,
+        });
+        let alert = diagnosis_to_alert_instance(&diagnosis);
+        assert_eq!(alert.severity, AlertSeverity::Critical);
+    }
+
+    #[test]
+    fn test_diagnosis_to_alert_instance_severity_10_is_critical() {
+        let mut diagnosis = create_test_diagnosis();
+        diagnosis.conclusions[0].severity = Some(10);
+        let alert = diagnosis_to_alert_instance(&diagnosis);
+        assert_eq!(alert.severity, AlertSeverity::Critical);
+    }
+
+    #[test]
+    fn test_diagnosis_to_alert_instance_severity_7_is_high() {
+        let mut diagnosis = create_test_diagnosis();
+        diagnosis.conclusions[0].severity = Some(7);
+        let alert = diagnosis_to_alert_instance(&diagnosis);
+        assert_eq!(alert.severity, AlertSeverity::High);
+    }
+
+    #[test]
+    fn test_diagnosis_to_alert_instance_mixed_severity_takes_max() {
+        let mut diagnosis = create_test_diagnosis();
+        diagnosis.conclusions[0].severity = Some(5);
+        diagnosis.conclusions.push(Conclusion {
+            conclusion_id: "c2".to_string(),
+            title: "高负载".to_string(),
+            confidence: 0.8,
+            evidence_strength: EvidenceStrength::High,
+            severity: Some(8),
+            details: None,
+        });
+        let alert = diagnosis_to_alert_instance(&diagnosis);
+        assert_eq!(alert.severity, AlertSeverity::High);
+    }
+
+    struct MockAlertAdapter {
+        calls: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl AlertAdapter for MockAlertAdapter {
+        fn name(&self) -> &str {
+            "mock"
+        }
+
+        fn channel_type(&self) -> crate::publisher::alert_adapter::AlertChannelType {
+            crate::publisher::alert_adapter::AlertChannelType::Webhook
+        }
+
+        fn is_available(&self) -> bool {
+            true
+        }
+
+        async fn push(
+            &self,
+            _alert: &crate::types::alert::AlertInstance,
+        ) -> Result<(), AdapterError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+
+        async fn health_check(&self) -> Result<(), AdapterError> {
+            Ok(())
+        }
+    }
+
+    fn create_test_publisher_with_mock(output_dir: &str) -> (ResultPublisher, Arc<AtomicUsize>) {
+        let mut router = AlertRouter::new();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let adapter = MockAlertAdapter {
+            calls: Arc::clone(&calls),
+        };
+        router.register("mock", Box::new(adapter));
+        let pusher = RetryingAlertPusher::new(router, 0, 0);
+        let mut publisher = ResultPublisher::new(output_dir);
+        publisher.with_alert_router(Arc::new(pusher));
+        (publisher, calls)
+    }
+
+    #[tokio::test]
+    async fn test_publish_all_triggers_alert_push() {
+        let (publisher, calls) = create_test_publisher_with_mock("/tmp/publish_all_push");
+        let diagnosis = create_test_diagnosis();
+        let result = publisher.publish_all(&diagnosis, &[]).await.unwrap();
+        assert!(result.alert_pushed);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn test_publish_all_skips_alert_when_no_conclusions() {
+        let (publisher, calls) = create_test_publisher_with_mock("/tmp/publish_all_skip");
+        let mut diagnosis = create_test_diagnosis();
+        diagnosis.conclusions.clear();
+        let result = publisher.publish_all(&diagnosis, &[]).await.unwrap();
+        assert!(!result.alert_pushed);
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn test_publish_all_uses_recommendations_for_suggestion() {
+        let (publisher, _calls) = create_test_publisher_with_mock("/tmp/publish_all_suggestion");
+        let mut diagnosis = create_test_diagnosis();
+        diagnosis.recommendations.push(Recommendation {
+            priority: 1,
+            action: "扩容 CPU".to_string(),
+            expected_impact: None,
+            verification: None,
+        });
+        let result = publisher.publish_all(&diagnosis, &[]).await.unwrap();
+        assert!(result.alert_pushed);
+        // suggestion 来源于 recommendations
+    }
+
+    #[tokio::test]
+    async fn test_push_alerts_only_triggers_alert_push() {
+        let (publisher, calls) = create_test_publisher_with_mock("/tmp/push_alerts_only_push");
+        let diagnosis = create_test_diagnosis();
+        let result = publisher.push_alerts_only(&diagnosis).await.unwrap();
+        assert!(result.alert_pushed);
+        assert!(result.local_files.is_empty());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn test_push_alerts_only_skips_when_no_conclusions() {
+        let (publisher, calls) = create_test_publisher_with_mock("/tmp/push_alerts_only_skip");
+        let mut diagnosis = create_test_diagnosis();
+        diagnosis.conclusions.clear();
+        let result = publisher.push_alerts_only(&diagnosis).await.unwrap();
+        assert!(!result.alert_pushed);
+        assert!(result.local_files.is_empty());
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
     }
 }

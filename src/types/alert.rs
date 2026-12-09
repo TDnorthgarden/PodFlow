@@ -41,6 +41,18 @@ impl AlertSeverity {
             _ => None,
         }
     }
+
+    /// 将诊断结论的 0-10 严重度映射为 AlertSeverity。
+    /// 9-10 -> Critical, 7-8 -> High, 5-6 -> Medium, 3-4 -> Low, 其余 -> Info
+    pub fn from_conclusion_severity(v: u8) -> Option<Self> {
+        match v {
+            9..=10 => Some(AlertSeverity::Critical),
+            7..=8 => Some(AlertSeverity::High),
+            5..=6 => Some(AlertSeverity::Medium),
+            3..=4 => Some(AlertSeverity::Low),
+            _ => Some(AlertSeverity::Info),
+        }
+    }
 }
 
 impl std::fmt::Display for AlertSeverity {
@@ -339,6 +351,9 @@ impl Default for AlertRuleConfig {
 }
 
 /// 告警评估结果
+// AlertInstance is the core payload for Firing; boxing would force callers to use
+// indirection and would be a breaking API change, so keep the variant as-is.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone)]
 pub enum AlertEvaluationResult {
     /// 触发告警
