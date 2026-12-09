@@ -139,9 +139,11 @@ impl NriBatchProcessor {
         // 启动工作线程
         let mut handles = Vec::new();
 
-        // 启动监控任务
-        let monitor_handle =
-            start_backpressure_monitor(Arc::clone(&backpressure_stats), Arc::clone(&flush_notify));
+        // 启动监控任务，使用 Weak 引用，当 NriBatchProcessor 被 drop 后自动退出
+        let monitor_handle = start_backpressure_monitor(
+            Arc::clone(&backpressure_stats),
+            Arc::downgrade(&flush_notify),
+        );
         handles.push(monitor_handle);
 
         // 收集 worker 发送端，用于 dispatcher 分发
@@ -222,10 +224,11 @@ impl NriBatchProcessor {
 
     /// 提交事件（非阻塞，可能丢弃）
     pub fn try_submit(&self, event: NriEvent) -> Result<(), BatchError> {
-        // 尝试获取许可（非阻塞）
-        let _permit = self
+        // 尝试获取许可（非阻塞），许可随事件入队并在处理完成后释放
+        let permit = self
             .backpressure
-            .try_acquire()
+            .clone()
+            .try_acquire_owned()
             .map_err(|_| BatchError::Backpressure("Queue full".to_string()))?;
 
         let priority = if self.config.enable_priority {
@@ -243,23 +246,53 @@ impl NriBatchProcessor {
             sequence: seq,
             event,
             received_at_ms: chrono::Utc::now().timestamp_millis(),
-            _permit: None,
+            _permit: Some(permit),
         };
 
         // 尝试发送（非阻塞）
-        self.event_tx
-            .try_send(prioritized)
-            .map_err(|_| BatchError::ChannelFull)?;
+        // 发送失败时，permit 随 PrioritizedEvent drop 释放，不会泄漏
+        self.event_tx.try_send(prioritized).map_err(|e| match e {
+            mpsc::error::TrySendError::Full(_) => BatchError::ChannelFull,
+            mpsc::error::TrySendError::Closed(_) => BatchError::ChannelClosed,
+        })?;
 
-        drop(_permit);
         Ok(())
     }
 
     /// 强制刷新（等待所有缓冲事件处理完成）
     pub async fn flush(&self) {
+        match self
+            .flush_with_timeout(tokio::time::Duration::from_secs(5))
+            .await
+        {
+            Ok(()) => {}
+            Err(BatchError::Timeout(_)) => {
+                tracing::warn!("[NriBatch] flush timed out, some events may still be buffered");
+            }
+            Err(e) => {
+                tracing::warn!("[NriBatch] flush failed: {}", e);
+            }
+        }
+    }
+
+    /// 带超时的强制刷新
+    pub async fn flush_with_timeout(
+        &self,
+        timeout: tokio::time::Duration,
+    ) -> Result<(), BatchError> {
         self.flush_notify.notify_waiters();
-        // 等待队列清空
-        while self.backpressure.available_permits() < self.config.max_queue_depth {
+
+        let start = tokio::time::Instant::now();
+        loop {
+            if self.backpressure.available_permits() >= self.config.max_queue_depth {
+                return Ok(());
+            }
+            if start.elapsed() >= timeout {
+                return Err(BatchError::Timeout(format!(
+                    "flush timed out after {:?}",
+                    timeout
+                )));
+            }
             tokio::time::sleep(tokio::time::Duration::from_millis(10)).await;
         }
     }
@@ -319,12 +352,12 @@ fn start_worker(
 /// 启动背压监控
 fn start_backpressure_monitor(
     backpressure_stats: Arc<BackpressureStats>,
-    flush_notify: Arc<Notify>,
+    flush_notify: std::sync::Weak<Notify>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(tokio::time::Duration::from_secs(5));
 
-        loop {
+        while let Some(flush_notify) = flush_notify.upgrade() {
             tokio::select! {
                 _ = interval.tick() => {
                     let current_depth = backpressure_stats.current_queue_depth.load(std::sync::atomic::Ordering::Relaxed);
@@ -349,7 +382,7 @@ async fn run_worker(
     table: Arc<NriMappingTableV2>,
     version_mgr: Arc<EventVersionManager>,
     config: BatchProcessorConfig,
-    _flush_notify: Arc<Notify>,
+    flush_notify: Arc<Notify>,
 ) {
     tracing::info!("[NriBatch] Worker {} started", worker_id);
 
@@ -367,13 +400,21 @@ async fn run_worker(
         };
 
         tokio::select! {
-            Some(prioritized) = event_rx.recv() => {
-                buffer.push(prioritized);
+            msg = event_rx.recv() => {
+                match msg {
+                    Some(prioritized) => {
+                        buffer.push(prioritized);
 
-                // 批量大小达到阈值，执行 flush
-                if buffer.len() >= config.batch_size {
-                    flush_buffer(&mut buffer, &table, &version_mgr, worker_id).await;
-                    last_flush = tokio::time::Instant::now();
+                        // 批量大小达到阈值，执行 flush
+                        if buffer.len() >= config.batch_size {
+                            flush_buffer(&mut buffer, &table, &version_mgr, worker_id).await;
+                            last_flush = tokio::time::Instant::now();
+                        }
+                    }
+                    None => {
+                        // Channel 关闭，worker 退出
+                        break;
+                    }
                 }
             }
             _ = tokio::time::sleep(wait_duration) => {
@@ -383,9 +424,13 @@ async fn run_worker(
                     last_flush = tokio::time::Instant::now();
                 }
             }
-            else => {
-                // Channel 关闭
-                break;
+            // 外部主动触发刷新
+            _ = flush_notify.notified() => {
+                if !buffer.is_empty() {
+                    flush_buffer(&mut buffer, &table, &version_mgr, worker_id).await;
+                    last_flush = tokio::time::Instant::now();
+                }
+                flush_notify.notify_waiters();
             }
         }
     }
@@ -480,6 +525,7 @@ pub enum BatchError {
     Backpressure(String),
     ChannelClosed,
     ChannelFull,
+    Timeout(String),
 }
 
 impl std::fmt::Display for BatchError {
@@ -488,6 +534,7 @@ impl std::fmt::Display for BatchError {
             BatchError::Backpressure(msg) => write!(f, "Backpressure: {}", msg),
             BatchError::ChannelClosed => write!(f, "Channel closed"),
             BatchError::ChannelFull => write!(f, "Channel full"),
+            BatchError::Timeout(msg) => write!(f, "Timeout: {}", msg),
         }
     }
 }
@@ -611,5 +658,151 @@ mod tests {
 
         // 同步测试只能在运行时环境，这里只检查结构正确性
         assert_eq!(processor.config.max_queue_depth, 2);
+    }
+
+    #[tokio::test]
+    async fn test_try_submit_queue_depth() {
+        let config = BatchProcessorConfig {
+            batch_size: 100,
+            max_buffer_ms: 1000,
+            max_queue_depth: 10,
+            worker_threads: 1,
+            enable_priority: false,
+            delete_priority_boost: 0,
+        };
+
+        let table = Arc::new(NriMappingTableV2::new());
+        let vm = Arc::new(EventVersionManager::new());
+        let (processor, _handles) = NriBatchProcessor::new(config, table, vm);
+
+        // 未提交时队列深度为 0
+        assert_eq!(processor.queue_depth(), 0);
+
+        // 提交 3 个事件
+        for i in 0..3 {
+            let event = NriEvent::AddOrUpdate(NriPodEvent {
+                pod_uid: format!("pod-{}", i),
+                pod_name: format!("test-{}", i),
+                namespace: "default".to_string(),
+                containers: vec![],
+            });
+            processor.try_submit(event).unwrap();
+        }
+
+        // try_submit 后队列深度真实反映已提交事件数
+        assert_eq!(processor.queue_depth(), 3);
+    }
+
+    #[tokio::test]
+    async fn test_flush_waits_for_processing() {
+        let config = BatchProcessorConfig {
+            batch_size: 100,
+            max_buffer_ms: 1000,
+            max_queue_depth: 10,
+            worker_threads: 1,
+            enable_priority: false,
+            delete_priority_boost: 0,
+        };
+
+        let table = Arc::new(NriMappingTableV2::new());
+        let vm = Arc::new(EventVersionManager::new());
+        let (processor, _handles) = NriBatchProcessor::new(config, table, vm);
+
+        for i in 0..3 {
+            let event = NriEvent::AddOrUpdate(NriPodEvent {
+                pod_uid: format!("pod-{}", i),
+                pod_name: format!("test-{}", i),
+                namespace: "default".to_string(),
+                containers: vec![],
+            });
+            processor.try_submit(event).unwrap();
+        }
+
+        assert_eq!(processor.queue_depth(), 3);
+        processor.flush().await;
+        // flush 后事件应被处理完成
+        assert_eq!(processor.queue_depth(), 0);
+    }
+
+    #[tokio::test]
+    async fn test_channel_drop_worker_exits() {
+        let config = BatchProcessorConfig {
+            batch_size: 100,
+            max_buffer_ms: 1000,
+            max_queue_depth: 10,
+            worker_threads: 1,
+            enable_priority: false,
+            delete_priority_boost: 0,
+        };
+
+        let table = Arc::new(NriMappingTableV2::new());
+        let vm = Arc::new(EventVersionManager::new());
+        let (tx, rx) = mpsc::channel(config.max_queue_depth);
+
+        let handle = start_worker(0, rx, table, vm, config, Arc::new(Notify::new()));
+
+        // 发送一个事件
+        let event = PrioritizedEvent {
+            priority: 100,
+            sequence: 0,
+            event: NriEvent::AddOrUpdate(NriPodEvent {
+                pod_uid: "pod-0".to_string(),
+                pod_name: "test-0".to_string(),
+                namespace: "default".to_string(),
+                containers: vec![],
+            }),
+            received_at_ms: 0,
+            _permit: None,
+        };
+        tx.send(event).await.unwrap();
+
+        // 等待事件被处理
+        tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
+
+        // 关闭发送端，worker 应在 deadline 内退出
+        drop(tx);
+
+        let deadline = tokio::time::Duration::from_secs(2);
+        let result = tokio::time::timeout(deadline, handle).await;
+        assert!(result.is_ok(), "worker did not exit after channel closed");
+    }
+
+    #[tokio::test]
+    async fn test_flush_with_timeout_expires() {
+        let config = BatchProcessorConfig {
+            batch_size: 1000,
+            max_buffer_ms: 60000,
+            max_queue_depth: 10,
+            worker_threads: 1,
+            enable_priority: false,
+            delete_priority_boost: 0,
+        };
+
+        let table = Arc::new(NriMappingTableV2::new());
+        let vm = Arc::new(EventVersionManager::new());
+        let (processor, _handles) = NriBatchProcessor::new(config, table, vm);
+
+        // 直接调用 flush_with_timeout 极短超时，队列本空，应该立即成功
+        assert!(processor
+            .flush_with_timeout(tokio::time::Duration::from_millis(1))
+            .await
+            .is_ok());
+
+        // 提交少量事件，由于 batch_size 很大、max_buffer_ms 很长，事件不会被立即处理
+        for i in 0..3 {
+            let event = NriEvent::AddOrUpdate(NriPodEvent {
+                pod_uid: format!("pod-{}", i),
+                pod_name: format!("test-{}", i),
+                namespace: "default".to_string(),
+                containers: vec![],
+            });
+            processor.try_submit(event).unwrap();
+        }
+
+        // 使用极短超时构造超时场景
+        let result = processor
+            .flush_with_timeout(tokio::time::Duration::from_nanos(1))
+            .await;
+        assert!(matches!(result, Err(BatchError::Timeout(_))));
     }
 }
