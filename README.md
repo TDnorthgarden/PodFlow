@@ -67,16 +67,18 @@ PodFlow 是一个面向容器环境的智能故障诊断插件，基于 eBPF/bpf
 
 | 指标 | 值 |
 |------|-----|
-| 单元测试 | 203 passed, 0 failed, 1 ignored (需真实 SMTP) |
-| 集成测试 | 53 通过 / 0 失败 / 4 ignored (8 个 CI 选中集成测试文件, 非 root 环境) |
+| 单元测试 | 246 passed, 0 failed, 1 ignored (需真实 SMTP) |
+| 集成测试 | 53 通过 / 0 失败 / 4 ignored(CI 默认 8 个集成测试文件,非 root 环境;另 collector-client feature 附加 collector_runtime_test 4/4、uid_validation 12 过+1 ignored、daemon bin 内联测试 6/6) |
 |            | - advanced_rules_integration_test: 5/5 |
 |            | - ai_async_pipeline_test: 6/6 |
 |            | - nri_integration_test: 4/4 |
-|            | - api_integration_test: 6 通过 + 3 ignored (requires root/bpftrace) |
-|            | - fault_injection_test: 3 通过 + 1 ignored (耗时套件) |
-|            | - python_adapters_test: 8/8 |
-|            | - uid_validation_test: 11/11 |
-|            | - containerd_nri_integration_example: 10/10 |
+|            | - api_integration_test: 6 通过 + 3 ignored (requires root/bpftrace)
+|            | - fault_injection_test: 3 通过 + 1 ignored (耗时套件)
+|            | - python_adapters_test: 8/8
+|            | - uid_validation_test: 11 通过(默认 feature;collector-client 时 12 过+1 ignored)
+|            | - containerd_nri_integration_example: 10/10
+|            | - collector_runtime_test: 4/4 (collector-client feature 附加)
+|            | - daemon bin 内联测试: 6/6 (daemon feature 附加) |
 | clippy | 0 警告 (CI 门禁 -D warnings) |
 | cargo fmt | 全量格式化通过 (CI 门禁 --check) |
 | 工具链 | Rust 1.90.0 固定 (rust-toolchain.toml) |
@@ -236,6 +238,9 @@ podflow/
 │   │   ├── async_bridge.rs
 │   │   └── mod.rs
 │   ├── collector/           # 数据采集模块
+│   │   ├── runtime.rs       # 采集运行时 (支持 in_process/daemon/auto 模式)
+│   │   ├── collector_client.rs  # gRPC 客户端 (collector-client feature)
+│   │   └── ...
 │   ├── diagnosis/           # 诊断引擎
 │   ├── publisher/           # 结果发布器
 │   └── types/               # 类型定义
@@ -276,7 +281,26 @@ alert:
     - webhook
     - dingtalk    # 可选，支持 HmacSHA256 加签
     - wechat      # 可选，企业微信
-    - email       # 可选，支持 none/starttls/tls
+    - email       # 可选，支持 none/starttls/tLS
+
+# 告警规则配置（可选）
+alert:
+  # ... 上面的基础配置 ...
+  # 规则内联配置
+  rules:
+    - rule_id: "cpu-high-p0"
+      name: "CPU 使用率过高"
+      condition:
+        type: "metric_threshold"
+        evidence_type: "cgroup_contention"
+        metric_name: "cpu_usage_percent"
+        operator: "greater_than"  # 必须 snake_case
+        threshold: 95.0
+      severity: "critical"  # 必须小写
+      channels: ["webhook", "dingtalk"]  # 省略默认 ["webhook"]
+      suppress_window_secs: 300
+  # 或使用外部规则文件
+  # rules_file: "/etc/podflow/alert_rules.yaml"
 
 # 条件触发器
 condition_triggers:
@@ -289,9 +313,22 @@ condition_triggers:
 
 # 采集器配置
 collector:
-  daemon_socket: "/run/podflow/collector.sock"
-  fallback_mode: "dev_sudo"
-  max_collection_time_secs: 60
+  mode: "in_process"  # in_process | daemon | auto
+  # daemon 模式配置
+  daemon_socket: "/run/podflow/collector.sock"  # Unix socket 路径
+  daemon:
+    allowed_uids: [1000]  # 允许连接的 UID，空数组启动报错
+    socket_group: "podflow"  # socket 文件属组
+    scripts_dir: "/usr/share/podflow/bpftrace"  # 脚本白名单目录
+    allow_any_script: false  # 是否允许任意脚本
+    max_duration_secs: 60  # 采集最大时长
+  # auto 模式回退配置
+  fallback: "in_process"  # 回退模式
+  allow_dev_mode: true  # 允许开发模式（sudo）
+
+# AI 队列配置（可选）
+ai:
+  queue_capacity: 1000  # 异步队列容量
 
 ### 环境变量
 
@@ -299,18 +336,16 @@ PodFlow 支持以下环境变量（`PODFLOW_*` 优先，`NUTS_*` 旧名兼容但
 
 | 环境变量 | 说明 | 默认值 |
 |----------|------|--------|
-| `PODFLOW_CONFIG` | 配置文件路径 | `/etc/podflow/config.yaml` |
-| `PODFLOW_NRI_SOCKET_PATH` | NRI socket 路径 | `/run/podflow/nri.sock` |
-| `PODFLOW_NRI_MAX_PACKET_SIZE` | NRI 最大包大小 | 8388608 |
-| `PODFLOW_NRI_TIMEOUT_SECS` | NRI 超时秒数 | 10 |
-| `PODFLOW_NRI_BATCH_SIZE` | NRI 批处理大小 | 100 |
-| `PODFLOW_NRI_BATCH_QUEUE_DEPTH` | NRI 批处理队列深度 | 1000 |
-| `PODFLOW_NRI_TABLE_SIZE` | NRI 映射表大小 | 65536 |
-| `PODFLOW_AI_ENABLED` | AI 增强启用 | `true` |
-| `PODFLOW_AI_PROVIDER` | AI 提供商 | `openai` |
-| `PODFLOW_AI_MODEL` | AI 模型 | `gpt-4` |
-| `PODFLOW_AI_ENDPOINT` | AI 端点 URL | - |
-| `PODFLOW_SMTP_PASSWORD` | SMTP 密码 (Email 告警) | - |
+| `PODFLOW_CONFIG` | 配置文件路径 | — |
+| `PODFLOW_NRI_SOCKET_PATH` | NRI socket 路径 | `/var/run/nri/podflow.sock` |
+| `PODFLOW_NRI_PLUGIN_NAME` | NRI 插件名称 | `podflow` |
+| `PODFLOW_NRI_PLUGIN_IDX` | NRI 插件索引 (00-99) | `00` |
+| `PODFLOW_NRI_VERSION` | NRI 协议版本 | `1.0.0` |
+| `PODFLOW_NRI_AUTO_REGISTER` | 是否自动注册 | `true` |
+| `PODFLOW_NRI_RUNTIME_SOCKET` | containerd NRI 套接字路径 | `/var/run/nri/nri.sock` |
+| `PODFLOW_SMTP_PASSWORD` | SMTP 密码 (Email 告警) | — |
+
+> **说明**: 以上仅为代码中实际读取的环境变量。collector 模式 (`config.collector.mode` / `config.collector.daemon_socket` 等) 与告警规则 (`config.alert.rules` / `config.alert.rules_file`) 均为 YAML 配置项，不是环境变量。
 
 > **迁移提示**: 旧 `NUTS_*` 环境变量仍可使用，但会输出一次性 deprecation warning。详见 [MIGRATION.md](MIGRATION.md)。
 ```

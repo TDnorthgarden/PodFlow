@@ -45,7 +45,7 @@
 │  │ Socket: /run/podflow/ │   │ Socket: /run/podflow/          │   │
 │  │   collector.sock   │   │   config.sock                │   │
 │  │ (Unix Socket,      │   │                              │   │
-│  │  0600 权限)        │   │                              │   │
+│  │  0660 权限, root:podflow) │   │                              │   │
 │  └────────────────────┘   └──────────────────────────────┘   │
 │                       │                                          │
 │                       ▼                                          │
@@ -190,9 +190,11 @@ message CollectRequest {
     string task_id = 1;           // 任务ID（用于追踪）
     string script_path = 2;       // bpftrace脚本路径
     uint64 duration_secs = 3;     // 采集时长
-    optional uint32 scope_pid = 4; // 目标进程PID（可选）
+    optional uint32 scope_pid = 4; // 目标进程PID（可选，已废弃）
     string evidence_type = 5;     // 证据类型
     map<string, string> params = 6; // 额外参数
+    // --- 以下字段以 proto/collector.proto 为权威 ---
+    repeated uint32 scope_pids = 9;  // 目标进程PID列表（优先于 scope_pid）
 }
 
 // 采集响应
@@ -284,7 +286,7 @@ After=network.target
 Type=simple
 User=root
 Group=podflow
-ExecStart=/usr/bin/podflow-collector --socket=/run/podflow/collector.sock
+ExecStart=/usr/bin/podflow-collector --socket=/run/podflow/collector.sock --allowed-uids=1000 --socket-group=podflow --scripts-dir=/usr/share/podflow/bpftrace
 Restart=always
 RestartSec=5
 
@@ -342,46 +344,65 @@ networks:
   external:
 ```
 
-## 实现步骤
+## 实现状态 (已上线)
 
-### 阶段1: 基础架构 (1-2天)
+### 已实现功能
 
-1. **创建 protocol buffer 定义**
-   - `proto/collector.proto`
-   - 定义请求/响应消息
+✅ **UID 连接层校验**
+- `AuthenticatedStream` + `SO_PEERCRED` 实现
+- fail-closed: `--allowed-uids` 为空时启动报错
+- 客户端连接时传递 UID
 
-2. **实现 podflow-collector**
-   - 创建 `src/bin/collector-daemon/main.rs`
-   - 实现 gRPC 服务
-   - Unix Socket 监听
-   - 权限验证
+✅ **脚本白名单**
+- `canonicalize` + `scripts-dir` 包含 + 等值比较
+- 修复双向 `ends_with` 后缀绕过漏洞
+- `--scripts-dir` 默认 `/usr/share/podflow/bpftrace`（与 RPM 一致）
+- `--allow-any-script` 显式开关（默认 false）
+- symlink 外指拒绝
 
-3. **实现 CollectorClient**
-   - 创建 `src/collector/collector_client.rs`
-   - Unix Socket 连接
-   - 请求封装
+✅ **CLI 参数**
+- `--socket`: Unix socket 路径
+- `--allowed-uids`: 允许连接的 UID 列表
+- `--socket-group`: socket 文件属组
+- `--scripts-dir`: 脚本白名单目录
+- `--allow-any-script`: 允许任意脚本（默认 false）
 
-### 阶段2: 集成采集器 (1-2天)
+✅ **运行时模式**
+- `CollectorRuntime` 三模式: `in_process` / `daemon` / `auto`
+- `config.collector.mode` 配置项
+- `auto` 模式回退配置: `fallback=in_process`, `allow_dev_mode=true`
 
-4. **改造现有采集器**
-   - `src/collector/network.rs` - 使用 client 代替直接执行
-   - `src/collector/block_io.rs`
-   - 添加 fallback 逻辑（如果 daemon 不可用）
+✅ **gRPC 客户端**
+- `connect_with_connector` Unix socket 连接
+- `connect_timeout` 5s
+- 每 RPC 超时控制
 
-5. **错误处理和降级**
-   - daemon 不可用时提示用户
-   - 开发模式：允许直接 sudo（可选）
+✅ **安全加固**
+- PID 过滤 (`scope_pids` 多 PID 支持)
+- 时长按配置窗口（非硬编码 5s）
+- 可取消采集 (`AbortHandle` + drop guard)
+- `kill_on_drop` 防孤儿 root bpftrace
+- stderr 有界读取 + 退出码检查
+- 错误状态: `DAEMON_ERROR` / `DAEMON_CANCELLED` / `BPFTRACE_NO_OUTPUT` → `failed`
 
-### 阶段3: 测试和部署 (1天)
+✅ **socket 权限**
+- 默认 0660, root:podflow
+- `--socket-group` 参数控制属组
+- 仅新建目录设权限，不破坏 `/tmp` sticky
 
-6. **集成测试**
-   - 测试 Unix Socket 通信
-   - 测试权限验证
-   - 测试采集流程
+✅ **systemd 部署**
+- ExecStart 对齐实际命令
+- RPM: collector 子包 Requires podflow
 
-7. **systemd 服务配置**
-   - 编写 service 文件
-   - 创建安装脚本
+### TOCTOU 注意事项
+
+⚠️ **scripts-dir 须 root 属主**: 脚本目录应由 root 拥有，防止 TOCTOU 攻击。建议在部署时确保目录属主为 root。
+
+### 测试覆盖
+
+- `tests/collector_runtime_test.rs`: 4/4 (collector-client feature)
+- `tests/test_privilege_separation.sh`: UID 验证测试
+- `tests/test_daemon_observer_e2e.sh`: daemon e2e 测试
 
 ## 与现有代码的整合
 

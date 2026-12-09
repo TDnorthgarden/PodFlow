@@ -1,6 +1,6 @@
 # PodFlow 迁移指南
 
-本指南面向运维人员，帮助从旧版本迁移到 PodFlow v0.2.0+。
+本指南面向运维人员，帮助从旧版本(nuts-observer 及早期 podflow)迁移到当前 PodFlow 0.1.0 开发版。
 
 ## 一、环境变量变更
 
@@ -372,15 +372,187 @@ use podflow::ai::AiAdapter;
 
 ---
 
+## 十二、告警规则 serde 格式迁移
+
+### 12.1 AlertSeverity 必须小写
+
+**旧格式（解析失败）**:
+```yaml
+severity: "Critical"  # ❌ 解析失败
+severity: "High"      # ❌ 解析失败
+```
+
+**新格式（必须）**:
+```yaml
+severity: "critical"  # ✅
+severity: "high"      # ✅
+severity: "medium"    # ✅
+severity: "low"       # ✅
+severity: "info"      # ✅
+```
+
+### 12.2 ThresholdOperator 必须 snake_case
+
+**旧格式（解析失败）**:
+```yaml
+operator: "GreaterThan"    # ❌ 解析失败
+operator: "LessThan"       # ❌ 解析失败
+```
+
+**新格式（必须）**:
+```yaml
+operator: "greater_than"   # ✅
+operator: "less_than"      # ✅
+operator: "equal_to"       # ✅
+operator: "not_equal_to"   # ✅
+```
+
+### 12.3 AlertRule.channels 默认值
+
+- 省略时默认 `["webhook"]`
+- 空数组 `[]` 会导致警告并回退到 legacy 群发
+
+### 12.4 风险提示
+
+如果整份 Config 解析失败（如旧格式写在大括号内），系统会回退到默认配置，可能导致告警行为与预期不符。请确保 YAML 格式正确。
+
+### 12.5 配置示例
+
+```yaml
+alert:
+  enabled: true
+  endpoint: "https://your-alert.com/webhook"
+  # 内联规则配置
+  rules:
+    - rule_id: "cpu-high"
+      name: "CPU 使用率过高"
+      condition:
+        type: "metric_threshold"
+        evidence_type: "cgroup_contention"
+        metric_name: "cpu_usage_percent"
+        operator: "greater_than"  # snake_case
+        threshold: 95.0
+      severity: "critical"  # 小写
+      channels: ["webhook", "dingtalk"]  # 省略默认 ["webhook"]
+      suppress_window_secs: 300
+  # 或使用外部规则文件
+  # rules_file: "/etc/podflow/alert_rules.yaml"
+```
+
+---
+
+## 十三、采集器模式配置迁移
+
+### 13.1 三种运行模式
+
+| 模式 | 说明 | 配置值 |
+|------|------|--------|
+| in_process | 进程内采集（默认） | `config.collector.mode: "in_process"` |
+| daemon | 通过 Unix socket 调用特权 daemon | `config.collector.mode: "daemon"` |
+| auto | 自动回退模式 | `config.collector.mode: "auto"` |
+
+### 13.2 daemon 模式配置
+
+```yaml
+collector:
+  mode: "daemon"
+  daemon_socket: "/run/podflow/collector.sock"
+  daemon:
+    allowed_uids: [1000]  # 主服务运行用户的 UID
+    socket_group: "podflow"
+    scripts_dir: "/usr/share/podflow/bpftrace"
+    allow_any_script: false
+    max_duration_secs: 60
+```
+
+### 13.3 auto 模式回退配置
+
+```yaml
+collector:
+  mode: "auto"
+  fallback: "in_process"  # 回退模式
+  allow_dev_mode: true    # 允许开发模式（sudo）
+```
+
+### 13.4 daemon 部署要点
+
+1. **--allowed-uids 必须包含主服务 UID**: 如果为空，daemon 启动会报错
+2. **--socket-group 需与主服务一致**: 默认 `podflow`
+3. **scripts-dir 须 root 属主**: 防止 TOCTOU 攻击
+4. **systemd ExecStart 示例**:
+   ```
+   ExecStart=/usr/bin/podflow-collector --socket=/run/podflow/collector.sock --allowed-uids=1000 --socket-group=podflow --scripts-dir=/usr/share/podflow/bpftrace
+   ```
+
+---
+
+## 十四、permission 配置段移除
+
+### 14.1 变更说明
+
+- `config.permission` 死配置已删除
+- `/health` 端点改为返回 `collector_mode` 字段（in_process/daemon/auto）
+
+### 14.2 迁移步骤
+
+1. 从 config.yaml 中删除 `permission` 配置段
+2. 如需查询采集器模式，通过 `/health` 响应中的 `collector_mode` 字段
+
+---
+
+## 十五、output_dir 默认值变更
+
+### 15.1 变更说明
+
+- **旧默认值**: `/tmp/podflow`
+- **新默认值**: `/var/log/podflow`
+
+### 15.2 非 root 开发注意
+
+如果以非 root 用户运行，确保：
+1. 目录存在且有写权限: `mkdir -p /var/log/podflow`
+2. 或在 config.yaml 中显式指定:
+   ```yaml
+   output_dir: "/tmp/podflow"  # 开发环境使用
+   ```
+
+---
+
+## 十六、RPM 升级注意
+
+### 16.1 collector 子包依赖
+
+升级 RPM 时注意：
+- `podflow-collector` 子包 now Requires `podflow` 主包
+- 如果使用 collector 模式，需同时安装/升级两个包
+
+### 16.2 升级步骤
+
+```bash
+# 升级所有 PodFlow 包
+sudo rpm -Uvh podflow-*.rpm
+
+# 或使用 dnf/yum
+sudo dnf upgrade podflow
+```
+
+---
+
 ## 十一、升级检查清单
 
 - [ ] 更新环境变量: `NUTS_*` → `PODFLOW_*` (可选，兼容期内仍可用)
 - [ ] 更新告警配置: `webhook_url` → `endpoint`，添加 `channels` 列表
+- [ ] 更新告警规则格式: severity 小写、operator snake_case
+- [ ] 如使用 alert.rules: 检查 YAML 格式是否符合新规范
 - [ ] 更新 AI 配置: 添加 `endpoint` 字段，修正 `api_key` 位置
 - [ ] 新增规则持久化配置: `rules.persist_path`
+- [ ] 如使用 daemon 模式: 配置 collector.daemon、--allowed-uids、--socket-group、--scripts-dir
+- [ ] 移除 permission 配置段（已废弃）
+- [ ] 确认 output_dir 权限（非 root 用户可能需要创建目录或显式配置）
 - [ ] 测试告警渠道: 验证 webhook/dingtalk/wechat/email 正常接收
 - [ ] 确认高级规则: correlation/statistical/trend API 已开放 (HTTP 201)，支持增量同步
 - [ ] 如使用 AI: 了解 should_push_alerts 语义变化（仅 Ok 推送）
+- [ ] RPM 升级: 确保同时升级 podflow 和 podflow-collector
 
 ---
 
@@ -396,6 +568,6 @@ use podflow::ai::AiAdapter;
 
 ## 版本信息
 
-- **文档版本**: 1.0
-- **适用版本**: podflow >= 0.2.0
-- **最后更新**: 2026-04-24
+- **文档版本**: 1.1
+- **适用版本**: 适用于当前 0.1.0 开发版 (Unreleased 变更)
+- **最后更新**: 2026-12-09 (本轮更新)

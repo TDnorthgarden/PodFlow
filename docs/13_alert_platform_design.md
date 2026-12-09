@@ -22,6 +22,7 @@ pub enum AlertSeverity {
     Low = 4,        // P3: 观察处理，轻微异常
     Info = 5,       // P4: 仅记录，无需处理
 }
+// ⚠️ serde 序列化必须使用小写: "critical", "high", "medium", "low", "info"
 ```
 
 ### 2. 告警状态 (AlertStatus)
@@ -254,40 +255,56 @@ X-Dedup-Key: task-123-4567890
 }
 ```
 
-## 实现计划
+## 实现状态 (已上线)
 
-### Phase 1: 数据模型和规则引擎
-- [ ] 定义 AlertSeverity, AlertStatus, AlertRule, AlertInstance
-- [ ] 实现 AlertRuleEngine
-- [ ] 实现规则匹配逻辑
+### ✅ 已实现
 
-### Phase 2: 规则配置加载
-- [ ] YAML 配置解析
-- [ ] 热更新支持
-- [ ] 规则验证
+- **数据模型**: AlertSeverity, AlertStatus, AlertRule, AlertInstance
+- **规则引擎**: AlertRuleEngine 接入主链路
+- **渠道路由**: 按 `rule.channels` 定向推送 (`push_channels_with_retry`)
+- **抑制语义**: `dedup_key={rule_id}-{scope_key}`，空 scope 不抑制
+- **规则配置**: `alert.rules` 内联或 `alert.rules_file` 外部 YAML
+- **热更新**: SIGHUP 可恢复规则（含 `configured` 标志）
+- **生命周期**: 周期清理 `active_alerts`（300s/3600s）
+- **推送渠道**: Webhook、DingTalk、WeChat、Email
+- **MetricThreshold**: 支持无结论的纯证据阈值规则
 
-### Phase 3: 告警生命周期管理
-- [ ] 告警生成
-- [ ] 告警抑制
-- [ ] 告警恢复
+### ⚠️ 部分实现/延后
 
-### Phase 4: 推送集成
-- [ ] Webhook 推送
-- [ ] Kafka 推送
-- [ ] 多渠道路由
+- **Kafka 推送**: 📅 延后实现（返回 UNSUPPORTED_CHANNEL）
+- **duration_secs**: ⚠️ MetricThreshold 的时间窗口参数尚未支持
 
-### Phase 5: 测试和文档
-- [ ] 单元测试
-- [ ] 集成测试
-- [ ] 端到端测试
+### YAML 规则格式（必须遵循）
 
-## 验收标准
+```yaml
+rules:
+  - rule_id: "cpu-high-p0"
+    name: "CPU 使用率过高"
+    condition:
+      type: "metric_threshold"
+      evidence_type: "cgroup_contention"
+      metric_name: "cpu_usage_percent"
+      operator: "greater_than"  # 必须 snake_case
+      threshold: 95.0
+      # duration_secs: 60  # ⚠️ 暂未实现
+    severity: "critical"  # 必须小写
+    channels: ["webhook"]  # 注册名，省略默认 ["webhook"]
+    suppress_window_secs: 300
+```
 
-1. **功能完整**: 诊断结果能自动触发告警
-2. **多渠道支持**: 支持 Webhook 和 Kafka
-3. **规则灵活**: 支持结论匹配和指标阈值
-4. **告警抑制**: 防止告警风暴
-5. **高可用**: 推送失败有重试和降级
+### 抑制语义
+
+- **dedup_key 格式**: `{rule_id}-{scope_key}`
+- **空 scope 处理**: pod_uid 和 cgroup_id 全为 None 时，回退使用 task_id 且不抑制
+- **释放条件**: 全渠道推送失败后释放抑制窗口
+
+### 验收标准
+
+1. **功能完整**: 诊断结果能自动触发告警 ✅
+2. **多渠道支持**: Webhook、DingTalk、WeChat、Email 已实现，Kafka 延后 ⚠️
+3. **规则灵活**: 支持结论匹配和指标阈值 ✅
+4. **告警抑制**: 防止告警风暴（`rule_id-{scope_key}` 去重）✅
+5. **高可用**: 推送失败有重试和降级 ✅
 
 ## 后续优化
 

@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Breaking Changes
+
+- **AlertSeverity serde 格式**: 必须使用小写 (`critical`, `high`, `medium`, `low`, `info`)，旧写法 (`Critical`, `High` 等) 解析失败
+- **ThresholdOperator serde 格式**: 必须使用 snake_case (`greater_than`, `less_than`, `equal_to`, `not_equal_to`)，旧写法 (`GreaterThan`, `LessThan` 等) 解析失败
+- **AlertRule.channels 默认值**: 省略时默认 `["webhook"]`，空数组 `[]` 时警告并回退群发
+- **output_dir 默认值**: 从 `/tmp/podflow` 改为 `/var/log/podflow`
+- **permission 配置段移除**: `config.permission` 死配置已删除，`/health` 端点改为返回 `collector_mode`
+
 ### Added
 
 - **CI/CD**: 新增 GitHub Actions CI workflow (`.github/workflows/ci.yml`)
@@ -22,9 +30,59 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - 响应包含 note 说明
 - **Email 告警渠道**: 支持 none/starttls/tls，password 优先 config 否则 env PODFLOW_SMTP_PASSWORD
 
-#### 本轮遗留事项改进 (工作区待提交)
+#### 本轮改进 (工作区待提交)
 
-**A. 高级规则 API 开放**
+**A. AlertRuleEngine 接入主链路**
+- 告警经规则引擎评估后按 `rule.channels` 定向推送 (`push_channels_with_retry`)
+- **稳定 dedup_key**: `{rule_id}-{scope_key}` 使抑制窗口真正生效（原 `task_id` 每请求新 UUID 抑制永不生效）
+- 空 scope（pod_uid/cgroup_id 全 None）回退 task_id 且不抑制
+- 规则配置支持 `alert.rules` 内联或 `alert.rules_file` 外部 YAML
+- **serde breaking**: `AlertSeverity` 必须小写、`ThresholdOperator` 必须 snake_case
+- `AlertRule.channels` 省略默认 `["webhook"]`，空 channels 警告并回退群发
+- 未配置规则 → 保持 legacy 群发（向后兼容）
+- 配置规则无匹配 → 不推送
+- 规则解析失败 → fail-closed 空引擎（不群发），SIGHUP 可恢复
+- SIGHUP 热更规则（含 `configured` 标志）
+- 全渠道推送失败释放抑制窗口
+- 周期清理 `active_alerts`（300s/3600s）
+- 引擎路径支持无结论的纯证据阈值规则（`MetricThreshold`），legacy 路径保留空结论门控
+- AI 增强复评共享同一引擎（窗口内被抑制避免双发）
+
+**B. 特权分离接线**
+- 新 feature `collector-client`（tonic/prost/tokio-stream/hyper-util，默认构建不链接）
+- 四类 bpftrace collector 拆 raw+parse（进程内行为不变）
+- `CollectorRuntime` 三模式 `in_process`/`daemon`/`auto`（`config.collector`，默认 `in_process`；`auto` 回退需 `fallback=in_process` 且 `allow_dev_mode`）
+- client Unix socket gRPC（`connect_with_connector`，`connect_timeout` 5s，每 RPC 超时）
+- `TriggerState`/`ConditionTrigger` 8 调用点接线，cgroup 留进程内
+- `PermissionConfig`/`permission.rs` 死配置删除，`/health` 改 `collector_mode`
+- mock gRPC 往返测试（`tests/collector_runtime_test.rs`，feature 门控，进 CI）
+
+**C. daemon 安全加固**
+- **UID 连接层校验**（`AuthenticatedStream`/`SO_PEERCRED`，fail-closed，`--allowed-uids` 空→启动报错）
+- **脚本白名单** `canonicalize`+`scripts-dir` 包含+等值比较（修复双向 `ends_with` 后缀绕过漏洞，`--scripts-dir` 默认 `/usr/share/podflow/bpftrace`，与 RPM 一致）
+- `--allow-any-script` 显式开关（删除 debug 自动放行）
+- symlink 外指拒绝
+- PID 过滤 `-p`（多 PID proto `scope_pids`）
+- 时长按配置窗口（原硬编码 5s）
+- 可取消采集（`AbortHandle`+drop guard）
+- `kill_on_drop` 防孤儿 root bpftrace
+- stderr 有界读取+退出码检查（非零→error 状态，修复运行期失败被报 success）
+- `DAEMON_ERROR`/`DAEMON_CANCELLED`/`BPFTRACE_NO_OUTPUT` → 证据 `failed`（不再掩盖为 partial/success）
+- socket `--socket-group` chown（仅新建目录设权限，不破坏 `/tmp` sticky）
+- clap CLI（`--socket`/`--allowed-uids`/`--socket-group`/`--scripts-dir`，位置参数兼容）
+- systemd ExecStart 对齐
+- RPM `%build` 加 `collector-client` feature、collector 子包 Requires podflow
+
+**D. 小项**
+- `nri_v3` shutdown（`&self`）顺序 flush→快照→abort
+- main 优雅停机（SIGTERM/ctrl_c+`with_graceful_shutdown`）
+- `BackpressureStats` 真实写入+监控刷新
+- `RuleManagerStatus.persist_path` 不再经 API 泄漏
+- output_dir 统一读 config（默认 `/var/log/podflow`，原 trigger 硬编码 `/tmp/podflow`）
+- `ai.queue_capacity` 配置化（默认 1000）
+- base64 直接依赖升 =0.23.1（与 lettre 合并，reqwest 传递 0.21 仍在）
+
+**A1. 高级规则 API 开放**
 - POST /v1/rules/correlation|statistical|trend 从 501 改为真实创建 (HTTP 201; 参数错误 400; 冲突 409)
 - DynamicRuleDef 新增 rule_kind (threshold/correlation/statistical/trend) + 嵌套 params，serde 向后兼容旧阈值 YAML
 - legacy operator 编码迁移 ("STATISTICAL:x"/"TREND:dir" 自动转 kind+deprecation warn，"CORRELATION" 返回 LegacyOperatorEncoding 错误提示改用 rule_kind)
@@ -124,15 +182,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Known Issues
 
-1. **Kafka/SMS 通道延后实现**: Kafka/SMS 通道返回 UNSUPPORTED_CHANNEL，仅 webhook/dingtalk/wechat/email 已实现
-2. **AlertRuleEngine 未接主链路**: 告警引擎已实现但未接入 trigger/condition 主路径(仅通过测试验证)
-3. **特权分离未接主链路**: collector daemon 未接主链路，主服务直接 sudo bpftrace
-4. **无 scope 证据共用单桶**: 未指定 scope 的诊断请求所有证据共用单一统计桶，可能相互干扰 (规范行为)
-5. **dedup_key 去重范围**: X-Dedup-Key 仅在同一诊断重试周期内去重，跨诊断 ID 不去重；增强版复用 dedup_key 依赖平台 upsert 语义
-6. **shutdown 快照顺序**: 服务关闭时并发写入可能导致快照文件顺序不确定
-7. **BackpressureStats 无写入点**: 统计指标存在但无实际写入代码
-8. **base64 双版本**: 代码中同时存在 base64 0.21 和 0.22 版本依赖
-9. **status_report 暴露 persist_path**: 规则状态 API 暴露文件系统路径，存在信息泄露风险
+1. **Kafka/SMS 通道延后实现**: Kafka/SMS 通道返回 UNSUPPORTED_CHANNEL
+2. **daemon 无自动重连**: collector daemon 连接断开后需手动重启服务
+3. **scripts-dir 须 root 属主**: TOCTOU 缓解需确保脚本目录由 root 拥有
+4. **k8s DaemonSet 未做特权分离**: 容器环境部署未实现用户态特权分离
+5. **真实 daemon e2e 需 root**: 非 root 环境只能测进程内模式
+6. **MetricThreshold.duration_secs 未实现**: 阈值规则的时间窗口参数尚未支持
+7. **AlertNotification 类型未使用**: 告警通知类型字段已定义但未在推送时填充
 
 ## [0.1.0] - 2024-01-XX (Initial Release)
 
