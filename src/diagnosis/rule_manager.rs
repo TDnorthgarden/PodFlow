@@ -3,12 +3,11 @@
 //! 提供诊断规则的动态加载、更新、删除功能。
 //! 通过共享 RuleManager 将规则实时同步到底层 RuleEngine，
 //! 触发器与条件采集到的证据会按动态规则即时评估。
-//!
-//! 注意：`rebuild_engine` 会整体替换引擎实例，这会同时重置引擎内
-//! 各规则（统计、趋势、关联等）持有的历史状态。这是已知行为，
-//! 本批修改不解决。
 
+use crate::diagnosis::correlation_rule::{CorrelationCondition, CorrelationRule};
 use crate::diagnosis::engine::{RuleEngine, ThresholdOperator, ThresholdRule};
+use crate::diagnosis::statistical_rule::{AnomalyType, StatisticalRule};
+use crate::diagnosis::trend_rule::{TrendDirection, TrendRule, TrendRuleConfig, TrendType};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::Path;
@@ -17,8 +16,93 @@ use std::time::SystemTime;
 use tokio::sync::RwLock;
 use tracing::{info, warn};
 
+/// 规则类型
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum RuleKind {
+    /// 阈值规则
+    #[default]
+    Threshold,
+    /// 关联规则
+    Correlation,
+    /// 统计异常规则
+    Statistical,
+    /// 趋势规则
+    Trend,
+}
+
+/// 统计规则参数
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct StatisticalRuleParams {
+    pub anomaly_type: AnomalyType,
+    #[serde(default = "default_window_secs")]
+    pub window_secs: u64,
+}
+
+impl Default for StatisticalRuleParams {
+    fn default() -> Self {
+        Self {
+            anomaly_type: AnomalyType::SuddenSpike,
+            window_secs: 60,
+        }
+    }
+}
+
+fn default_window_secs() -> u64 {
+    60
+}
+
+/// 关联规则参数
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct CorrelationRuleParams {
+    pub conditions: CorrelationCondition,
+    #[serde(default)]
+    pub related_types: Vec<String>,
+    #[serde(default = "default_time_window_ms")]
+    pub time_window_ms: i64,
+}
+
+impl Default for CorrelationRuleParams {
+    fn default() -> Self {
+        Self {
+            conditions: CorrelationCondition::All { conditions: vec![] },
+            related_types: vec![],
+            time_window_ms: 60000,
+        }
+    }
+}
+
+fn default_time_window_ms() -> i64 {
+    60000
+}
+
+/// 趋势规则参数
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct TrendRuleParams {
+    pub direction: TrendDirection,
+    pub trend_type: TrendType,
+    pub min_slope: f64,
+    pub forecast_window_secs: u64,
+    pub forecast_threshold: f64,
+    pub window_size: usize,
+}
+
+impl Default for TrendRuleParams {
+    fn default() -> Self {
+        Self {
+            direction: TrendDirection::Increasing,
+            trend_type: TrendType::SustainedGrowth,
+            min_slope: 1.0,
+            forecast_window_secs: 300,
+            forecast_threshold: 100.0,
+            window_size: 10,
+        }
+    }
+}
+
 /// 动态规则定义（用于序列化/反序列化）
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
+#[serde(default)]
 pub struct DynamicRuleDef {
     /// 规则ID（唯一标识）
     pub rule_id: String,
@@ -42,6 +126,18 @@ pub struct DynamicRuleDef {
     /// 是否启用
     #[serde(default = "default_true")]
     pub enabled: bool,
+    /// 规则类型
+    #[serde(default)]
+    pub rule_kind: RuleKind,
+    /// 统计规则参数
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub statistical_params: Option<StatisticalRuleParams>,
+    /// 关联规则参数
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub correlation_params: Option<CorrelationRuleParams>,
+    /// 趋势规则参数
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trend_params: Option<TrendRuleParams>,
     /// 创建时间
     #[serde(skip)]
     pub created_at: Option<SystemTime>,
@@ -50,41 +146,308 @@ pub struct DynamicRuleDef {
     pub updated_at: Option<SystemTime>,
 }
 
+impl Default for DynamicRuleDef {
+    fn default() -> Self {
+        Self {
+            rule_id: String::new(),
+            name: String::new(),
+            evidence_type: String::new(),
+            metric_name: String::new(),
+            threshold: 0.0,
+            operator: ">".to_string(),
+            conclusion_title: String::new(),
+            severity: 5,
+            description: String::new(),
+            enabled: true,
+            rule_kind: RuleKind::Threshold,
+            statistical_params: None,
+            correlation_params: None,
+            trend_params: None,
+            created_at: None,
+            updated_at: None,
+        }
+    }
+}
+
 fn default_true() -> bool {
     true
 }
 
-/// 校验操作符字符串是否受支持（仅阈值比较操作符）。
-fn validate_operator(operator: &str) -> Result<(), RuleManagerError> {
+impl DynamicRuleDef {
+    /// 比较两个规则在业务语义上是否相等（忽略创建/更新时间戳)。
+    pub fn semantically_equal(&self, other: &DynamicRuleDef) -> bool {
+        self.rule_id == other.rule_id
+            && self.name == other.name
+            && self.evidence_type == other.evidence_type
+            && self.metric_name == other.metric_name
+            && self.threshold == other.threshold
+            && self.operator == other.operator
+            && self.conclusion_title == other.conclusion_title
+            && self.severity == other.severity
+            && self.description == other.description
+            && self.enabled == other.enabled
+            && self.rule_kind == other.rule_kind
+            && self.statistical_params == other.statistical_params
+            && self.correlation_params == other.correlation_params
+            && self.trend_params == other.trend_params
+    }
+
+    /// 将动态规则定义转换为内部 Box<dyn Rule>。
+    fn into_boxed_rule(self) -> Result<Box<dyn crate::diagnosis::engine::Rule>, RuleManagerError> {
+        match self.rule_kind {
+            RuleKind::Threshold => {
+                let operator = parse_threshold_operator(&self.operator)?;
+                Ok(Box::new(ThresholdRule::new(
+                    &self.rule_id,
+                    &self.evidence_type,
+                    &self.metric_name,
+                    self.threshold,
+                    operator,
+                    &self.conclusion_title,
+                    self.severity,
+                )))
+            }
+            RuleKind::Statistical => {
+                let params = self.statistical_params.ok_or_else(|| {
+                    RuleManagerError::MissingParams("statistical_params".to_string())
+                })?;
+                Ok(Box::new(StatisticalRule::new(
+                    &self.rule_id,
+                    &self.evidence_type,
+                    &self.metric_name,
+                    params.anomaly_type,
+                    params.window_secs,
+                    self.threshold,
+                    &self.conclusion_title,
+                    self.severity,
+                )))
+            }
+            RuleKind::Trend => {
+                let params = self
+                    .trend_params
+                    .ok_or_else(|| RuleManagerError::MissingParams("trend_params".to_string()))?;
+                let config = TrendRuleConfig {
+                    direction: params.direction,
+                    trend_type: params.trend_type,
+                    min_slope: params.min_slope,
+                    forecast_window_secs: params.forecast_window_secs,
+                    forecast_threshold: params.forecast_threshold,
+                    window_size: params.window_size,
+                };
+                Ok(Box::new(TrendRule::new(
+                    &self.rule_id,
+                    &self.evidence_type,
+                    &self.metric_name,
+                    config,
+                    &self.conclusion_title,
+                    self.severity,
+                )))
+            }
+            RuleKind::Correlation => {
+                let params = self.correlation_params.ok_or_else(|| {
+                    RuleManagerError::MissingParams("correlation_params".to_string())
+                })?;
+                let related: Vec<&str> = params.related_types.iter().map(|s| s.as_str()).collect();
+                let rule = CorrelationRule::new(
+                    &self.rule_id,
+                    &self.evidence_type,
+                    params.conditions,
+                    &self.conclusion_title,
+                    self.severity,
+                )
+                .with_related_types(related)
+                .with_time_window(params.time_window_ms);
+                Ok(Box::new(rule))
+            }
+        }
+    }
+}
+
+/// 解析阈值操作符字符串。
+fn parse_threshold_operator(operator: &str) -> Result<ThresholdOperator, RuleManagerError> {
     match operator {
-        ">" | "<" | ">=" | "<=" => Ok(()),
+        ">" => Ok(ThresholdOperator::GreaterThan),
+        "<" => Ok(ThresholdOperator::LessThan),
+        ">=" => Ok(ThresholdOperator::GreaterThanOrEqual),
+        "<=" => Ok(ThresholdOperator::LessThanOrEqual),
         _ => Err(RuleManagerError::UnsupportedOperator(operator.to_string())),
     }
 }
 
-impl DynamicRuleDef {
-    /// 将动态规则定义转换为内部 ThresholdRule。
-    /// 调用方需先通过 `validate_operator` 校验操作符，
-    /// 本转换保留为内部便捷方法，不再次校验。
-    fn into_threshold_rule(self) -> ThresholdRule {
-        let operator = match self.operator.as_str() {
-            ">" => ThresholdOperator::GreaterThan,
-            "<" => ThresholdOperator::LessThan,
-            ">=" => ThresholdOperator::GreaterThanOrEqual,
-            "<=" => ThresholdOperator::LessThanOrEqual,
-            // 已在校验阶段过滤，此处不应出现
-            _ => ThresholdOperator::GreaterThan,
-        };
+/// 校验操作符字符串是否受支持（仅阈值比较操作符）。
+fn validate_operator(operator: &str) -> Result<(), RuleManagerError> {
+    parse_threshold_operator(operator).map(|_| ())
+}
 
-        ThresholdRule::new(
-            &self.rule_id,
-            &self.evidence_type,
-            &self.metric_name,
-            self.threshold,
-            operator,
-            &self.conclusion_title,
-            self.severity,
-        )
+/// 迁移旧版操作符编码。
+///
+/// - STATISTICAL:{x} -> kind=Statistical + 默认窗口 + operator 改为 ">" + warn
+/// - TREND:{dir} -> kind=Trend + 默认 TrendRuleConfig（direction 解析） + operator 改为 ">" + warn
+/// - CORRELATION -> 返回 LegacyOperatorEncoding 错误
+fn migrate_legacy_operator(rule: DynamicRuleDef) -> Result<DynamicRuleDef, RuleManagerError> {
+    if rule.operator.starts_with("STATISTICAL:") {
+        let anomaly = rule.operator.strip_prefix("STATISTICAL:").unwrap_or("");
+        let anomaly_type = parse_anomaly_type(anomaly);
+        let mut migrated = rule;
+        migrated.rule_kind = RuleKind::Statistical;
+        migrated.operator = ">".to_string();
+        migrated.statistical_params = Some(StatisticalRuleParams {
+            anomaly_type,
+            window_secs: 60,
+        });
+        warn!(
+            "Migrated legacy operator to Statistical rule: anomaly={:?}",
+            anomaly_type
+        );
+        return Ok(migrated);
+    }
+
+    if rule.operator.starts_with("TREND:") {
+        let dir = rule.operator.strip_prefix("TREND:").unwrap_or("");
+        let direction = parse_trend_direction(dir);
+        let mut migrated = rule;
+        migrated.rule_kind = RuleKind::Trend;
+        migrated.operator = ">".to_string();
+        migrated.trend_params = Some(TrendRuleParams {
+            direction,
+            ..Default::default()
+        });
+        warn!(
+            "Migrated legacy operator to Trend rule: direction={:?}",
+            direction
+        );
+        return Ok(migrated);
+    }
+
+    if rule.operator == "CORRELATION" {
+        return Err(RuleManagerError::LegacyOperatorEncoding(
+            "CORRELATION".to_string(),
+        ));
+    }
+
+    Ok(rule)
+}
+
+/// 尝试将字符串解析为异常类型；失败时返回默认值。
+fn parse_anomaly_type(s: &str) -> AnomalyType {
+    // 优先匹配变体名（忽略大小写）
+    let variants = [
+        ("SuddenSpike", AnomalyType::SuddenSpike),
+        ("SuddenDrop", AnomalyType::SuddenDrop),
+        ("VarianceIncrease", AnomalyType::VarianceIncrease),
+        ("DistributionShift", AnomalyType::DistributionShift),
+        ("OutlierDetection", AnomalyType::OutlierDetection),
+    ];
+    for (name, value) in variants {
+        if s.eq_ignore_ascii_case(name) {
+            return value;
+        }
+    }
+    // 别名映射
+    match s.to_ascii_lowercase().as_str() {
+        "spike" => AnomalyType::SuddenSpike,
+        "drop" => AnomalyType::SuddenDrop,
+        "variance" => AnomalyType::VarianceIncrease,
+        "stddev" | "sigma" => AnomalyType::OutlierDetection,
+        "shift" => AnomalyType::DistributionShift,
+        _ => AnomalyType::SuddenSpike,
+    }
+}
+
+/// 尝试将字符串解析为趋势方向；失败时返回默认值。
+fn parse_trend_direction(s: &str) -> TrendDirection {
+    match s.to_ascii_lowercase().as_str() {
+        "increasing" => TrendDirection::Increasing,
+        "decreasing" => TrendDirection::Decreasing,
+        "stable" => TrendDirection::Stable,
+        "fluctuating" => TrendDirection::Fluctuating,
+        _ => TrendDirection::Increasing,
+    }
+}
+
+/// 递归校验关联条件是否合法。
+fn validate_correlation_condition(
+    condition: &CorrelationCondition,
+) -> Result<(), RuleManagerError> {
+    match condition {
+        CorrelationCondition::All { conditions } | CorrelationCondition::Any { conditions } => {
+            if conditions.is_empty() {
+                return Err(RuleManagerError::ValidationError(
+                    "correlation composite conditions cannot be empty".to_string(),
+                ));
+            }
+            for c in conditions {
+                validate_correlation_condition(c)?;
+            }
+        }
+        CorrelationCondition::MetricThreshold { metric_name, .. } => {
+            if metric_name.is_empty() {
+                return Err(RuleManagerError::ValidationError(
+                    "correlation metric_name cannot be empty".to_string(),
+                ));
+            }
+        }
+        CorrelationCondition::Ratio {
+            numerator,
+            denominator,
+            ..
+        } => {
+            if numerator.is_empty() || denominator.is_empty() {
+                return Err(RuleManagerError::ValidationError(
+                    "correlation ratio numerator/denominator cannot be empty".to_string(),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// 校验动态规则定义是否合法。
+fn validate_dynamic_rule(rule: &DynamicRuleDef) -> Result<(), RuleManagerError> {
+    match rule.rule_kind {
+        RuleKind::Threshold => validate_operator(&rule.operator),
+        RuleKind::Statistical => {
+            let params = rule
+                .statistical_params
+                .as_ref()
+                .ok_or_else(|| RuleManagerError::MissingParams("statistical_params".to_string()))?;
+            if params.window_secs == 0 {
+                return Err(RuleManagerError::ValidationError(
+                    "statistical window_secs must be > 0".to_string(),
+                ));
+            }
+            Ok(())
+        }
+        RuleKind::Trend => {
+            let params = rule
+                .trend_params
+                .as_ref()
+                .ok_or_else(|| RuleManagerError::MissingParams("trend_params".to_string()))?;
+            if params.window_size == 0 {
+                return Err(RuleManagerError::ValidationError(
+                    "trend window_size must be > 0".to_string(),
+                ));
+            }
+            if params.min_slope <= 0.0 {
+                return Err(RuleManagerError::ValidationError(
+                    "trend min_slope must be > 0".to_string(),
+                ));
+            }
+            Ok(())
+        }
+        RuleKind::Correlation => {
+            let params = rule
+                .correlation_params
+                .as_ref()
+                .ok_or_else(|| RuleManagerError::MissingParams("correlation_params".to_string()))?;
+            validate_correlation_condition(&params.conditions)?;
+            if params.time_window_ms <= 0 {
+                return Err(RuleManagerError::ValidationError(
+                    "correlation time_window_ms must be > 0".to_string(),
+                ));
+            }
+            Ok(())
+        }
     }
 }
 
@@ -106,6 +469,10 @@ impl From<&ThresholdRule> for DynamicRuleDef {
             severity: rule.severity,
             description: String::new(),
             enabled: true,
+            rule_kind: RuleKind::Threshold,
+            statistical_params: None,
+            correlation_params: None,
+            trend_params: None,
             created_at: Some(SystemTime::now()),
             updated_at: Some(SystemTime::now()),
         }
@@ -155,13 +522,12 @@ impl RuleManager {
 
     /// 添加新规则。
     ///
-    /// 统一走“写 map -> 重建引擎”路径，不再直接调用 engine.add_rule，
-    /// 从而消除 add 与并发 rebuild 交错导致的重复规则竞态。
+    /// 校验通过后原子写入 map；若规则启用则增量添加到引擎。
     pub async fn add_rule(&self, rule: DynamicRuleDef) -> Result<(), RuleManagerError> {
-        let rule_id = rule.rule_id.clone();
+        let mut rule = migrate_legacy_operator(rule)?;
+        validate_dynamic_rule(&rule)?;
 
-        // 严格校验阈值操作符
-        validate_operator(&rule.operator)?;
+        let rule_id = rule.rule_id.clone();
 
         // 拒绝与内置规则同名的动态规则
         {
@@ -172,24 +538,45 @@ impl RuleManager {
         }
 
         // 准备带时间戳的规则
-        let mut rule_with_time = rule;
         let now = SystemTime::now();
-        rule_with_time.created_at = Some(now);
-        rule_with_time.updated_at = Some(now);
+        rule.created_at = Some(now);
+        rule.updated_at = Some(now);
 
         // 检查规则是否已存在并原子插入（读检查与 insert 在同一个 write guard 内完成）
         {
             let mut rules = self.rules.write().await;
             if rules.contains_key(&rule_id) {
-                return Err(RuleManagerError::RuleAlreadyExists(rule_id));
+                return Err(RuleManagerError::RuleAlreadyExists(rule_id.clone()));
             }
-            rules.insert(rule_id.clone(), rule_with_time);
+            rules.insert(rule_id.clone(), rule.clone());
+        }
+
+        // 若启用则增量添加到引擎；在 engine.write 内二次校验规则仍存在且启用，
+        // 避免并发删除/禁用导致引擎残留孤儿规则。
+        if rule.enabled {
+            let rule_id_for_engine = rule_id.clone();
+            let mut engine = self.engine.write().await;
+            {
+                let rules = self.rules.read().await;
+                if !rules.get(&rule_id_for_engine).is_some_and(|r| r.enabled) {
+                    tracing::warn!(
+                        "Rule {} was disabled or removed before engine insertion, skipping",
+                        rule_id_for_engine
+                    );
+                    return Ok(());
+                }
+            }
+            // 同时再次确认没有与内置规则冲突（防御性检查）
+            if engine.contains_rule(&rule_id_for_engine) {
+                return Err(RuleManagerError::BuiltinRuleConflict(rule_id_for_engine));
+            }
+            let boxed = rule.into_boxed_rule()?;
+            engine.add_rule(boxed);
         }
 
         info!("Rule added: {}", rule_id);
 
-        // 统一重建引擎并持久化
-        self.rebuild_engine().await?;
+        // 持久化
         self.persist_rules().await;
 
         Ok(())
@@ -201,48 +588,112 @@ impl RuleManager {
         rule_id: &str,
         updates: RuleUpdates,
     ) -> Result<(), RuleManagerError> {
+        // 不可变字段检查：仅当提供的新值与原值不同时才拒绝
+        {
+            let rules = self.rules.read().await;
+            let existing = rules
+                .get(rule_id)
+                .ok_or_else(|| RuleManagerError::RuleNotFound(rule_id.to_string()))?;
+
+            if let Some(rule_kind) = updates.rule_kind {
+                if rule_kind != existing.rule_kind {
+                    return Err(RuleManagerError::ImmutableFieldChanged);
+                }
+            }
+            if let Some(ref evidence_type) = updates.evidence_type {
+                if evidence_type != &existing.evidence_type {
+                    return Err(RuleManagerError::ImmutableFieldChanged);
+                }
+            }
+            if let Some(ref metric_name) = updates.metric_name {
+                if metric_name != &existing.metric_name {
+                    return Err(RuleManagerError::ImmutableFieldChanged);
+                }
+            }
+        }
+
         // 如果更新包含操作符，先校验
         if let Some(ref operator) = updates.operator {
             validate_operator(operator)?;
         }
 
-        // 获取并更新规则
+        // 仅阈值规则允许更新操作符
+        if updates.operator.is_some() {
+            let rules = self.rules.read().await;
+            if let Some(existing) = rules.get(rule_id) {
+                if existing.rule_kind != RuleKind::Threshold {
+                    return Err(RuleManagerError::ValidationError(
+                        "operator can only be updated for threshold rules".to_string(),
+                    ));
+                }
+            }
+        }
+
+        // 获取并更新规则：先在候选副本上应用更新并校验，通过后再写入 map
         {
             let mut rules = self.rules.write().await;
-            let rule = rules
-                .get_mut(rule_id)
-                .ok_or_else(|| RuleManagerError::RuleNotFound(rule_id.to_string()))?;
+            let mut candidate = rules
+                .get(rule_id)
+                .ok_or_else(|| RuleManagerError::RuleNotFound(rule_id.to_string()))?
+                .clone();
 
             // 应用更新
             if let Some(name) = updates.name {
-                rule.name = name;
+                candidate.name = name;
             }
             if let Some(threshold) = updates.threshold {
-                rule.threshold = threshold;
+                candidate.threshold = threshold;
             }
             if let Some(operator) = updates.operator {
-                rule.operator = operator;
+                candidate.operator = operator;
             }
             if let Some(conclusion_title) = updates.conclusion_title {
-                rule.conclusion_title = conclusion_title;
+                candidate.conclusion_title = conclusion_title;
             }
             if let Some(severity) = updates.severity {
-                rule.severity = severity;
+                candidate.severity = severity;
             }
             if let Some(description) = updates.description {
-                rule.description = description;
+                candidate.description = description;
             }
             if let Some(enabled) = updates.enabled {
-                rule.enabled = enabled;
+                candidate.enabled = enabled;
+            }
+            if let Some(params) = updates.statistical_params {
+                candidate.statistical_params = Some(params);
+            }
+            if let Some(params) = updates.correlation_params {
+                candidate.correlation_params = Some(params);
+            }
+            if let Some(params) = updates.trend_params {
+                candidate.trend_params = Some(params);
             }
 
-            rule.updated_at = Some(SystemTime::now());
+            candidate.updated_at = Some(SystemTime::now());
+
+            // 对更新后的候选规则做参数校验，失败不会污染 map
+            validate_dynamic_rule(&candidate)?;
+
+            rules.insert(rule_id.to_string(), candidate);
         }
 
         info!("Rule updated: {}", rule_id);
 
-        // 重新构建引擎（简化处理：重新加载所有启用的规则）
-        self.rebuild_engine().await?;
+        // 对该规则做 remove -> add，仅重置该规则的历史
+        // engine.write 内复查 map 中该规则仍存在且启用，避免并发删除留下孤儿规则
+        {
+            let mut engine = self.engine.write().await;
+            let rules = self.rules.read().await;
+            if let Some(rule) = rules.get(rule_id) {
+                if rule.enabled {
+                    let boxed = rule.clone().into_boxed_rule()?;
+                    engine.remove_rule(rule_id);
+                    engine.add_rule(boxed);
+                } else {
+                    engine.remove_rule(rule_id);
+                }
+            }
+        }
 
         // 尝试持久化
         self.persist_rules().await;
@@ -260,10 +711,13 @@ impl RuleManager {
             }
         }
 
-        info!("Rule removed: {}", rule_id);
+        // 从引擎中删除
+        {
+            let mut engine = self.engine.write().await;
+            engine.remove_rule(rule_id);
+        }
 
-        // 重新构建引擎
-        self.rebuild_engine().await?;
+        info!("Rule removed: {}", rule_id);
 
         // 尝试持久化
         self.persist_rules().await;
@@ -301,16 +755,8 @@ impl RuleManager {
             rules.clear();
         }
 
-        // 创建新的引擎并加载默认规则
-        {
-            let mut engine = self.engine.write().await;
-            *engine = RuleEngine::new();
-        }
-
-        {
-            let mut loaded = self.default_rules_loaded.write().await;
-            *loaded = true;
-        }
+        // 强制重建引擎：恢复基线默认规则并叠加当前的空动态规则 map
+        self.set_default_rules_enabled(true, true).await;
 
         info!("Default rules reloaded");
 
@@ -321,9 +767,6 @@ impl RuleManager {
     }
 
     /// 清空所有规则
-    ///
-    /// 注意：清空后 default_rules_loaded=false，但持久化文件不会被删除，
-    /// 重启后默认规则会重新加载。这是已知限制。
     pub async fn clear_all(&self) -> Result<(), RuleManagerError> {
         {
             let mut rules = self.rules.write().await;
@@ -351,7 +794,11 @@ impl RuleManager {
     /// 导出规则到 YAML
     pub async fn export_yaml(&self) -> Result<String, RuleManagerError> {
         let rules = self.list_rules().await;
-        let rules_def = RulesFileDef { rules };
+        let default_rules_loaded = *self.default_rules_loaded.read().await;
+        let rules_def = RulesFileDef {
+            default_rules_loaded,
+            rules,
+        };
 
         serde_yaml::to_string(&rules_def)
             .map_err(|e| RuleManagerError::SerializeError(e.to_string()))
@@ -359,8 +806,7 @@ impl RuleManager {
 
     /// 从 YAML 导入规则。
     ///
-    /// 所有规则先批量校验，合法规则一次性写入 map，然后只执行一次
-    /// rebuild_engine 和一次 persist_rules，避免 O(N²) 的重复重建/持久化。
+    /// 先根据文件中的 default_rules_loaded 设置标志，再增量同步引擎。
     pub async fn import_yaml(&self, yaml: &str) -> Result<ImportResult, RuleManagerError> {
         let def: RulesFileDef = serde_yaml::from_str(yaml)
             .map_err(|e| RuleManagerError::DeserializeError(e.to_string()))?;
@@ -372,12 +818,25 @@ impl RuleManager {
         // 先读取一次当前规则，用于后续字段变化检测
         let existing_rules = { self.rules.read().await.clone() };
 
-        // 预校验：操作符、内置规则冲突、不可变字段变化
+        // 设置默认规则加载标志
+        self.set_default_rules_enabled(def.default_rules_loaded, false)
+            .await;
+
+        // 预校验并收集接受的规则
         let mut accepted_rules = Vec::new();
         for mut rule in def.rules {
             let rule_id = rule.rule_id.clone();
 
-            if let Err(e) = validate_operator(&rule.operator) {
+            // 迁移旧版操作符
+            rule = match migrate_legacy_operator(rule) {
+                Ok(r) => r,
+                Err(e) => {
+                    errors.push(format!("{}: {:?}", rule_id, e));
+                    continue;
+                }
+            };
+
+            if let Err(e) = validate_dynamic_rule(&rule) {
                 errors.push(format!("{}: {:?}", rule_id, e));
                 continue;
             }
@@ -415,8 +874,7 @@ impl RuleManager {
             accepted_rules.push(rule);
         }
 
-        // 若存在错误，仍继续应用已接受的规则（保持与原有行为一致），
-        // 但一次 rebuild/persist 即可。
+        // 原子批量写入 map
         {
             let mut rules = self.rules.write().await;
             for rule in accepted_rules {
@@ -424,7 +882,8 @@ impl RuleManager {
             }
         }
 
-        self.rebuild_engine().await?;
+        // 增量同步引擎
+        self.sync_engine(existing_rules).await;
         self.persist_rules().await;
 
         info!(
@@ -442,8 +901,6 @@ impl RuleManager {
     }
 
     /// 从文件加载规则并加载到引擎。
-    ///
-    /// 全部校验通过后原子批量写入 map，然后统一重建引擎。
     pub async fn load_from_file(&self, path: &str) -> Result<(), RuleManagerError> {
         let yaml = tokio::fs::read_to_string(path)
             .await
@@ -452,10 +909,20 @@ impl RuleManager {
         let def: RulesFileDef = serde_yaml::from_str(&yaml)
             .map_err(|e| RuleManagerError::DeserializeError(e.to_string()))?;
 
-        // 预校验所有规则：操作符与内置冲突
+        // 设置默认规则加载标志
+        self.set_default_rules_enabled(def.default_rules_loaded, false)
+            .await;
+
+        let existing_rules = { self.rules.read().await.clone() };
+
+        // 预校验所有规则
         let mut validated = Vec::with_capacity(def.rules.len());
         for rule in def.rules {
-            validate_operator(&rule.operator)?;
+            let rule = match migrate_legacy_operator(rule) {
+                Ok(r) => r,
+                Err(e) => return Err(e),
+            };
+            validate_dynamic_rule(&rule)?;
             {
                 let engine = self.engine.read().await;
                 if engine.contains_rule(&rule.rule_id) {
@@ -476,8 +943,8 @@ impl RuleManager {
             }
         }
 
-        // 统一重建引擎
-        self.rebuild_engine().await?;
+        // 增量同步引擎
+        self.sync_engine(existing_rules).await;
 
         info!("Rules loaded from file: {}", path);
         Ok(())
@@ -517,8 +984,6 @@ impl RuleManager {
     }
 
     /// 持久化规则（内部方法）。
-    ///
-    /// 使用“写临时文件 + rename”实现原子替换，降低崩溃时文件损坏概率。
     async fn persist_rules(&self) {
         let path_opt = self.persist_path.read().await.clone();
 
@@ -531,13 +996,16 @@ impl RuleManager {
                     // 确保目标目录存在
                     if let Some(parent) = path_obj.parent() {
                         if let Err(e) = tokio::fs::create_dir_all(parent).await {
-                            warn!("Failed to create parent dir for rules persistence: {}", e);
+                            tracing::error!(
+                                "Failed to create parent dir for rules persistence: {}",
+                                e
+                            );
                             return;
                         }
                     }
 
                     if let Err(e) = tokio::fs::write(&tmp_path, yaml).await {
-                        warn!(
+                        tracing::error!(
                             "Failed to write rules temp file {}: {}",
                             tmp_path.display(),
                             e
@@ -546,49 +1014,88 @@ impl RuleManager {
                     }
 
                     if let Err(e) = tokio::fs::rename(&tmp_path, &path).await {
-                        warn!("Failed to rename rules temp file to {}: {}", path, e);
+                        tracing::error!("Failed to rename rules temp file to {}: {}", path, e);
                     } else {
                         info!("Rules persisted to {}", path);
                     }
                 }
                 Err(e) => {
-                    warn!("Failed to export rules for persistence: {:?}", e);
+                    tracing::error!("Failed to export rules for persistence: {:?}", e);
                 }
             }
         }
     }
 
-    /// 重新构建引擎（内部方法）。
-    ///
-    /// 注意：该方法会整体替换引擎实例，从而重置统计/趋势/关联规则的
-    /// 历史状态。这是当前设计的已知行为。
-    async fn rebuild_engine(&self) -> Result<(), RuleManagerError> {
-        let default_loaded = *self.default_rules_loaded.read().await;
+    /// 设置默认规则加载标志。仅在标志变化时重建基础引擎并重新叠加动态规则。
+    async fn set_default_rules_enabled(&self, want: bool, force: bool) {
+        let current = *self.default_rules_loaded.read().await;
+        if !force && current == want {
+            return;
+        }
 
-        // 根据是否保留默认规则创建引擎
-        let mut new_engine = if default_loaded {
-            RuleEngine::new()
-        } else {
-            RuleEngine::new_empty()
-        };
+        *self.default_rules_loaded.write().await = want;
 
-        // 收集所有启用的动态规则
+        // 在 engine.write 的同一临界区内读取最新规则 map，
+        // 避免重建引擎时与动态规则 map 发生竞态。
+        let mut engine = self.engine.write().await;
         let enabled_rules: Vec<DynamicRuleDef> = {
             let rules = self.rules.read().await;
             rules.values().filter(|r| r.enabled).cloned().collect()
         };
 
-        // 添加动态规则到新引擎
+        *engine = if want {
+            RuleEngine::new()
+        } else {
+            RuleEngine::new_empty()
+        };
+
         for rule in enabled_rules {
-            let threshold_rule = rule.into_threshold_rule();
-            new_engine.add_rule(Box::new(threshold_rule));
+            if let Ok(boxed) = rule.into_boxed_rule() {
+                engine.add_rule(boxed);
+            }
+        }
+    }
+
+    /// 增量同步引擎与规则 map。
+    ///
+    /// 根据 old_map 与当前 map 的差异：
+    /// - 旧 enabled 新不存在/disabled -> remove
+    /// - 新增或语义变化 -> remove + add
+    /// - 语义未变 -> 保留实例
+    async fn sync_engine(&self, old_map: HashMap<String, DynamicRuleDef>) {
+        // 在 engine.write 内读取最新规则 map，保持 engine→rules 的锁顺序，
+        // 避免与 add_rule 等路径产生死锁。
+        let mut engine = self.engine.write().await;
+        let current_rules = { self.rules.read().await.clone() };
+
+        // 1. 移除已不存在或已禁用的规则
+        for (id, old_rule) in &old_map {
+            let should_remove = match current_rules.get(id) {
+                None => true,
+                Some(r) => !r.enabled,
+            };
+            if should_remove && old_rule.enabled {
+                engine.remove_rule(id);
+            }
         }
 
-        // 替换引擎
-        let mut engine = self.engine.write().await;
-        *engine = new_engine;
-
-        Ok(())
+        // 2. 添加新增、已启用或语义变化的规则
+        for (id, rule) in &current_rules {
+            if !rule.enabled {
+                continue;
+            }
+            let old_rule = old_map.get(id);
+            let need_add = match old_rule {
+                None => true,
+                Some(old) => !old.semantically_equal(rule),
+            };
+            if need_add {
+                engine.remove_rule(id);
+                if let Ok(boxed) = rule.clone().into_boxed_rule() {
+                    engine.add_rule(boxed);
+                }
+            }
+        }
     }
 }
 
@@ -619,6 +1126,12 @@ pub struct RuleUpdates {
     pub severity: Option<u8>,
     pub description: Option<String>,
     pub enabled: Option<bool>,
+    pub rule_kind: Option<RuleKind>,
+    pub statistical_params: Option<StatisticalRuleParams>,
+    pub correlation_params: Option<CorrelationRuleParams>,
+    pub trend_params: Option<TrendRuleParams>,
+    pub evidence_type: Option<String>,
+    pub metric_name: Option<String>,
 }
 
 impl RuleUpdates {}
@@ -626,6 +1139,8 @@ impl RuleUpdates {}
 /// 规则文件定义（用于 YAML 序列化）
 #[derive(Debug, Clone, Deserialize, Serialize)]
 struct RulesFileDef {
+    #[serde(default = "default_true")]
+    pub default_rules_loaded: bool,
     pub rules: Vec<DynamicRuleDef>,
 }
 
@@ -662,6 +1177,14 @@ pub enum RuleManagerError {
     UnsupportedOperator(String),
     /// 与内置规则同名冲突
     BuiltinRuleConflict(String),
+    /// 旧版操作符编码，无法可靠还原条件
+    LegacyOperatorEncoding(String),
+    /// 缺少参数
+    MissingParams(String),
+    /// 不可变字段被修改
+    ImmutableFieldChanged,
+    /// 规则参数校验失败
+    ValidationError(String),
 }
 
 impl std::fmt::Display for RuleManagerError {
@@ -674,6 +1197,14 @@ impl std::fmt::Display for RuleManagerError {
             Self::PersistenceError(msg) => write!(f, "Persistence error: {}", msg),
             Self::UnsupportedOperator(op) => write!(f, "Unsupported operator: {}", op),
             Self::BuiltinRuleConflict(id) => write!(f, "Rule conflicts with builtin rule: {}", id),
+            Self::LegacyOperatorEncoding(op) => write!(
+                f,
+                "Legacy operator encoding not supported: {}. Use rule_kind instead.",
+                op
+            ),
+            Self::MissingParams(field) => write!(f, "Missing params: {}", field),
+            Self::ImmutableFieldChanged => write!(f, "Immutable field cannot be changed"),
+            Self::ValidationError(msg) => write!(f, "Validation error: {}", msg),
         }
     }
 }
@@ -684,11 +1215,8 @@ impl std::error::Error for RuleManagerError {}
 mod tests {
     use super::*;
 
-    #[tokio::test]
-    async fn test_add_and_get_rule() {
-        let manager = RuleManager::new_empty();
-
-        let rule = DynamicRuleDef {
+    fn sample_threshold_rule() -> DynamicRuleDef {
+        DynamicRuleDef {
             rule_id: "test-rule".to_string(),
             name: "Test Rule".to_string(),
             evidence_type: "network".to_string(),
@@ -699,10 +1227,15 @@ mod tests {
             severity: 7,
             description: "Test description".to_string(),
             enabled: true,
-            created_at: None,
-            updated_at: None,
-        };
+            ..Default::default()
+        }
+    }
 
+    #[tokio::test]
+    async fn test_add_and_get_rule() {
+        let manager = RuleManager::new_empty();
+
+        let rule = sample_threshold_rule();
         manager.add_rule(rule.clone()).await.unwrap();
 
         let retrieved = manager.get_rule("test-rule").await;
@@ -714,21 +1247,7 @@ mod tests {
     async fn test_duplicate_rule_error() {
         let manager = RuleManager::new_empty();
 
-        let rule = DynamicRuleDef {
-            rule_id: "test-rule".to_string(),
-            name: "Test Rule".to_string(),
-            evidence_type: "network".to_string(),
-            metric_name: "latency_ms".to_string(),
-            threshold: 100.0,
-            operator: ">".to_string(),
-            conclusion_title: "High latency detected".to_string(),
-            severity: 7,
-            description: String::new(),
-            enabled: true,
-            created_at: None,
-            updated_at: None,
-        };
-
+        let rule = sample_threshold_rule();
         manager.add_rule(rule.clone()).await.unwrap();
         let result = manager.add_rule(rule).await;
 
@@ -746,20 +1265,7 @@ mod tests {
         for _ in 0..2 {
             let manager = Arc::clone(&manager);
             let handle = tokio::spawn(async move {
-                let rule = DynamicRuleDef {
-                    rule_id: "concurrent-rule".to_string(),
-                    name: "Concurrent Rule".to_string(),
-                    evidence_type: "network".to_string(),
-                    metric_name: "latency_ms".to_string(),
-                    threshold: 100.0,
-                    operator: ">".to_string(),
-                    conclusion_title: "High latency detected".to_string(),
-                    severity: 7,
-                    description: String::new(),
-                    enabled: true,
-                    created_at: None,
-                    updated_at: None,
-                };
+                let rule = sample_threshold_rule();
                 manager.add_rule(rule).await
             });
             handles.push(handle);
@@ -783,21 +1289,7 @@ mod tests {
     async fn test_update_rule() {
         let manager = RuleManager::new_empty();
 
-        let rule = DynamicRuleDef {
-            rule_id: "test-rule".to_string(),
-            name: "Test Rule".to_string(),
-            evidence_type: "network".to_string(),
-            metric_name: "latency_ms".to_string(),
-            threshold: 100.0,
-            operator: ">".to_string(),
-            conclusion_title: "High latency detected".to_string(),
-            severity: 7,
-            description: String::new(),
-            enabled: true,
-            created_at: None,
-            updated_at: None,
-        };
-
+        let rule = sample_threshold_rule();
         manager.add_rule(rule).await.unwrap();
 
         let updates = RuleUpdates {
@@ -815,21 +1307,7 @@ mod tests {
     async fn test_remove_rule() {
         let manager = RuleManager::new_empty();
 
-        let rule = DynamicRuleDef {
-            rule_id: "test-rule".to_string(),
-            name: "Test Rule".to_string(),
-            evidence_type: "network".to_string(),
-            metric_name: "latency_ms".to_string(),
-            threshold: 100.0,
-            operator: ">".to_string(),
-            conclusion_title: "High latency detected".to_string(),
-            severity: 7,
-            description: String::new(),
-            enabled: true,
-            created_at: None,
-            updated_at: None,
-        };
-
+        let rule = sample_threshold_rule();
         manager.add_rule(rule).await.unwrap();
         manager.remove_rule("test-rule").await.unwrap();
 
@@ -840,21 +1318,7 @@ mod tests {
     async fn test_yaml_export_import() {
         let manager = RuleManager::new_empty();
 
-        let rule = DynamicRuleDef {
-            rule_id: "test-rule".to_string(),
-            name: "Test Rule".to_string(),
-            evidence_type: "network".to_string(),
-            metric_name: "latency_ms".to_string(),
-            threshold: 100.0,
-            operator: ">".to_string(),
-            conclusion_title: "High latency detected".to_string(),
-            severity: 7,
-            description: "Test".to_string(),
-            enabled: true,
-            created_at: None,
-            updated_at: None,
-        };
-
+        let rule = sample_threshold_rule();
         manager.add_rule(rule).await.unwrap();
 
         let yaml = manager.export_yaml().await.unwrap();
@@ -869,13 +1333,7 @@ mod tests {
     async fn test_unsupported_operator_rejected() {
         let manager = RuleManager::new_empty();
 
-        let invalid_operators = vec![
-            "==",
-            "!=",
-            "CORRELATION",
-            "STATISTICAL:stddev",
-            "TREND:increasing",
-        ];
+        let invalid_operators = vec!["==", "!="];
         for op in invalid_operators {
             let rule = DynamicRuleDef {
                 rule_id: format!("rule-{}", op),
@@ -886,10 +1344,7 @@ mod tests {
                 operator: op.to_string(),
                 conclusion_title: "Test".to_string(),
                 severity: 7,
-                description: String::new(),
-                enabled: true,
-                created_at: None,
-                updated_at: None,
+                ..Default::default()
             };
 
             let result = manager.add_rule(rule).await;
@@ -902,27 +1357,76 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_legacy_statistical_operator_migrated() {
+        let manager = RuleManager::new_empty();
+        let rule = DynamicRuleDef {
+            rule_id: "legacy-stat".to_string(),
+            name: "Legacy Stat".to_string(),
+            evidence_type: "network".to_string(),
+            metric_name: "latency_ms".to_string(),
+            threshold: 3.0,
+            operator: "STATISTICAL:stddev".to_string(),
+            conclusion_title: "Legacy".to_string(),
+            severity: 7,
+            ..Default::default()
+        };
+        manager.add_rule(rule).await.unwrap();
+        let retrieved = manager.get_rule("legacy-stat").await.unwrap();
+        assert_eq!(retrieved.rule_kind, RuleKind::Statistical);
+        assert_eq!(retrieved.operator, ">");
+        assert!(retrieved.statistical_params.is_some());
+    }
+
+    #[tokio::test]
+    async fn test_legacy_trend_operator_migrated() {
+        let manager = RuleManager::new_empty();
+        let rule = DynamicRuleDef {
+            rule_id: "legacy-trend".to_string(),
+            name: "Legacy Trend".to_string(),
+            evidence_type: "network".to_string(),
+            metric_name: "latency_ms".to_string(),
+            threshold: 1.0,
+            operator: "TREND:increasing".to_string(),
+            conclusion_title: "Legacy".to_string(),
+            severity: 7,
+            ..Default::default()
+        };
+        manager.add_rule(rule).await.unwrap();
+        let retrieved = manager.get_rule("legacy-trend").await.unwrap();
+        assert_eq!(retrieved.rule_kind, RuleKind::Trend);
+        assert_eq!(retrieved.operator, ">");
+        assert!(retrieved.trend_params.is_some());
+    }
+
+    #[tokio::test]
+    async fn test_legacy_correlation_operator_rejected() {
+        let manager = RuleManager::new_empty();
+        let rule = DynamicRuleDef {
+            rule_id: "legacy-corr".to_string(),
+            name: "Legacy Corr".to_string(),
+            evidence_type: "network".to_string(),
+            metric_name: "latency_ms".to_string(),
+            threshold: 1.0,
+            operator: "CORRELATION".to_string(),
+            conclusion_title: "Legacy".to_string(),
+            severity: 7,
+            ..Default::default()
+        };
+        let result = manager.add_rule(rule).await;
+        assert!(matches!(
+            result,
+            Err(RuleManagerError::LegacyOperatorEncoding(_))
+        ));
+    }
+
+    #[tokio::test]
     async fn test_default_rules_preserved_after_rebuild() {
         let manager = RuleManager::new();
         let initial_status = manager.status_report().await;
         assert!(initial_status.default_rules_loaded);
         assert!(initial_status.engine_rules > 0);
 
-        let rule = DynamicRuleDef {
-            rule_id: "dynamic-test".to_string(),
-            name: "Dynamic Test".to_string(),
-            evidence_type: "network".to_string(),
-            metric_name: "latency_ms".to_string(),
-            threshold: 100.0,
-            operator: ">".to_string(),
-            conclusion_title: "Dynamic".to_string(),
-            severity: 7,
-            description: String::new(),
-            enabled: true,
-            created_at: None,
-            updated_at: None,
-        };
-
+        let rule = sample_threshold_rule();
         manager.add_rule(rule).await.unwrap();
 
         let after_add = manager.status_report().await;
@@ -930,7 +1434,7 @@ mod tests {
         assert_eq!(after_add.engine_rules, initial_status.engine_rules + 1);
         assert_eq!(after_add.builtin_rules, initial_status.engine_rules);
 
-        manager.remove_rule("dynamic-test").await.unwrap();
+        manager.remove_rule("test-rule").await.unwrap();
 
         let after_remove = manager.status_report().await;
         assert_eq!(after_remove.total_rules, 0);
@@ -947,28 +1451,14 @@ mod tests {
         let manager = RuleManager::new_empty();
         manager.set_persist_path(path_str.clone()).await;
 
-        let rule = DynamicRuleDef {
-            rule_id: "persist-rule".to_string(),
-            name: "Persist Rule".to_string(),
-            evidence_type: "block_io".to_string(),
-            metric_name: "io_latency_p99_ms".to_string(),
-            threshold: 100.0,
-            operator: ">".to_string(),
-            conclusion_title: "High IO latency".to_string(),
-            severity: 8,
-            description: "Persist test".to_string(),
-            enabled: true,
-            created_at: None,
-            updated_at: None,
-        };
-
+        let rule = sample_threshold_rule();
         manager.add_rule(rule).await.unwrap();
 
         // 通过 load_from_file 读取持久化文件
         let new_manager = RuleManager::new_empty();
         new_manager.load_from_file(&path_str).await.unwrap();
 
-        let loaded = new_manager.get_rule("persist-rule").await;
+        let loaded = new_manager.get_rule("test-rule").await;
         assert!(loaded.is_some());
         assert_eq!(loaded.unwrap().threshold, 100.0);
 
@@ -994,7 +1484,7 @@ rules:
     evidence_type: network
     metric_name: latency_ms
     threshold: 100.0
-    operator: "CORRELATION"
+    operator: "!="
     conclusion_title: Invalid
     severity: 7
     enabled: true
@@ -1004,7 +1494,7 @@ rules:
         let result = manager.import_yaml(yaml).await.unwrap();
         assert_eq!(result.added, 1);
         assert_eq!(result.errors.len(), 1);
-        assert!(result.errors[0].contains("CORRELATION"));
+        assert!(result.errors[0].contains("!="));
     }
 
     #[tokio::test]
@@ -1021,10 +1511,7 @@ rules:
             operator: ">".to_string(),
             conclusion_title: "Conflict".to_string(),
             severity: 5,
-            description: String::new(),
-            enabled: true,
-            created_at: None,
-            updated_at: None,
+            ..Default::default()
         };
 
         let result = manager.add_rule(rule).await;
@@ -1072,32 +1559,19 @@ rules:
     async fn test_import_yaml_rejects_evidence_type_change() {
         let manager = RuleManager::new_empty();
 
-        let rule = DynamicRuleDef {
-            rule_id: "immutable".to_string(),
-            name: "Immutable".to_string(),
-            evidence_type: "network".to_string(),
-            metric_name: "latency_ms".to_string(),
-            threshold: 100.0,
-            operator: ">".to_string(),
-            conclusion_title: "Immutable".to_string(),
-            severity: 5,
-            description: String::new(),
-            enabled: true,
-            created_at: None,
-            updated_at: None,
-        };
+        let rule = sample_threshold_rule();
         manager.add_rule(rule).await.unwrap();
 
         let yaml = r#"
 rules:
-  - rule_id: immutable
-    name: Immutable
+  - rule_id: test-rule
+    name: Test Rule
     evidence_type: block_io
     metric_name: latency_ms
     threshold: 100.0
     operator: ">"
-    conclusion_title: Immutable
-    severity: 5
+    conclusion_title: High latency detected
+    severity: 7
     enabled: true
 "#;
 
@@ -1106,5 +1580,414 @@ rules:
         assert_eq!(result.updated, 0);
         assert_eq!(result.errors.len(), 1);
         assert!(result.errors[0].contains("evidence_type/metric_name"));
+    }
+
+    #[tokio::test]
+    async fn test_clear_all_persists_default_rules_loaded_false() {
+        let temp_dir = std::env::temp_dir();
+        let path = temp_dir.join(format!("podflow_clear_{}.yaml", uuid::Uuid::new_v4()));
+        let path_str = path.to_str().unwrap().to_string();
+
+        let manager = RuleManager::new();
+        manager.set_persist_path(path_str.clone()).await;
+        manager.clear_all().await.unwrap();
+
+        let yaml = tokio::fs::read_to_string(&path_str).await.unwrap();
+        assert!(yaml.contains("default_rules_loaded: false"));
+
+        let new_manager = RuleManager::new_empty();
+        new_manager.load_from_file(&path_str).await.unwrap();
+        assert!(!new_manager.status_report().await.default_rules_loaded);
+
+        let _ = tokio::fs::remove_file(&path_str).await;
+    }
+
+    #[tokio::test]
+    async fn test_correlation_rule_yaml_roundtrip_and_persist() {
+        use crate::diagnosis::correlation_rule::{ComparisonOperator, CorrelationCondition};
+
+        let temp_dir = std::env::temp_dir();
+        let path = temp_dir.join(format!("podflow_corr_{}.yaml", uuid::Uuid::new_v4()));
+        let path_str = path.to_str().unwrap().to_string();
+
+        let manager = RuleManager::new_empty();
+        manager.set_persist_path(path_str.clone()).await;
+
+        let rule = DynamicRuleDef {
+            rule_id: "corr-yaml".to_string(),
+            name: "Correlation YAML".to_string(),
+            evidence_type: "network".to_string(),
+            metric_name: String::new(),
+            threshold: 0.0,
+            operator: ">".to_string(),
+            conclusion_title: "Network issue".to_string(),
+            severity: 8,
+            enabled: true,
+            rule_kind: RuleKind::Correlation,
+            correlation_params: Some(CorrelationRuleParams {
+                conditions: CorrelationCondition::All {
+                    conditions: vec![
+                        CorrelationCondition::MetricThreshold {
+                            metric_name: "latency_ms".to_string(),
+                            threshold: 100.0,
+                            operator: ComparisonOperator::GreaterThan,
+                        },
+                        CorrelationCondition::MetricThreshold {
+                            metric_name: "packet_loss_rate".to_string(),
+                            threshold: 0.01,
+                            operator: ComparisonOperator::GreaterThan,
+                        },
+                    ],
+                },
+                related_types: vec!["network".to_string()],
+                time_window_ms: 60000,
+            }),
+            ..Default::default()
+        };
+        manager.add_rule(rule).await.unwrap();
+
+        // 触发持久化
+        manager.persist_rules().await;
+
+        let yaml = tokio::fs::read_to_string(&path_str).await.unwrap();
+        assert!(yaml.contains("corr-yaml"));
+        assert!(yaml.contains("all"));
+
+        let new_manager = RuleManager::new_empty();
+        new_manager.load_from_file(&path_str).await.unwrap();
+        let loaded = new_manager.get_rule("corr-yaml").await.unwrap();
+        assert_eq!(loaded.rule_kind, RuleKind::Correlation);
+        assert!(loaded.correlation_params.is_some());
+        let params = loaded.correlation_params.unwrap();
+        assert_eq!(params.time_window_ms, 60000);
+        match params.conditions {
+            CorrelationCondition::All { conditions } => assert_eq!(conditions.len(), 2),
+            _ => panic!("expected All"),
+        }
+
+        let _ = tokio::fs::remove_file(&path_str).await;
+    }
+
+    #[tokio::test]
+    async fn test_reload_defaults_clears_dynamic_rules_and_engine_matches_builtin() {
+        let manager = RuleManager::new();
+        let builtin_count = manager.status_report().await.engine_rules;
+        assert!(
+            builtin_count > 0,
+            "default rules should be loaded initially"
+        );
+
+        // 添加动态规则
+        let rule = DynamicRuleDef {
+            rule_id: "dynamic-to-be-removed".to_string(),
+            name: "Dynamic Rule".to_string(),
+            evidence_type: "network".to_string(),
+            metric_name: "latency_ms".to_string(),
+            threshold: 100.0,
+            operator: ">".to_string(),
+            conclusion_title: "Dynamic".to_string(),
+            severity: 5,
+            enabled: true,
+            ..Default::default()
+        };
+        manager.add_rule(rule).await.unwrap();
+
+        let after_add = manager.status_report().await;
+        assert_eq!(after_add.total_rules, 1);
+        assert_eq!(after_add.engine_rules, builtin_count + 1);
+
+        // 重载默认规则：动态规则应被清空，引擎规则数回到内置数量
+        manager.reload_defaults().await.unwrap();
+
+        let status = manager.status_report().await;
+        assert_eq!(status.total_rules, 0);
+        assert_eq!(status.engine_rules, builtin_count);
+        assert!(status.default_rules_loaded);
+
+        // 原动态规则不再触发诊断
+        let engine = manager.get_engine();
+        use crate::types::evidence::{Attribution, CollectionMeta, Evidence, Scope, TimeWindow};
+        use std::collections::HashMap;
+        let mut metrics = HashMap::new();
+        metrics.insert("latency_ms".to_string(), 200.0);
+        let evidence = Evidence {
+            schema_version: "evidence.v0.2".to_string(),
+            task_id: "reload-test".to_string(),
+            evidence_id: "ev-1".to_string(),
+            evidence_type: "network".to_string(),
+            collection: CollectionMeta {
+                collection_id: "c1".to_string(),
+                collection_status: "completed".to_string(),
+                probe_id: "test".to_string(),
+                errors: vec![],
+            },
+            time_window: TimeWindow {
+                start_time_ms: 0,
+                end_time_ms: 1000,
+                collection_interval_ms: None,
+            },
+            scope: Scope {
+                scope_key: "scope-1".to_string(),
+                ..Default::default()
+            },
+            selection: None,
+            metric_summary: metrics,
+            events_topology: vec![],
+            top_calls: None,
+            attribution: Attribution::default(),
+        };
+        let result = engine
+            .read()
+            .await
+            .diagnose(std::slice::from_ref(&evidence));
+        assert!(
+            !result.conclusions.iter().any(|c| c.title == "Dynamic"),
+            "dynamic rule should not trigger after reload_defaults"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_validation_rejects_zero_window_secs() {
+        let manager = RuleManager::new_empty();
+        let rule = DynamicRuleDef {
+            rule_id: "stat-zero".to_string(),
+            name: "Stat zero".to_string(),
+            evidence_type: "network".to_string(),
+            metric_name: "latency_ms".to_string(),
+            threshold: 3.0,
+            operator: ">".to_string(),
+            conclusion_title: "Zero".to_string(),
+            severity: 7,
+            rule_kind: RuleKind::Statistical,
+            statistical_params: Some(StatisticalRuleParams {
+                anomaly_type: AnomalyType::SuddenSpike,
+                window_secs: 0,
+            }),
+            ..Default::default()
+        };
+        let result = manager.add_rule(rule).await;
+        assert!(matches!(result, Err(RuleManagerError::ValidationError(_))));
+    }
+
+    #[tokio::test]
+    async fn test_validation_rejects_empty_correlation_conditions() {
+        let manager = RuleManager::new_empty();
+        let rule = DynamicRuleDef {
+            rule_id: "corr-empty".to_string(),
+            name: "Corr empty".to_string(),
+            evidence_type: "network".to_string(),
+            metric_name: String::new(),
+            threshold: 0.0,
+            operator: ">".to_string(),
+            conclusion_title: "Empty".to_string(),
+            severity: 7,
+            rule_kind: RuleKind::Correlation,
+            correlation_params: Some(CorrelationRuleParams {
+                conditions: CorrelationCondition::All { conditions: vec![] },
+                related_types: vec![],
+                time_window_ms: 60000,
+            }),
+            ..Default::default()
+        };
+        let result = manager.add_rule(rule).await;
+        assert!(matches!(result, Err(RuleManagerError::ValidationError(_))));
+    }
+
+    #[tokio::test]
+    async fn test_validation_rejects_negative_time_window_ms() {
+        let manager = RuleManager::new_empty();
+        let rule = DynamicRuleDef {
+            rule_id: "corr-neg".to_string(),
+            name: "Corr neg".to_string(),
+            evidence_type: "network".to_string(),
+            metric_name: String::new(),
+            threshold: 0.0,
+            operator: ">".to_string(),
+            conclusion_title: "Neg".to_string(),
+            severity: 7,
+            rule_kind: RuleKind::Correlation,
+            correlation_params: Some(CorrelationRuleParams {
+                conditions: CorrelationCondition::All {
+                    conditions: vec![CorrelationCondition::MetricThreshold {
+                        metric_name: "x".to_string(),
+                        threshold: 1.0,
+                        operator:
+                            crate::diagnosis::correlation_rule::ComparisonOperator::GreaterThan,
+                    }],
+                },
+                related_types: vec![],
+                time_window_ms: -1,
+            }),
+            ..Default::default()
+        };
+        let result = manager.add_rule(rule).await;
+        assert!(matches!(result, Err(RuleManagerError::ValidationError(_))));
+    }
+
+    #[tokio::test]
+    async fn test_update_rejects_operator_for_non_threshold_rule() {
+        let manager = RuleManager::new_empty();
+        let rule = DynamicRuleDef {
+            rule_id: "stat-op".to_string(),
+            name: "Stat op".to_string(),
+            evidence_type: "network".to_string(),
+            metric_name: "latency_ms".to_string(),
+            threshold: 3.0,
+            operator: ">".to_string(),
+            conclusion_title: "Stat".to_string(),
+            severity: 7,
+            rule_kind: RuleKind::Statistical,
+            statistical_params: Some(StatisticalRuleParams {
+                anomaly_type: AnomalyType::SuddenSpike,
+                window_secs: 60,
+            }),
+            ..Default::default()
+        };
+        manager.add_rule(rule).await.unwrap();
+
+        let result = manager
+            .update_rule(
+                "stat-op",
+                RuleUpdates {
+                    operator: Some("<".to_string()),
+                    ..Default::default()
+                },
+            )
+            .await;
+        assert!(matches!(result, Err(RuleManagerError::ValidationError(_))));
+    }
+
+    #[tokio::test]
+    async fn test_update_validates_on_candidate_and_preserves_original() {
+        let temp_dir = std::env::temp_dir();
+        let path = temp_dir.join(format!(
+            "podflow_update_validate_{}.yaml",
+            uuid::Uuid::new_v4()
+        ));
+        let path_str = path.to_str().unwrap().to_string();
+
+        let manager = RuleManager::new_empty();
+        manager.set_persist_path(path_str.clone()).await;
+
+        let rule = DynamicRuleDef {
+            rule_id: "stat-update".to_string(),
+            name: "Stat update".to_string(),
+            evidence_type: "network".to_string(),
+            metric_name: "latency_ms".to_string(),
+            threshold: 3.0,
+            operator: ">".to_string(),
+            conclusion_title: "Stat".to_string(),
+            severity: 7,
+            rule_kind: RuleKind::Statistical,
+            statistical_params: Some(StatisticalRuleParams {
+                anomaly_type: AnomalyType::SuddenSpike,
+                window_secs: 60,
+            }),
+            ..Default::default()
+        };
+        manager.add_rule(rule).await.unwrap();
+
+        // 尝试写入非法的 window_secs=0，应当失败
+        let result = manager
+            .update_rule(
+                "stat-update",
+                RuleUpdates {
+                    statistical_params: Some(StatisticalRuleParams {
+                        anomaly_type: AnomalyType::SuddenSpike,
+                        window_secs: 0,
+                    }),
+                    ..Default::default()
+                },
+            )
+            .await;
+        assert!(matches!(result, Err(RuleManagerError::ValidationError(_))));
+
+        // map 中规则保持原值
+        let rule = manager.get_rule("stat-update").await.unwrap();
+        assert_eq!(rule.statistical_params.unwrap().window_secs, 60);
+
+        // 持久化文件不应包含非法值
+        manager.persist_rules().await;
+        let yaml = tokio::fs::read_to_string(&path_str).await.unwrap();
+        assert!(!yaml.contains("window_secs: 0"));
+
+        let _ = tokio::fs::remove_file(&path_str).await;
+    }
+
+    #[tokio::test]
+    async fn test_update_allows_same_immutable_field_value() {
+        let manager = RuleManager::new_empty();
+        let rule = sample_threshold_rule();
+        manager.add_rule(rule).await.unwrap();
+
+        // 原值回传应当放行
+        let result = manager
+            .update_rule(
+                "test-rule",
+                RuleUpdates {
+                    evidence_type: Some("network".to_string()),
+                    metric_name: Some("latency_ms".to_string()),
+                    ..Default::default()
+                },
+            )
+            .await;
+        assert!(result.is_ok());
+    }
+
+    #[tokio::test]
+    async fn test_validation_rejects_nested_empty_correlation() {
+        let manager = RuleManager::new_empty();
+        let rule = DynamicRuleDef {
+            rule_id: "corr-nested-empty".to_string(),
+            name: "Corr nested empty".to_string(),
+            evidence_type: "network".to_string(),
+            metric_name: String::new(),
+            threshold: 0.0,
+            operator: ">".to_string(),
+            conclusion_title: "Empty".to_string(),
+            severity: 7,
+            rule_kind: RuleKind::Correlation,
+            correlation_params: Some(CorrelationRuleParams {
+                conditions: CorrelationCondition::All {
+                    conditions: vec![CorrelationCondition::Any { conditions: vec![] }],
+                },
+                related_types: vec![],
+                time_window_ms: 60000,
+            }),
+            ..Default::default()
+        };
+        let result = manager.add_rule(rule).await;
+        assert!(matches!(result, Err(RuleManagerError::ValidationError(_))));
+    }
+
+    #[tokio::test]
+    async fn test_validation_rejects_empty_metric_name_correlation() {
+        let manager = RuleManager::new_empty();
+        let rule = DynamicRuleDef {
+            rule_id: "corr-empty-metric".to_string(),
+            name: "Corr empty metric".to_string(),
+            evidence_type: "network".to_string(),
+            metric_name: String::new(),
+            threshold: 0.0,
+            operator: ">".to_string(),
+            conclusion_title: "Empty metric".to_string(),
+            severity: 7,
+            rule_kind: RuleKind::Correlation,
+            correlation_params: Some(CorrelationRuleParams {
+                conditions: CorrelationCondition::All {
+                    conditions: vec![CorrelationCondition::MetricThreshold {
+                        metric_name: "".to_string(),
+                        threshold: 1.0,
+                        operator:
+                            crate::diagnosis::correlation_rule::ComparisonOperator::GreaterThan,
+                    }],
+                },
+                related_types: vec![],
+                time_window_ms: 60000,
+            }),
+            ..Default::default()
+        };
+        let result = manager.add_rule(rule).await;
+        assert!(matches!(result, Err(RuleManagerError::ValidationError(_))));
     }
 }

@@ -9,10 +9,12 @@
 use crate::diagnosis::engine::Rule;
 use crate::types::diagnosis::*;
 use crate::types::evidence::Evidence;
+use serde::{Deserialize, Serialize};
 use std::sync::{Arc, Mutex};
 
 /// 关联条件
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "type", rename_all = "snake_case")]
 pub enum CorrelationCondition {
     /// 单一指标阈值条件
     MetricThreshold {
@@ -21,9 +23,15 @@ pub enum CorrelationCondition {
         operator: ComparisonOperator,
     },
     /// 多个指标同时满足（AND）
-    All(Vec<CorrelationCondition>),
+    All {
+        /// 子条件列表
+        conditions: Vec<CorrelationCondition>,
+    },
     /// 任一指标满足（OR）
-    Any(Vec<CorrelationCondition>),
+    Any {
+        /// 子条件列表
+        conditions: Vec<CorrelationCondition>,
+    },
     /// 指标比率条件
     Ratio {
         numerator: String,
@@ -33,13 +41,30 @@ pub enum CorrelationCondition {
     },
 }
 
+impl CorrelationCondition {
+    /// 返回复合条件包含的子条件列表；简单条件返回空列表。
+    pub fn nested_conditions(&self) -> &[CorrelationCondition] {
+        match self {
+            CorrelationCondition::All { conditions } | CorrelationCondition::Any { conditions } => {
+                conditions
+            }
+            _ => &[],
+        }
+    }
+}
+
 /// 比较操作符
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub enum ComparisonOperator {
+    #[serde(rename = ">")]
     GreaterThan,
+    #[serde(rename = "<")]
     LessThan,
+    #[serde(rename = ">=")]
     GreaterThanOrEqual,
+    #[serde(rename = "<=")]
     LessThanOrEqual,
+    #[serde(rename = "==")]
     Equal,
 }
 
@@ -152,10 +177,10 @@ impl CorrelationRule {
                     false
                 }
             }
-            CorrelationCondition::All(conditions) => conditions
+            CorrelationCondition::All { conditions } => conditions
                 .iter()
                 .all(|c| self.evaluate_condition(c, evidence)),
-            CorrelationCondition::Any(conditions) => conditions
+            CorrelationCondition::Any { conditions } => conditions
                 .iter()
                 .any(|c| self.evaluate_condition(c, evidence)),
             CorrelationCondition::Ratio {
@@ -340,18 +365,20 @@ pub fn create_default_correlation_rules() -> Vec<Box<dyn Rule>> {
             CorrelationRule::new(
                 "network_latency_with_packet_loss",
                 "network",
-                CorrelationCondition::All(vec![
-                    CorrelationCondition::MetricThreshold {
-                        metric_name: "latency_p99_ms".to_string(),
-                        threshold: 100.0,
-                        operator: ComparisonOperator::GreaterThan,
-                    },
-                    CorrelationCondition::MetricThreshold {
-                        metric_name: "packet_loss_rate".to_string(),
-                        threshold: 0.01,
-                        operator: ComparisonOperator::GreaterThan,
-                    },
-                ]),
+                CorrelationCondition::All {
+                    conditions: vec![
+                        CorrelationCondition::MetricThreshold {
+                            metric_name: "latency_p99_ms".to_string(),
+                            threshold: 100.0,
+                            operator: ComparisonOperator::GreaterThan,
+                        },
+                        CorrelationCondition::MetricThreshold {
+                            metric_name: "packet_loss_rate".to_string(),
+                            threshold: 0.01,
+                            operator: ComparisonOperator::GreaterThan,
+                        },
+                    ],
+                },
                 "网络延迟高且伴随丢包，可能存在网络拥塞或链路质量问题",
                 8,
             )
@@ -362,18 +389,20 @@ pub fn create_default_correlation_rules() -> Vec<Box<dyn Rule>> {
             CorrelationRule::new(
                 "cpu_throttle_with_memory_pressure",
                 "cgroup_contention",
-                CorrelationCondition::All(vec![
-                    CorrelationCondition::MetricThreshold {
-                        metric_name: "cpu_throttle_rate".to_string(),
-                        threshold: 10.0,
-                        operator: ComparisonOperator::GreaterThan,
-                    },
-                    CorrelationCondition::MetricThreshold {
-                        metric_name: "memory_pressure_score".to_string(),
-                        threshold: 50.0,
-                        operator: ComparisonOperator::GreaterThanOrEqual,
-                    },
-                ]),
+                CorrelationCondition::All {
+                    conditions: vec![
+                        CorrelationCondition::MetricThreshold {
+                            metric_name: "cpu_throttle_rate".to_string(),
+                            threshold: 10.0,
+                            operator: ComparisonOperator::GreaterThan,
+                        },
+                        CorrelationCondition::MetricThreshold {
+                            metric_name: "memory_pressure_score".to_string(),
+                            threshold: 50.0,
+                            operator: ComparisonOperator::GreaterThanOrEqual,
+                        },
+                    ],
+                },
                 "CPU节流伴随内存压力，可能存在综合资源争抢",
                 9,
             )
@@ -384,18 +413,20 @@ pub fn create_default_correlation_rules() -> Vec<Box<dyn Rule>> {
             CorrelationRule::new(
                 "io_wait_with_cpu_stall",
                 "block_io",
-                CorrelationCondition::All(vec![
-                    CorrelationCondition::MetricThreshold {
-                        metric_name: "io_latency_p99_ms".to_string(),
-                        threshold: 100.0,
-                        operator: ComparisonOperator::GreaterThan,
-                    },
-                    CorrelationCondition::MetricThreshold {
-                        metric_name: "io_wait_time_ms".to_string(),
-                        threshold: 50.0,
-                        operator: ComparisonOperator::GreaterThan,
-                    },
-                ]),
+                CorrelationCondition::All {
+                    conditions: vec![
+                        CorrelationCondition::MetricThreshold {
+                            metric_name: "io_latency_p99_ms".to_string(),
+                            threshold: 100.0,
+                            operator: ComparisonOperator::GreaterThan,
+                        },
+                        CorrelationCondition::MetricThreshold {
+                            metric_name: "io_wait_time_ms".to_string(),
+                            threshold: 50.0,
+                            operator: ComparisonOperator::GreaterThan,
+                        },
+                    ],
+                },
                 "I/O延迟高且CPU等待时间长，可能存在存储性能瓶颈",
                 8,
             )
@@ -406,18 +437,20 @@ pub fn create_default_correlation_rules() -> Vec<Box<dyn Rule>> {
             CorrelationRule::new(
                 "softirq_storm_with_network_latency",
                 "softirq_contention",
-                CorrelationCondition::All(vec![
-                    CorrelationCondition::MetricThreshold {
-                        metric_name: "net_rx_softirq_rate".to_string(),
-                        threshold: 10000.0,
-                        operator: ComparisonOperator::GreaterThan,
-                    },
-                    CorrelationCondition::MetricThreshold {
-                        metric_name: "softirq_latency_p99_us".to_string(),
-                        threshold: 1000.0,
-                        operator: ComparisonOperator::GreaterThan,
-                    },
-                ]),
+                CorrelationCondition::All {
+                    conditions: vec![
+                        CorrelationCondition::MetricThreshold {
+                            metric_name: "net_rx_softirq_rate".to_string(),
+                            threshold: 10000.0,
+                            operator: ComparisonOperator::GreaterThan,
+                        },
+                        CorrelationCondition::MetricThreshold {
+                            metric_name: "softirq_latency_p99_us".to_string(),
+                            threshold: 1000.0,
+                            operator: ComparisonOperator::GreaterThan,
+                        },
+                    ],
+                },
                 "软中断风暴伴随高延迟，虚拟网口报文处理能力严重不足，可能影响 Pod 网络性能",
                 9,
             )
@@ -428,18 +461,20 @@ pub fn create_default_correlation_rules() -> Vec<Box<dyn Rule>> {
             CorrelationRule::new(
                 "softirq_imbalance_with_cpu_throttle",
                 "softirq_contention",
-                CorrelationCondition::All(vec![
-                    CorrelationCondition::MetricThreshold {
-                        metric_name: "cpu_imbalance_ratio".to_string(),
-                        threshold: 3.0,
-                        operator: ComparisonOperator::GreaterThan,
-                    },
-                    CorrelationCondition::MetricThreshold {
-                        metric_name: "ksoftirqd_wakeup_rate".to_string(),
-                        threshold: 100.0,
-                        operator: ComparisonOperator::GreaterThan,
-                    },
-                ]),
+                CorrelationCondition::All {
+                    conditions: vec![
+                        CorrelationCondition::MetricThreshold {
+                            metric_name: "cpu_imbalance_ratio".to_string(),
+                            threshold: 3.0,
+                            operator: ComparisonOperator::GreaterThan,
+                        },
+                        CorrelationCondition::MetricThreshold {
+                            metric_name: "ksoftirqd_wakeup_rate".to_string(),
+                            threshold: 100.0,
+                            operator: ComparisonOperator::GreaterThan,
+                        },
+                    ],
+                },
                 "软中断分布不均且 ksoftirqd 频繁唤醒，部分 CPU 核心软中断过载，需启用 RPS 分散处理",
                 8,
             )
@@ -495,18 +530,20 @@ mod tests {
         let rule = CorrelationRule::new(
             "test_and",
             "network",
-            CorrelationCondition::All(vec![
-                CorrelationCondition::MetricThreshold {
-                    metric_name: "latency".to_string(),
-                    threshold: 100.0,
-                    operator: ComparisonOperator::GreaterThan,
-                },
-                CorrelationCondition::MetricThreshold {
-                    metric_name: "loss".to_string(),
-                    threshold: 0.01,
-                    operator: ComparisonOperator::GreaterThan,
-                },
-            ]),
+            CorrelationCondition::All {
+                conditions: vec![
+                    CorrelationCondition::MetricThreshold {
+                        metric_name: "latency".to_string(),
+                        threshold: 100.0,
+                        operator: ComparisonOperator::GreaterThan,
+                    },
+                    CorrelationCondition::MetricThreshold {
+                        metric_name: "loss".to_string(),
+                        threshold: 0.01,
+                        operator: ComparisonOperator::GreaterThan,
+                    },
+                ],
+            },
             "Test correlation",
             5,
         );
@@ -530,18 +567,20 @@ mod tests {
         let rule = CorrelationRule::new(
             "io_wait_with_cpu_stall",
             "block_io",
-            CorrelationCondition::All(vec![
-                CorrelationCondition::MetricThreshold {
-                    metric_name: "io_latency_p99_ms".to_string(),
-                    threshold: 100.0,
-                    operator: ComparisonOperator::GreaterThan,
-                },
-                CorrelationCondition::MetricThreshold {
-                    metric_name: "io_wait_time_ms".to_string(),
-                    threshold: 50.0,
-                    operator: ComparisonOperator::GreaterThan,
-                },
-            ]),
+            CorrelationCondition::All {
+                conditions: vec![
+                    CorrelationCondition::MetricThreshold {
+                        metric_name: "io_latency_p99_ms".to_string(),
+                        threshold: 100.0,
+                        operator: ComparisonOperator::GreaterThan,
+                    },
+                    CorrelationCondition::MetricThreshold {
+                        metric_name: "io_wait_time_ms".to_string(),
+                        threshold: 50.0,
+                        operator: ComparisonOperator::GreaterThan,
+                    },
+                ],
+            },
             "IO wait with CPU stall",
             8,
         )
@@ -606,5 +645,54 @@ mod tests {
             cache.len() <= rule.max_cache_size,
             "cache should not exceed max size"
         );
+    }
+
+    #[test]
+    fn test_correlation_condition_serde_roundtrip() {
+        let cond = CorrelationCondition::All {
+            conditions: vec![
+                CorrelationCondition::MetricThreshold {
+                    metric_name: "latency".to_string(),
+                    threshold: 100.0,
+                    operator: ComparisonOperator::GreaterThan,
+                },
+                CorrelationCondition::Any {
+                    conditions: vec![
+                        CorrelationCondition::MetricThreshold {
+                            metric_name: "loss".to_string(),
+                            threshold: 0.01,
+                            operator: ComparisonOperator::GreaterThan,
+                        },
+                        CorrelationCondition::Ratio {
+                            numerator: "errors".to_string(),
+                            denominator: "total".to_string(),
+                            threshold: 0.05,
+                            operator: ComparisonOperator::GreaterThan,
+                        },
+                    ],
+                },
+            ],
+        };
+
+        let json = serde_json::to_string(&cond).expect("serialize");
+        assert!(json.contains("\"type\":\"all\""));
+        let deserialized: CorrelationCondition = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(cond, deserialized);
+    }
+
+    #[test]
+    fn test_correlation_condition_any_serde_roundtrip() {
+        let cond = CorrelationCondition::Any {
+            conditions: vec![CorrelationCondition::MetricThreshold {
+                metric_name: "cpu".to_string(),
+                threshold: 80.0,
+                operator: ComparisonOperator::GreaterThan,
+            }],
+        };
+
+        let json = serde_json::to_string(&cond).expect("serialize");
+        assert!(json.contains("\"type\":\"any\""));
+        let deserialized: CorrelationCondition = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(cond, deserialized);
     }
 }

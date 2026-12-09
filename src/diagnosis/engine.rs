@@ -405,6 +405,13 @@ impl RuleEngine {
         self.rules.push(rule);
     }
 
+    /// 从引擎中移除指定名称的规则。
+    pub fn remove_rule(&mut self, rule_id: &str) -> bool {
+        let before = self.rules.len();
+        self.rules.retain(|r| r.name() != rule_id);
+        self.rules.len() < before
+    }
+
     /// 返回 true 当 rule_id 与内置默认规则同名。
     pub fn contains_rule(&self, id: &str) -> bool {
         self.default_rule_ids.contains(id)

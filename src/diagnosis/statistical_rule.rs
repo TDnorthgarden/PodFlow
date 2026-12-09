@@ -9,11 +9,12 @@
 use crate::diagnosis::engine::Rule;
 use crate::types::diagnosis::*;
 use crate::types::evidence::Evidence;
+use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 
 /// 异常类型
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub enum AnomalyType {
     /// 突发异常（突然跃迁）
     SuddenSpike,
@@ -46,7 +47,7 @@ pub struct StatisticalRule {
     /// 每个 scope 的最大缓存大小
     max_history_size: usize,
     /// 最大 scope 数量，防止内存无界增长
-    max_scopes: usize,
+    pub max_scopes: usize,
 }
 
 impl StatisticalRule {
@@ -424,5 +425,70 @@ mod tests {
             rule.evaluate(&b_evidence).is_some(),
             "scope B should trigger outlier"
         );
+    }
+
+    #[test]
+    fn test_statistical_rule_scope_lru_eviction() {
+        let rule = StatisticalRule::new(
+            "test_lru",
+            "network",
+            "latency_p99_ms",
+            AnomalyType::OutlierDetection,
+            10,
+            2.0,
+            "Test LRU",
+            5,
+        );
+
+        // 小上限：最多保留 2 个 scope
+        let rule = StatisticalRule {
+            max_scopes: 2,
+            ..rule
+        };
+
+        rule.add_history("a", 1.0);
+        rule.add_history("b", 2.0);
+        rule.add_history("c", 3.0);
+
+        let history = rule.history.lock().unwrap();
+        assert!(
+            !history.contains_key("a"),
+            "oldest scope a should be evicted"
+        );
+        assert!(history.contains_key("b"));
+        assert!(history.contains_key("c"));
+    }
+
+    #[test]
+    fn test_statistical_rule_scope_lru_access_keeps_recent() {
+        let rule = StatisticalRule::new(
+            "test_lru_access",
+            "network",
+            "latency_p99_ms",
+            AnomalyType::OutlierDetection,
+            10,
+            2.0,
+            "Test LRU access",
+            5,
+        );
+
+        let rule = StatisticalRule {
+            max_scopes: 2,
+            ..rule
+        };
+
+        rule.add_history("a", 1.0);
+        rule.add_history("b", 2.0);
+        // 访问 a，使其变为最近使用
+        rule.add_history("a", 1.1);
+        rule.add_history("c", 3.0);
+
+        let history = rule.history.lock().unwrap();
+        assert!(
+            !history.contains_key("b"),
+            "b should be evicted after a is accessed"
+        );
+        assert!(history.contains_key("a"), "a should be retained");
+        assert!(history.contains_key("c"));
     }
 }

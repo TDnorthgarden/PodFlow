@@ -23,6 +23,7 @@ async fn wait_for<F: FnMut() -> bool>(mut f: F) {
 
 // 引入被测模块
 use podflow::api::nri::router as nri_router;
+use podflow::api::rule_management::{router as rule_router, RuleApiState};
 use podflow::api::trigger::router as trigger_router;
 use podflow::api::trigger::TriggerState;
 use podflow::collector::nri_mapping_v2::{
@@ -546,8 +547,7 @@ async fn test_dynamic_rule_affects_diagnosis() {
         severity: 7,
         description: "Test dynamic rule".to_string(),
         enabled: true,
-        created_at: None,
-        updated_at: None,
+        ..Default::default()
     };
 
     rule_manager.add_rule(rule).await.unwrap();
@@ -574,4 +574,68 @@ async fn test_dynamic_rule_affects_diagnosis() {
     assert!(!conclusions_without_rule
         .iter()
         .any(|c| c.title == "Custom metric is too high"));
+}
+
+#[tokio::test]
+async fn test_update_rule_status_codes() {
+    use podflow::diagnosis::rule_manager::{DynamicRuleDef, RuleManager};
+
+    let manager = Arc::new(RuleManager::new_empty());
+    let rule = DynamicRuleDef {
+        rule_id: "api-test-rule".to_string(),
+        name: "API Test Rule".to_string(),
+        evidence_type: "network".to_string(),
+        metric_name: "latency_ms".to_string(),
+        threshold: 100.0,
+        operator: ">".to_string(),
+        conclusion_title: "High latency".to_string(),
+        severity: 7,
+        enabled: true,
+        ..Default::default()
+    };
+    manager.add_rule(rule).await.unwrap();
+
+    let state = Arc::new(RuleApiState::new(manager));
+    let app = rule_router(state);
+
+    // 1. 修改不可变字段 evidence_type -> 400
+    let request_body = serde_json::json!({
+        "evidence_type": "block_io",
+        "metric_name": "latency_ms"
+    });
+    let request = Request::builder()
+        .method("PUT")
+        .uri("/v1/rules/api-test-rule")
+        .header("Content-Type", "application/json")
+        .body(Body::from(request_body.to_string()))
+        .unwrap();
+    let response = app.clone().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+    // 2. 原值回传 -> 200
+    let request_body = serde_json::json!({
+        "evidence_type": "network",
+        "metric_name": "latency_ms"
+    });
+    let request = Request::builder()
+        .method("PUT")
+        .uri("/v1/rules/api-test-rule")
+        .header("Content-Type", "application/json")
+        .body(Body::from(request_body.to_string()))
+        .unwrap();
+    let response = app.clone().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+
+    // 3. 不存在的规则 -> 404
+    let request_body = serde_json::json!({
+        "threshold": 200.0
+    });
+    let request = Request::builder()
+        .method("PUT")
+        .uri("/v1/rules/non-existent-rule")
+        .header("Content-Type", "application/json")
+        .body(Body::from(request_body.to_string()))
+        .unwrap();
+    let response = app.clone().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
 }

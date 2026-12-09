@@ -9,6 +9,7 @@
 use crate::diagnosis::engine::Rule;
 use crate::types::diagnosis::*;
 use crate::types::evidence::Evidence;
+use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 
@@ -16,7 +17,8 @@ use std::sync::{Arc, Mutex};
 type ScopeTimeSeries = HashMap<String, VecDeque<(i64, f64)>>;
 
 /// 趋势方向
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum TrendDirection {
     /// 上升趋势
     Increasing,
@@ -29,7 +31,8 @@ pub enum TrendDirection {
 }
 
 /// 趋势类型
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum TrendType {
     /// 持续增长趋势
     SustainedGrowth,
@@ -46,7 +49,8 @@ pub enum TrendType {
 }
 
 /// 趋势规则配置
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
 pub struct TrendRuleConfig {
     /// 趋势方向
     pub direction: TrendDirection,
@@ -90,7 +94,7 @@ pub struct TrendRule {
     /// 每个 scope 的最大缓存大小
     max_cache_size: usize,
     /// 最大 scope 数量，防止内存无界增长
-    max_scopes: usize,
+    pub max_scopes: usize,
 }
 
 /// 趋势分析结果
@@ -520,5 +524,79 @@ mod tests {
             b_result.is_some(),
             "scope B should trigger increasing trend"
         );
+    }
+
+    #[test]
+    fn test_trend_rule_scope_lru_eviction() {
+        let rule = TrendRule::new(
+            "trend_lru",
+            "cgroup_contention",
+            "memory_usage_percent",
+            TrendRuleConfig {
+                direction: TrendDirection::Increasing,
+                trend_type: TrendType::SustainedGrowth,
+                min_slope: 0.01,
+                forecast_window_secs: 60,
+                forecast_threshold: 50.0,
+                window_size: 5,
+            },
+            "Memory growing",
+            5,
+        );
+
+        let rule = TrendRule {
+            max_scopes: 2,
+            ..rule
+        };
+
+        rule.add_data_point("a", 1000, 1.0);
+        rule.add_data_point("b", 2000, 2.0);
+        rule.add_data_point("c", 3000, 3.0);
+
+        let series = rule.time_series.lock().unwrap();
+        assert!(
+            !series.contains_key("a"),
+            "oldest scope a should be evicted"
+        );
+        assert!(series.contains_key("b"));
+        assert!(series.contains_key("c"));
+    }
+
+    #[test]
+    fn test_trend_rule_scope_lru_access_keeps_recent() {
+        let rule = TrendRule::new(
+            "trend_lru_access",
+            "cgroup_contention",
+            "memory_usage_percent",
+            TrendRuleConfig {
+                direction: TrendDirection::Increasing,
+                trend_type: TrendType::SustainedGrowth,
+                min_slope: 0.01,
+                forecast_window_secs: 60,
+                forecast_threshold: 50.0,
+                window_size: 5,
+            },
+            "Memory growing",
+            5,
+        );
+
+        let rule = TrendRule {
+            max_scopes: 2,
+            ..rule
+        };
+
+        rule.add_data_point("a", 1000, 1.0);
+        rule.add_data_point("b", 2000, 2.0);
+        // 访问 a，使其变为最近使用
+        rule.add_data_point("a", 3000, 1.1);
+        rule.add_data_point("c", 4000, 3.0);
+
+        let series = rule.time_series.lock().unwrap();
+        assert!(
+            !series.contains_key("b"),
+            "b should be evicted after a is accessed"
+        );
+        assert!(series.contains_key("a"), "a should be retained");
+        assert!(series.contains_key("c"));
     }
 }
