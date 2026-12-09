@@ -2,7 +2,7 @@
 
 [![Rust](https://img.shields.io/badge/Rust-1.70%2B-orange)](https://www.rust-lang.org/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
-[![Build Status](https://img.shields.io/badge/build-manual-orange)]()
+[![CI](https://github.com/TDnorthgarden/PodFlow/actions/workflows/ci.yml/badge.svg)](https://github.com/TDnorthgarden/PodFlow/actions/workflows/ci.yml)
 
 PodFlow 是一个面向容器环境的智能故障诊断插件，基于 eBPF/bpftrace 采集内核级观测数据，通过规则引擎和 AI 增强生成诊断结论，并支持告警推送。
 
@@ -24,11 +24,11 @@ PodFlow 是一个面向容器环境的智能故障诊断插件，基于 eBPF/bpf
 
 支持 5 种诊断规则：
 
-- **Threshold Rule**：阈值规则
-- **Trend Rule**：趋势规则
-- **Correlation Rule**：关联规则
-- **Statistical Rule**：统计规则
-- **Custom Rule**：自定义规则
+- **Threshold Rule**：阈值规则 ✅ API 已接入诊断引擎，即时生效
+- **Trend Rule**：趋势规则 ⚠️ API 暂未开放 (HTTP 501)
+- **Correlation Rule**：关联规则 ⚠️ API 暂未开放 (HTTP 501)
+- **Statistical Rule**：统计规则 ⚠️ API 暂未开放 (HTTP 501)
+- **Custom Rule**：自定义规则 (引擎内置默认规则)
 
 ### 🤖 AI 增强
 
@@ -44,11 +44,11 @@ PodFlow 是一个面向容器环境的智能故障诊断插件，基于 eBPF/bpf
 
 支持多种告警推送方式：
 
-- **Webhook**：HTTP 回调
-- **Kafka**：消息队列
-- **Email**：邮件通知
-- **钉钉**：企业通讯
-- **企业微信**：企业通讯
+- **Webhook**：HTTP 回调 ✅ 已实现 (含 X-Dedup-Key 去重头)
+- **钉钉 (DingTalk)**：企业通讯 ✅ 已实现 (可选 HmacSHA256 加签)
+- **企业微信 (WeChat)**：企业通讯 ✅ 已实现
+- **Kafka**：消息队列 📅 延后实现
+- **Email**：邮件通知 📅 延后实现
 
 ### 🔐 安全隔离
 
@@ -67,12 +67,21 @@ PodFlow 是一个面向容器环境的智能故障诊断插件，基于 eBPF/bpf
 
 | 指标 | 值 |
 |------|-----|
-| 代码行数 | 28,700 行 |
-| 源文件数 | 62 个 |
-| 测试数 | 139 个 |
-| 测试通过率 | 100% |
-| 编译警告 | 0 个 |
-| 质量评分 | 100/100 |
+| 单元测试 | 174 passed, 0 failed, 0 ignored |
+| 集成测试 | 41 通过 / 0 失败 / 4 ignored (6 个 CI 选中集成测试文件, 非 root 环境) |
+|            | - nri_integration_test: 4/4 |
+|            | - api_integration_test: 5 通过 + 3 ignored (requires root/bpftrace) |
+|            | - fault_injection_test: 3 通过 + 1 ignored (耗时套件) |
+|            | - python_adapters_test: 8/8 |
+|            | - uid_validation_test: 11/11 |
+|            | - containerd_nri_integration_example: 10/10 |
+| clippy | 0 警告 (CI 门禁 -D warnings，17 处带理由局部 #[allow]) |
+| cargo fmt | 全量格式化通过 (CI 门禁 --check) |
+| 工具链 | Rust 1.90.0 固定 (rust-toolchain.toml) |
+| 构建 | cargo check --locked 默认/api/nri-grpc/k8s-integration 四组合全通过 |
+
+> **测试环境**: 非 root、无 K8s/containerd 实测环境
+> **CI 门禁策略**: clippy -D warnings (退出码非 0 则失败)、fmt --check (退出码非 0 则失败)
 
 ## 🚀 快速开始
 
@@ -187,30 +196,49 @@ sudo ./target/release/podflow
 
 ```
 podflow/
-├── src/
+├── .github/workflows/       # GitHub Actions CI 配置
+├── benches/                 # 性能基准测试
+├── cases/                   # 故障案例库 (cases.yaml)
+├── deploy/                  # 部署配置
+│   ├── kubernetes/          # K8s DaemonSet 配置
+│   └── nri/                 # NRI 插件配置
+├── docs/                    # 项目文档
+├── proto/                   # gRPC 协议定义
+├── rpm/                     # RPM 包构建配置
+├── scripts/bpftrace/        # bpftrace 采集脚本
+│   ├── adapters/            # 适配器配置
+│   ├── block_io/            # 块设备 I/O 脚本
+│   ├── network/             # 网络诊断脚本
+│   └── templates/           # 脚本模板 (含 syscall_latency.bt)
+├── src/                     # 源代码
 │   ├── main.rs              # 主服务入口
 │   ├── lib.rs               # 库定义
+│   ├── auth.rs              # 认证模块
 │   ├── bin/
-│   │   ├── podflow_observer_cli.rs      # CLI 工具
-│   │   └── collector_daemon.rs       # 特权采集守护进程
+│   │   ├── podflow_cli.rs           # CLI 工具
+│   │   ├── podflow_adapters_cli.rs  # 适配器管理 CLI
+│   │   └── collector_daemon.rs      # 特权采集守护进程
 │   ├── api/                 # HTTP API 实现
+│   │   ├── auth.rs          # API 认证
+│   │   ├── blocking.rs      # 阻塞采集接口
+│   │   ├── case.rs          # 案例库接口
+│   │   ├── condition.rs     # 条件触发器
+│   │   ├── diagnosis.rs     # 诊断结果查询
+│   │   ├── health.rs        # 健康检查
+│   │   ├── mod.rs           # API 模块
+│   │   ├── nri.rs           # NRI 事件接收
+│   │   ├── nri_v3_enhanced.rs  # NRI v3 增强
+│   │   ├── rule_management.rs   # 规则管理 API
+│   │   └── trigger.rs       # 触发诊断接口
+│   ├── ai/                  # AI 增强模块
+│   │   ├── async_bridge.rs
+│   │   ├── llm_client.rs
+│   │   ├── mod.rs
+│   │   └── real_ai_integration.rs
 │   ├── collector/           # 数据采集模块
 │   ├── diagnosis/           # 诊断引擎
-│   ├── ai/                  # AI 增强模块
 │   ├── publisher/           # 结果发布器
 │   └── types/               # 类型定义
-├── scripts/
-│   └── bpftrace/            # bpftrace 采集脚本
-│       ├── network/         # 网络诊断脚本
-│       ├── block_io/        # 块设备 I/O 脚本
-│       ├── syscall_latency/ # 系统调用延迟脚本
-│       └── templates/       # 脚本模板
-├── systemd/                 # systemd 服务文件
-├── docs/                    # 项目文档
-├── examples/                # 使用示例
-├── cases/                   # 故障案例库
-├── proto/                   # gRPC 协议定义
-├── plans/                   # 项目规划文档
 ├── Cargo.toml              # Rust 项目配置
 ├── config.yaml             # 主配置文件
 └── README.md               # 本文档
@@ -242,8 +270,12 @@ ai:
 # 告警配置（可选）
 alert:
   enabled: true
-  webhook_url: "https://your-alert-platform.com/webhook"
-  throttle_secs: 60
+  endpoint: "https://your-alert-platform.com/webhook"  # Webhook 地址
+  api_key: "your-api-key"  # 可选认证密钥
+  channels:  # 告警渠道列表
+    - webhook
+    - dingtalk    # 可选，支持 HmacSHA256 加签
+    - wechat      # 可选，企业微信
 
 # 条件触发器
 condition_triggers:
@@ -259,6 +291,26 @@ collector:
   daemon_socket: "/run/podflow/collector.sock"
   fallback_mode: "dev_sudo"
   max_collection_time_secs: 60
+
+### 环境变量
+
+PodFlow 支持以下环境变量（`PODFLOW_*` 优先，`NUTS_*` 旧名兼容但已废弃）：
+
+| 环境变量 | 说明 | 默认值 |
+|----------|------|--------|
+| `PODFLOW_CONFIG` | 配置文件路径 | `/etc/podflow/config.yaml` |
+| `PODFLOW_NRI_SOCKET_PATH` | NRI socket 路径 | `/run/podflow/nri.sock` |
+| `PODFLOW_NRI_MAX_PACKET_SIZE` | NRI 最大包大小 | 8388608 |
+| `PODFLOW_NRI_TIMEOUT_SECS` | NRI 超时秒数 | 10 |
+| `PODFLOW_NRI_BATCH_SIZE` | NRI 批处理大小 | 100 |
+| `PODFLOW_NRI_BATCH_QUEUE_DEPTH` | NRI 批处理队列深度 | 1000 |
+| `PODFLOW_NRI_TABLE_SIZE` | NRI 映射表大小 | 65536 |
+| `PODFLOW_AI_ENABLED` | AI 增强启用 | `true` |
+| `PODFLOW_AI_PROVIDER` | AI 提供商 | `openai` |
+| `PODFLOW_AI_MODEL` | AI 模型 | `gpt-4` |
+| `PODFLOW_AI_ENDPOINT` | AI 端点 URL | - |
+
+> **迁移提示**: 旧 `NUTS_*` 环境变量仍可使用，但会输出一次性 deprecation warning。详见 [MIGRATION.md](MIGRATION.md)。
 ```
 
 ## 📖 使用指南
@@ -458,11 +510,15 @@ ai:
 项目内置 openEuler 社区常见故障模式：
 
 ```bash
-# 查看所有案例（开发中）
-# ./target/release/podflow-cli case list
+# 查看所有案例 (CLI)
+./target/release/podflow-cli case list
 
-# 匹配当前状态（开发中）
-# ./target/release/podflow-cli case match --target pod:nginx
+# 匹配当前状态 (CLI)
+./target/release/podflow-cli case match --target pod:nginx
+
+# HTTP API 方式
+curl http://localhost:8080/cases
+curl http://localhost:8080/cases/<case-id>
 ```
 
 内置案例包括：
@@ -470,6 +526,8 @@ ai:
 - `memory_pressure`: 内存压力触发 OOM Kill
 - `network_latency_spike`: 网络延迟 P99 异常升高
 - `disk_io_latency`: 磁盘 IO 延迟导致应用卡顿
+
+> **HTTP API 路由**: `/cases*` 5 条路由已恢复可用，受 API Key 保护
 
 ## 📈 监控与运维
 

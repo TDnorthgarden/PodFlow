@@ -121,8 +121,9 @@ Evidence type：`cgroup_compete`
 ## 10. 采集脚本组织建议
 - `scripts/bpftrace/network/*.bt`：网络相关探针；
 - `scripts/bpftrace/block_io/*.bt`：块设备 I/O 相关探针；
-- `scripts/bpftrace/fs_stall/*.bt`：文件系统卡顿相关探针；
-- `scripts/bpftrace/syscall_latency/*.bt`：系统调用耗时相关探针；
+- `scripts/bpftrace/templates/*.bt`：通用模板脚本（含 `syscall_latency.bt` 等）；
 - `scripts/bpftrace/cgroup_compete/*.bt`：cgroup 争抢相关探针；
 - `collector/`：负责启动/停止、采样强度配置、归属映射注入、字段化输出。
+
+> **脚本路径约定**：模板脚本统一位于 `scripts/bpftrace/templates/`，部署时复制到 `/usr/share/podflow/bpftrace/`。
 

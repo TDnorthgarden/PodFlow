@@ -111,7 +111,14 @@ CorrelationRule {
 
 ### 2.4 创建关联规则 API
 
+> ⚠️ **暂未开放**: 当前版本返回 HTTP 501 UNSUPPORTED_RULE_TYPE
+>
+> 引擎内置默认关联规则仍生效，可通过 `/v1/rules` 列表查看。阈值规则 API (/v1/rules) 可正常管理。
+
 ```bash
+# 预期返回: HTTP 501 Unimplemented
+# {"error": "UNSUPPORTED_RULE_TYPE", "message": "Correlation rule creation not yet implemented"}
+
 curl -X POST http://localhost:8080/v1/rules/correlation \
   -H "Content-Type: application/json" \
   -d '{
@@ -167,7 +174,14 @@ StatisticalRule {
 
 ### 3.3 创建统计规则 API
 
+> ⚠️ **暂未开放**: 当前版本返回 HTTP 501 UNSUPPORTED_RULE_TYPE
+>
+> 引擎内置默认统计规则仍生效，可通过 `/v1/rules` 列表查看。阈值规则 API (/v1/rules) 可正常管理。
+
 ```bash
+# 预期返回: HTTP 501 Unimplemented
+# {"error": "UNSUPPORTED_RULE_TYPE", "message": "Statistical rule creation not yet implemented"}
+
 # 突发异常检测
 curl -X POST http://localhost:8080/v1/rules/statistical \
   -H "Content-Type: application/json" \
@@ -260,7 +274,14 @@ TrendRule {
 
 ### 4.5 创建趋势规则 API
 
+> ⚠️ **暂未开放**: 当前版本返回 HTTP 501 UNSUPPORTED_RULE_TYPE
+>
+> 引擎内置默认趋势规则仍生效，可通过 `/v1/rules` 列表查看。阈值规则 API (/v1/rules) 可正常管理。
+
 ```bash
+# 预期返回: HTTP 501 Unimplemented
+# {"error": "UNSUPPORTED_RULE_TYPE", "message": "Trend rule creation not yet implemented"}
+
 # 内存使用增长趋势（OOM预测）
 curl -X POST http://localhost:8080/v1/rules/trend \
   -H "Content-Type: application/json" \
@@ -325,11 +346,13 @@ forecast_value = intercept + slope * forecast_window_secs
 
 ### 5.2 高级规则创建
 
-| 方法 | 端点 | 功能 |
-|:-----|:-----|:-----|
-| POST | `/v1/rules/correlation` | 创建关联型规则 |
-| POST | `/v1/rules/statistical` | 创建统计型规则 |
-| POST | `/v1/rules/trend` | 创建趋势型规则 |
+| 方法 | 端点 | 功能 | 状态 |
+|:-----|:-----|:-----|:-----|
+| POST | `/v1/rules/correlation` | 创建关联型规则 | ⚠️ HTTP 501 |
+| POST | `/v1/rules/statistical` | 创建统计型规则 | ⚠️ HTTP 501 |
+| POST | `/v1/rules/trend` | 创建趋势型规则 | ⚠️ HTTP 501 |
+
+> **注意**: 高级规则类型(correlation/statistical/trend)暂未开放 API 创建，但引擎内置默认高级规则仍参与诊断。阈值规则 API (/v1/rules) 可正常增删改查。
 
 ### 5.3 导入导出
 

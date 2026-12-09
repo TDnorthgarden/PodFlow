@@ -4,70 +4,146 @@
 
 ```
 tests/
-├── api_integration_test.rs    # API 端点集成测试
-└── README.md                  # 本文件
+├── api_integration_test.rs          # API 端点集成测试
+├── containerd_nri_integration_example.rs  # Containerd NRI 集成示例
+├── fault_injection_test.rs          # 故障注入测试
+├── k8s_e2e_test.rs                  # K8s E2E 测试 (需 k8s-integration feature)
+├── nri_integration_test.rs          # NRI 集成测试
+├── python_adapters_test.rs          # Python 适配器测试
+├── uid_validation_test.rs           # UID 验证测试
+└── README.md                        # 本文件
 ```
 
 ## 测试覆盖
 
-### 1. NRI Webhook 集成测试 (3 项通过 ✅)
+### 1. 单元测试 (cargo test --lib)
 
-- `test_nri_webhook_add_event` - 测试接收 NRI ADD 事件
-- `test_nri_webhook_delete_event` - 测试接收 NRI DELETE 事件
-- `test_nri_webhook_unknown_event` - 测试未知事件类型处理
+- **结果**: 174 passed, 0 failed, 0 ignored
+- **运行命令**: `cargo test --locked --lib`
+- **无需特殊权限**
 
-### 2. 触发诊断集成测试 (2 项需环境 ⚠️)
+### 2. 集成测试 (CI 选中 6 个文件)
 
-- `test_trigger_endpoint` - 测试手动触发诊断（需要 bpftrace）
-- `test_full_pipeline_nri_to_diagnosis` - 测试完整链路（需要 bpftrace）
+| 测试文件 | 通过 | 失败 | Ignored | 说明 |
+|---------|------|------|---------|------|
+| nri_integration_test | 4 | 0 | 0 | NRI 事件接收 |
+| api_integration_test | 5 | 0 | 3 | 需 root/bpftrace 环境 |
+| fault_injection_test | 3 | 0 | 1 | 耗时套件 |
+| python_adapters_test | 8 | 0 | 0 | Python 适配器 |
+| uid_validation_test | 11 | 0 | 0 | UID 权限验证 |
+| containerd_nri_integration_example | 10 | 0 | 0 | Containerd NRI 示例 (本轮重写为真实测试) |
+| **合计** | **41** | **0** | **4** | - |
+
+> **注**: k8s_e2e_test 需要 k8s-integration feature，不在 CI 默认选中
+
+### 3. Ignored 测试用例
+
+#### api_integration_test (3 ignored)
+- `test_trigger_with_real_bpftrace` - 需 root + bpftrace
+- `test_trigger_with_syscall_collection` - 需 root + bpftrace  
+- `test_full_pipeline_with_bpftrace` - 需 root + bpftrace
+
+#### fault_injection_test (1 ignored)
+- `test_concurrent_collections_stress` - 耗时套件，默认跳过
 
 ## 运行测试
 
 ### 运行所有测试
 ```bash
-cargo test
+cargo test --locked
 ```
 
 ### 仅运行单元测试
 ```bash
-cargo test --lib
+cargo test --locked --lib
 ```
 
-### 仅运行 NRI Webhook 测试
+### 运行集成测试（非 root 环境）
 ```bash
-cargo test test_nri_webhook
+# NRI 集成测试
+cargo test --locked --test nri_integration_test
+
+# API 集成测试（部分需要 root）
+cargo test --locked --test api_integration_test
+
+# 故障注入测试
+cargo test --locked --test fault_injection_test
+
+# Python 适配器测试
+cargo test --locked --test python_adapters_test
+
+# UID 验证测试
+cargo test --locked --test uid_validation_test
+
+# Containerd NRI 集成示例
+cargo test --locked --test containerd_nri_integration_example
 ```
 
-### 运行所有集成测试（需要 root + bpftrace）
+### 运行需要 root + bpftrace 的测试
 ```bash
-sudo cargo test --test api_integration_test
+# 需要 root 权限
+sudo cargo test --locked --test api_integration_test
+
+# 需要 Kubernetes 集群
+cargo test --locked --features k8s-integration --test k8s_e2e_test
 ```
 
-## 环境要求
+## CI 测试策略
 
-### NRI Webhook 测试
-- 无需特殊权限
-- 自动通过 ✅
+GitHub Actions CI (`.github/workflows/ci.yml`) 配置：
 
-### Trigger 集成测试
-- 需要 root 权限（sudo）
-- 需要 bpftrace 已安装
-- 需要 bpftrace 脚本存在于 `scripts/bpftrace/` 目录
+### 1. 质量门禁 (严格模式)
 
-在当前容器/测试环境（无 bpftrace），Trigger 测试会失败，这是预期行为。
+- **clippy**: `cargo clippy --all-targets --no-deps -- -D warnings` (退出码非 0 则失败)
+- **fmt**: `cargo fmt --all -- --check` (退出码非 0 则失败)
+- **check**: 4 组合测试 (默认/api/nri-grpc/k8s-integration)
+
+> **注**: 本轮清理后 clippy 警告 135→0，有 17 处带理由的局部 `#[allow]` 注解
+
+### 2. 默认运行 (非 root 环境)
+
+- `cargo test --locked --lib` (单元测试)
+- `cargo test --locked --test nri_integration_test`
+- `cargo test --locked --test api_integration_test`
+- `cargo test --locked --test fault_injection_test`
+- `cargo test --locked --test python_adapters_test`
+- `cargo test --locked --test uid_validation_test`
+- `cargo test --locked --test containerd_nri_integration_example`
+
+### 3. 需要额外环境
+
+- `k8s_e2e_test`: 需要 k8s-integration feature
+- api_integration_test 部分用例: 需要 root + bpftrace
+
+### 4. 不包含在默认 CI
+
+- e2e_full_pipeline (需 root/外网)
+- real_ai_integration (需外网)
+- release_profile (需 release 构建)
+- concurrent_stress (需 root)
+- security_audit (需专业工具)
+
+## 测试环境
+
+- **操作系统**: Linux
+- **Rust 工具链**: 1.70+
+- **protoc**: 21.12
+- **权限**: 大部分测试无需 root，集成测试部分需要 root + bpftrace
+- **特殊依赖**: K8s 集群 (仅 k8s_e2e_test)
 
 ## 测试结果摘要
 
-| 测试类型 | 通过 | 失败 | 说明 |
-|---------|-----|------|------|
-| 单元测试 | 13 | 0 | 核心逻辑完整 ✅ |
-| NRI Webhook | 3 | 0 | 归属映射 API 完整 ✅ |
-| Trigger | 0 | 2 | 需真实 bpftrace 环境 |
-| **总计** | **16** | **2** | 核心功能可用 |
+| 测试类型 | 通过 | 失败 | Ignored | 环境要求 |
+|---------|------|------|---------|----------|
+| 单元测试 (lib) | 174 | 0 | 0 | 无 |
+| NRI 集成 | 4 | 0 | 0 | 无 |
+| API 集成 | 5 | 0 | 3 | 无 (部分需 root) |
+| 故障注入 | 3 | 0 | 1 | 无 |
+| Python 适配器 | 8 | 0 | 0 | 无 |
+| UID 验证 | 11 | 0 | 0 | 无 |
+| Containerd NRI | 10 | 0 | 0 | 无 |
+| **总计** | **215** | **0** | **4** | - |
 
-## CI/CD 建议
-
-在 CI 环境中：
-1. 运行 `cargo test --lib` 确保单元测试通过
-2. NRI Webhook 测试自动通过，验证 API 契约
-3. Trigger 集成测试需在专用测试环境（带 bpftrace）中运行
+> **测试数据来源**: 非 root、无 K8s/containerd 环境实测
+> **CI 门禁**: clippy -D warnings (退出码非 0 则失败)、fmt --check (退出码非 0 则失败)
+> **工具链**: Rust 1.90.0 固定 (rust-toolchain.toml)

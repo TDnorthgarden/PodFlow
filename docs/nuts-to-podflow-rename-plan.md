@@ -48,35 +48,37 @@
 
 ## 分期方案
 
-### Phase 1：内部源码（优先级最高，影响开发者）
+### Phase 1：内部源码（优先级最高，影响开发者）✅ 已完成
 
 **范围：**
-- [ ] `Cargo.toml`：修改 package name、所有 binary name、lib name
-- [ ] `Cargo.lock`：随 `Cargo.toml` 自动更新
-- [ ] `proto/collector.proto`：修改 `package` 声明
-- [ ] `src/proto/nuts.collector.rs` → 重命名为 `src/proto/podflow.collector.rs`，内容同步更新
-- [ ] 所有 Rust 源文件中的 `use nuts_observer::*` → `use podflow::*`
-- [ ] 所有 Rust 源文件中的 `crate::` 路径引用检查（通常无需改动，但需确认）
-- [ ] `src/bin/nuts_observer_cli.rs` → `src/bin/podflow_cli.rs`
-- [ ] `src/bin/nuts_adapters_cli.rs` → `src/bin/podflow_adapters_cli.rs`
-- [ ] 编译验证：`cargo build` 和 `cargo test` 通过
+- [x] `Cargo.toml`：修改 package name、所有 binary name、lib name
+- [x] `Cargo.lock`：随 `Cargo.toml` 自动更新
+- [x] `proto/collector.proto`：修改 `package` 声明
+- [x] `src/proto/nuts.collector.rs` → 重命名为 `src/proto/podflow.collector.rs`，内容同步更新（已删除，冗余）
+- [x] 所有 Rust 源文件中的 `use nuts_observer::*` → `use podflow::*`
+- [x] 所有 Rust 源文件中的 `crate::` 路径引用检查（通常无需改动，但需确认）
+- [x] `src/bin/nuts_observer_cli.rs` → `src/bin/podflow_cli.rs`
+- [x] `src/bin/nuts_adapters_cli.rs` → `src/bin/podflow_adapters_cli.rs`
+- [x] 编译验证：`cargo build` 和 `cargo test` 通过
 
 **不涉及：** 外部文档、部署配置、路径、环境变量
 
 ---
 
-### Phase 2：文档与环境变量（发布前完成）
+### Phase 2：文档与环境变量（发布前完成）✅ 大部分完成
 
 **范围：**
-- [ ] `README.md`：全局替换项目名、二进制名、路径、镜像名
-- [ ] `docs/*.md`（17 个文件）：逐个审查替换
-- [ ] `config.yaml`：注释、路径、socket 名
+- [x] `README.md`：全局替换项目名、二进制名、路径、镜像名
+- [x] `docs/*.md`（17 个文件）：逐个审查替换
+- [x] `config.yaml`：注释/字段已对齐 podflow，无 nuts 残留
 - [ ] `cases/cases.yaml`：注释
-- [ ] 环境变量前缀全局替换：`NUTS_` → `PODFLOW_`
-  - `deploy/kubernetes/nuts-observer-nri-daemonset.yaml`
-  - 所有文档中的环境变量说明
+- [x] 环境变量前缀全局替换：`NUTS_` → `PODFLOW_`（实现兼容 fallback + deprecation warning）
+  - 本轮已完成 PODFLOW_CONFIG/PODFLOW_NRI_*(6个)/PODFLOW_AI_*(4个)
+  - 详见 [MIGRATION.md](../MIGRATION.md)
 
 **不涉及：** 文件系统路径、系统服务、Docker 镜像
+
+> **本轮完成项**: 环境变量兼容策略已实现，`NUTS_*` 旧名自动 fallback 并输出一次性 deprecation warning。详情见 [MIGRATION.md](../MIGRATION.md)。
 
 ---
 
@@ -98,7 +100,7 @@
 - [ ] Docker 镜像名：`nuts-observer` → `podflow`
 - [ ] Linux 用户/组：`nuts` → `podflow`
 - [ ] 测试脚本：`NUTS_DIR` → `PODFLOW_DIR` 等
-- [ ] 编写迁移指南：已有部署如何从 nuts 迁移到 podflow
+- [x] 编写迁移指南：已有部署如何从 nuts 迁移到 podflow → 详见 [MIGRATION.md](../MIGRATION.md)
 
 ---
 
@@ -108,13 +110,14 @@
 |---|---|---|
 | Rust crate 改名后外部依赖无法引用 | 如被其他项目引用则 break | Phase 1 先确认无外部引用者 |
 | K8s 资源改名需要重建 | 滚动更新时短暂中断 | Phase 3 提供零停机迁移步骤 |
-| 环境变量改名影响已有配置 | 已部署实例的 env 失效 | 过渡期可同时兼容新旧变量名 |
+| 环境变量改名影响已有配置 | 已部署实例的 env 失效 | ✅ 过渡期已兼容新旧变量名 (本轮已完成) |
 | Docker 镜像改名 | 镜像仓库需同步更新 | CI/CD pipeline 同步调整 |
 | Protobuf package 改名 | 影响序列化兼容性 | 确认无持久化数据依赖 package 名 |
 
 ## 执行建议
 
-- Phase 1 可立即执行，纯内部变动，不影响用户
-- Phase 2/3 在 v0.2.0 或正式发布前完成
-- Phase 3 执行时需编写 `MIGRATION.md` 提供迁移指南
-- 过渡期可在 Phase 3 阶段保留对旧路径/变量名的兼容（废弃警告）
+- ✅ Phase 1 已完成
+- ✅ Phase 2 环境变量兼容策略已完成，文档大部分更新
+- Phase 3 待完成，建议 v0.2.0 或正式发布前完成
+- ✅ 环境变量过渡期已实现：`PODFLOW_*` 优先，`NUTS_*` 兼容 fallback + deprecation warning
+- ✅ 迁移指南已编写：见 [MIGRATION.md](../MIGRATION.md)
