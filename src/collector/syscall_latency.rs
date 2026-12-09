@@ -1,8 +1,8 @@
+use crate::collector::nri_mapping_v2::AttributionSource;
+use crate::collector::nri_mapping_v2::NriMappingTableV2;
 use crate::types::error::PodflowError;
 use crate::types::evidence::*;
-use crate::types::evidence::{TopCalls, TopCall};
-use crate::collector::nri_mapping_v2::NriMappingTableV2;
-use crate::collector::nri_mapping_v2::AttributionSource;
+use crate::types::evidence::{TopCall, TopCalls};
 use serde::Deserialize;
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -53,9 +53,16 @@ fn make_scope_key(pod_uid: Option<&str>, cgroup_id: Option<&str>) -> String {
     format!("{:x}", hasher.finalize())
 }
 
-fn make_evidence_id(task_id: &str, evidence_type: &str, collection_id: &str, scope_key: &str) -> String {
+fn make_evidence_id(
+    task_id: &str,
+    evidence_type: &str,
+    collection_id: &str,
+    scope_key: &str,
+) -> String {
     let mut hasher = Sha256::new();
-    hasher.update(format!("{task_id}|{evidence_type}|{collection_id}|{scope_key}"));
+    hasher.update(format!(
+        "{task_id}|{evidence_type}|{collection_id}|{scope_key}"
+    ));
     format!("{:x}", hasher.finalize())
 }
 
@@ -65,22 +72,24 @@ pub fn run_syscall_collect_poc(cfg: SyscallCollectorConfig) -> Result<Evidence, 
         cfg.pod.as_ref().and_then(|p| p.uid.as_deref()),
         cfg.cgroup_id.as_deref(),
     );
-    
+
     let collection_id = uuid::Uuid::new_v4().to_string();
     let probe_id = "syscall_latency.bt";
-    
+
     // 计算采集持续时间
     let duration_ms = cfg.time_window.end_time_ms - cfg.time_window.start_time_ms;
     let duration_sec = (duration_ms / 1000).clamp(1, 60) as u64;
-    
-    let script_path = crate::collector::bpftrace_adapter::resolve_script_path("scripts/bpftrace/templates/syscall_latency.bt");
-    
+
+    let script_path = crate::collector::bpftrace_adapter::resolve_script_path(
+        "scripts/bpftrace/templates/syscall_latency.bt",
+    );
+
     // 存储采集结果
     let syscall_stats: Arc<Mutex<HashMap<String, Vec<u64>>>> = Arc::new(Mutex::new(HashMap::new()));
     let errors = Arc::new(Mutex::new(Vec::<CollectionError>::new()));
-    
+
     let stats_clone = syscall_stats.clone();
-    
+
     // 启动 bpftrace 采集
     let mut child = match Command::new("sudo")
         .args(["bpftrace", &script_path])
@@ -90,7 +99,9 @@ pub fn run_syscall_collect_poc(cfg: SyscallCollectorConfig) -> Result<Evidence, 
     {
         Ok(c) => c,
         Err(e) => {
-            let mut errors_guard = errors.lock().map_err(|_| PodflowError::lock_error("Failed to acquire lock"))?;
+            let mut errors_guard = errors
+                .lock()
+                .map_err(|_| PodflowError::lock_error("Failed to acquire lock"))?;
             errors_guard.push(CollectionError {
                 code: "BPFTRACE_SCRIPT_LOAD_FAILED".into(),
                 message: format!("Failed to start bpftrace: {}", e),
@@ -106,25 +117,36 @@ pub fn run_syscall_collect_poc(cfg: SyscallCollectorConfig) -> Result<Evidence, 
                 .map(|m| m.into_inner().unwrap_or_default())
                 .unwrap_or_else(|arc| arc.lock().map(|m| m.clone()).unwrap_or_default());
             return Ok(build_evidence(
-                cfg, scope_key, collection_id, probe_id,
-                stats, errors, "failed",
+                cfg,
+                scope_key,
+                collection_id,
+                probe_id,
+                stats,
+                errors,
+                "failed",
             ));
         }
     };
-    
-    let stdout = child.stdout.take().ok_or_else(|| PodflowError::internal("Failed to capture stdout"))?;
+
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| PodflowError::internal("Failed to capture stdout"))?;
     let reader = BufReader::new(stdout);
-    
+
     // 采集超时控制
     let start_time = Instant::now();
     let timeout = Duration::from_secs(duration_sec);
-    
+
     // 解析 bpftrace 输出
+    let mut saw_control_line = false;
+    let mut timed_out = false;
     for line in reader.lines() {
         if start_time.elapsed() > timeout {
+            timed_out = true;
             break;
         }
-        
+
         let line_str = match line {
             Ok(l) => l,
             Err(_) => continue,
@@ -132,27 +154,44 @@ pub fn run_syscall_collect_poc(cfg: SyscallCollectorConfig) -> Result<Evidence, 
 
         // 解析 JSON 输出
         if let Ok(event) = serde_json::from_str::<BpftraceSyscallEvent>(&line_str) {
-            match event.event_type.as_str() {
-                "syscall_exit" => {
-                    if let Some(latency) = event.latency_us {
-                        let call_name = event.syscall_name
-                            .or_else(|| event.syscall_id.map(|id| format!("syscall_{id}")))
-                            .unwrap_or_else(|| "unknown".to_string());
-                        let mut stats = stats_clone.lock().map_err(|_| PodflowError::lock_error("Failed to acquire lock"))?;
-                        stats.entry(call_name)
-                            .or_insert_with(Vec::new)
-                            .push(latency);
-                    }
+            if crate::collector::bpftrace_adapter::is_control_event_type(&event.event_type) {
+                saw_control_line = true;
+                continue;
+            }
+            if event.event_type.as_str() == "syscall_exit" {
+                if let Some(latency) = event.latency_us {
+                    let call_name = event
+                        .syscall_name
+                        .or_else(|| event.syscall_id.map(|id| format!("syscall_{id}")))
+                        .unwrap_or_else(|| "unknown".to_string());
+                    let mut stats = stats_clone
+                        .lock()
+                        .map_err(|_| PodflowError::lock_error("Failed to acquire lock"))?;
+                    stats
+                        .entry(call_name)
+                        .or_insert_with(Vec::new)
+                        .push(latency);
                 }
-                _ => {}
             }
         }
     }
-    
-    // 停止 bpftrace 并校验退出状态
-    let parsed_count: usize = syscall_stats.lock().map_err(|_| PodflowError::lock_error("Failed to acquire lock"))?.values().map(|v| v.len()).sum();
-    if let Err(e) = crate::collector::bpftrace_adapter::finalize_bpftrace_child(child, parsed_count) {
-        let mut errors_guard = errors.lock().map_err(|_| PodflowError::lock_error("Failed to acquire lock"))?;
+
+    // 停止 bpftrace 并校验退出状态（仅因到达窗口 deadline 而 break 时视为预期停止）
+    let parsed_count: usize = syscall_stats
+        .lock()
+        .map_err(|_| PodflowError::lock_error("Failed to acquire lock"))?
+        .values()
+        .map(|v| v.len())
+        .sum();
+    if let Err(e) = crate::collector::bpftrace_adapter::finalize_bpftrace_child(
+        child,
+        parsed_count,
+        saw_control_line,
+        timed_out,
+    ) {
+        let mut errors_guard = errors
+            .lock()
+            .map_err(|_| PodflowError::lock_error("Failed to acquire lock"))?;
         errors_guard.push(e);
         drop(errors_guard);
     }
@@ -164,8 +203,13 @@ pub fn run_syscall_collect_poc(cfg: SyscallCollectorConfig) -> Result<Evidence, 
     let errors: Vec<CollectionError> = Arc::try_unwrap(errors)
         .map(|m| m.into_inner().unwrap_or_default())
         .unwrap_or_else(|arc| arc.lock().map(|m| m.clone()).unwrap_or_default());
-    
-    let has_bpftrace_error = errors.iter().any(|e| e.code == "BPFTRACE_EXIT_NONZERO" || e.code == "BPFTRACE_NO_OUTPUT");
+
+    let has_bpftrace_error = errors.iter().any(|e| {
+        matches!(
+            e.code.as_str(),
+            "BPFTRACE_EXIT_NONZERO" | "BPFTRACE_NO_OUTPUT" | "BPFTRACE_WAIT_FAILED"
+        )
+    });
     let collection_status = if errors.is_empty() {
         "success"
     } else if has_bpftrace_error {
@@ -173,10 +217,15 @@ pub fn run_syscall_collect_poc(cfg: SyscallCollectorConfig) -> Result<Evidence, 
     } else {
         "partial"
     };
-    
-Ok(    build_evidence(
-        cfg, scope_key, collection_id, probe_id,
-        syscall_stats, errors, collection_status,
+
+    Ok(build_evidence(
+        cfg,
+        scope_key,
+        collection_id,
+        probe_id,
+        syscall_stats,
+        errors,
+        collection_status,
     ))
 }
 
@@ -190,29 +239,30 @@ fn build_evidence(
     collection_status: &str,
 ) -> Evidence {
     let mut metric_summary = HashMap::new();
-    
+
     // 计算所有系统调用的总延迟分布
-    let all_latencies: Vec<u64> = syscall_stats.values()
+    let all_latencies: Vec<u64> = syscall_stats
+        .values()
         .flat_map(|v| v.iter().cloned())
         .collect();
-    
+
     if !all_latencies.is_empty() {
         let mut sorted = all_latencies.clone();
         sorted.sort();
-        
+
         let len = sorted.len();
         let p99_index = (len * 99 / 100).min(len.saturating_sub(1));
         let p99 = sorted[p99_index] as f64 / 1000.0; // us -> ms
-        
+
         let is_requested = |m: &str| {
             cfg.requested_metrics.is_empty() || cfg.requested_metrics.contains(&m.to_string())
         };
-        
+
         if is_requested("syscall_latency_p99_ms") {
             metric_summary.insert("syscall_latency_p99_ms".into(), p99);
         }
     }
-    
+
     // 构建 top_calls
     let mut top_calls_vec: Vec<(String, u64, f64)> = syscall_stats
         .iter()
@@ -230,23 +280,21 @@ fn build_evidence(
             (name.clone(), count, p99)
         })
         .collect();
-    
+
     // 按 count 排序，取 Top N
     top_calls_vec.sort_by(|a, b| b.1.cmp(&a.1));
-    
+
     let top_calls_by_call: Vec<TopCall> = top_calls_vec
         .iter()
         .take(10) // Top 10
-        .map(|(name, count, p99)| {
-            TopCall {
-                call_name: name.clone(),
-                count: *count,
-                p95_latency_ms: None,
-                p99_latency_ms: Some(*p99),
-            }
+        .map(|(name, count, p99)| TopCall {
+            call_name: name.clone(),
+            count: *count,
+            p95_latency_ms: None,
+            p99_latency_ms: Some(*p99),
         })
         .collect();
-    
+
     let top_calls = if !top_calls_by_call.is_empty() {
         Some(TopCalls {
             by_call: top_calls_by_call,
@@ -254,24 +302,28 @@ fn build_evidence(
     } else {
         None
     };
-    
+
     // 构建 events_topology
     let mut events_topology = Vec::new();
-    
+
     // 检测系统调用延迟突增（阈值 10ms）
     if let Some(p99) = metric_summary.get("syscall_latency_p99_ms") {
         if *p99 > 10.0 {
-            let is_requested = cfg.requested_events.is_empty() 
-                || cfg.requested_events.contains(&"syscall_latency_spike".to_string());
+            let is_requested = cfg.requested_events.is_empty()
+                || cfg
+                    .requested_events
+                    .contains(&"syscall_latency_spike".to_string());
             if is_requested {
                 // 找出导致突增的主要系统调用
-                let top_call = top_calls_vec.first()
+                let top_call = top_calls_vec
+                    .first()
                     .map(|(name, _, _)| name.clone())
                     .unwrap_or_default();
-                
+
                 events_topology.push(Event {
                     event_type: "syscall_latency_spike".into(),
-                    event_time_ms: cfg.time_window.start_time_ms + (cfg.time_window.end_time_ms - cfg.time_window.start_time_ms) / 2,
+                    event_time_ms: cfg.time_window.start_time_ms
+                        + (cfg.time_window.end_time_ms - cfg.time_window.start_time_ms) / 2,
                     severity: Some(7),
                     details: Some(json!({
                         "top_call_name": top_call,
@@ -282,20 +334,23 @@ fn build_evidence(
             }
         }
     }
-    
+
     let collected_metrics: Vec<String> = metric_summary.keys().cloned().collect();
-    let collected_events: Vec<String> = events_topology.iter().map(|e| e.event_type.clone()).collect();
-    
+    let collected_events: Vec<String> = events_topology
+        .iter()
+        .map(|e| e.event_type.clone())
+        .collect();
+
     let selection = Selection {
         requested_metrics: cfg.requested_metrics.clone(),
         collected_metrics,
         requested_events: cfg.requested_events.clone(),
         collected_events,
     };
-    
+
     // 保存 cgroup_id 存在状态
     let has_cgroup_id = cfg.cgroup_id.is_some();
-    
+
     // 查询 NRI 映射表获取归属信息
     let attribution_info = if let Some(ref table) = cfg.nri_table {
         let pod_uid = cfg.pod.as_ref().and_then(|p| p.uid.as_deref());
@@ -304,7 +359,7 @@ fn build_evidence(
     } else {
         None
     };
-    
+
     let scope = Scope {
         pod: cfg.pod,
         container_id: cfg.container_id,
@@ -313,7 +368,7 @@ fn build_evidence(
         scope_key: scope_key.clone(),
         network_target: None,
     };
-    
+
     // 根据 NRI 映射结果构建归因信息
     let attribution = if let Some(ref info) = attribution_info {
         Attribution {
@@ -328,22 +383,30 @@ fn build_evidence(
         }
     } else {
         Attribution {
-            status: if has_cgroup_id { "nri_mapped".into() } else { "pid_cgroup_fallback".into() },
+            status: if has_cgroup_id {
+                "nri_mapped".into()
+            } else {
+                "pid_cgroup_fallback".into()
+            },
             confidence: Some(if has_cgroup_id { 0.9 } else { 0.6 }),
-            source: if has_cgroup_id { Some("nri".into()) } else { Some("pid_map".into()) },
+            source: if has_cgroup_id {
+                Some("nri".into())
+            } else {
+                Some("pid_map".into())
+            },
             mapping_version: None,
         }
     };
-    
+
     let collection = CollectionMeta {
         collection_id: collection_id.clone(),
         collection_status: collection_status.into(),
         probe_id: probe_id.into(),
         errors,
     };
-    
+
     let evidence_id = make_evidence_id(&cfg.task_id, "syscall_latency", &collection_id, &scope_key);
-    
+
     Evidence {
         schema_version: "evidence.v0.2".into(),
         task_id: cfg.task_id,
@@ -369,13 +432,15 @@ mod tests {
         // Real output from scripts/bpftrace/templates/syscall_latency.bt syscall_exit probe.
         // Contains syscall_id but no syscall_name.
         let line = r#"{"type":"syscall_exit","pid":1234,"comm":"app","syscall_id":7,"duration_us":250,"ret":0,"ts_ms":1700000001}"#;
-        let event: BpftraceSyscallEvent = serde_json::from_str(line).expect("deserialize syscall_exit with id");
+        let event: BpftraceSyscallEvent =
+            serde_json::from_str(line).expect("deserialize syscall_exit with id");
         assert_eq!(event.event_type, "syscall_exit");
         assert_eq!(event.syscall_name, None);
         assert_eq!(event.syscall_id, Some(7));
         assert_eq!(event.latency_us, Some(250));
 
-        let call_name = event.syscall_name
+        let call_name = event
+            .syscall_name
             .or_else(|| event.syscall_id.map(|id| format!("syscall_{id}")))
             .unwrap_or_else(|| "unknown".to_string());
         assert_eq!(call_name, "syscall_7");
@@ -385,11 +450,13 @@ mod tests {
     fn test_legacy_syscall_exit_with_name() {
         // Backward-compatible output that already includes syscall_name.
         let line = r#"{"type":"syscall_exit","pid":1234,"comm":"app","syscall_name":"read","syscall_id":0,"duration_us":150,"ret":0,"ts_ms":1700000002}"#;
-        let event: BpftraceSyscallEvent = serde_json::from_str(line).expect("deserialize syscall_exit with name");
+        let event: BpftraceSyscallEvent =
+            serde_json::from_str(line).expect("deserialize syscall_exit with name");
         assert_eq!(event.event_type, "syscall_exit");
         assert_eq!(event.syscall_name, Some("read".to_string()));
 
-        let call_name = event.syscall_name
+        let call_name = event
+            .syscall_name
             .or_else(|| event.syscall_id.map(|id| format!("syscall_{id}")))
             .unwrap_or_else(|| "unknown".to_string());
         assert_eq!(call_name, "read");
@@ -399,7 +466,8 @@ mod tests {
     fn test_non_syscall_event_ignored() {
         // Stats output line should deserialize without panic and not be treated as syscall_exit.
         let line = r#"{"type":"stats","ts_ms":1700000003}"#;
-        let event: BpftraceSyscallEvent = serde_json::from_str(line).expect("deserialize stats event");
+        let event: BpftraceSyscallEvent =
+            serde_json::from_str(line).expect("deserialize stats event");
         assert_eq!(event.event_type, "stats");
         assert_eq!(event.syscall_name, None);
         assert_eq!(event.syscall_id, None);
@@ -426,8 +494,19 @@ mod tests {
     fn test_syscall_p99_single_element() {
         let mut stats = HashMap::new();
         stats.insert("read".to_string(), vec![5_000]); // 5000 us
-        let evidence = build_evidence(make_test_config(), "scope".to_string(), "cid".to_string(), "probe", stats, vec![], "success");
-        assert_eq!(evidence.metric_summary.get("syscall_latency_p99_ms"), Some(&5.0));
+        let evidence = build_evidence(
+            make_test_config(),
+            "scope".to_string(),
+            "cid".to_string(),
+            "probe",
+            stats,
+            vec![],
+            "success",
+        );
+        assert_eq!(
+            evidence.metric_summary.get("syscall_latency_p99_ms"),
+            Some(&5.0)
+        );
         let top = evidence.top_calls.unwrap();
         assert_eq!(top.by_call[0].p99_latency_ms, Some(5.0));
     }
@@ -437,9 +516,20 @@ mod tests {
         let mut stats = HashMap::new();
         let latencies: Vec<u64> = (1..=50).map(|v| v * 100).collect(); // 100..5000 us
         stats.insert("read".to_string(), latencies);
-        let evidence = build_evidence(make_test_config(), "scope".to_string(), "cid".to_string(), "probe", stats, vec![], "success");
+        let evidence = build_evidence(
+            make_test_config(),
+            "scope".to_string(),
+            "cid".to_string(),
+            "probe",
+            stats,
+            vec![],
+            "success",
+        );
         // Global p99 index = (50 * 99 / 100).min(49) = 49 -> 5000 us = 5.0 ms
-        assert_eq!(evidence.metric_summary.get("syscall_latency_p99_ms"), Some(&5.0));
+        assert_eq!(
+            evidence.metric_summary.get("syscall_latency_p99_ms"),
+            Some(&5.0)
+        );
         let top = evidence.top_calls.unwrap();
         assert_eq!(top.by_call[0].p99_latency_ms, Some(5.0));
     }

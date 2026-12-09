@@ -106,10 +106,18 @@ pub struct FieldMappingConfig {
     pub custom_mappings: HashMap<String, String>,
 }
 
-fn default_type_field() -> String { "type".to_string() }
-fn default_timestamp_field() -> String { "ts_ms".to_string() }
-fn default_pid_field() -> String { "pid".to_string() }
-fn default_comm_field() -> String { "comm".to_string() }
+fn default_type_field() -> String {
+    "type".to_string()
+}
+fn default_timestamp_field() -> String {
+    "ts_ms".to_string()
+}
+fn default_pid_field() -> String {
+    "pid".to_string()
+}
+fn default_comm_field() -> String {
+    "comm".to_string()
+}
 
 impl Default for FieldMappingConfig {
     fn default() -> Self {
@@ -118,7 +126,11 @@ impl Default for FieldMappingConfig {
             timestamp_field: default_timestamp_field(),
             pid_field: default_pid_field(),
             comm_field: default_comm_field(),
-            latency_field_aliases: vec!["latency_us".to_string(), "latency_ms".to_string(), "latency".to_string()],
+            latency_field_aliases: vec![
+                "latency_us".to_string(),
+                "latency_ms".to_string(),
+                "latency".to_string(),
+            ],
             bytes_field_aliases: vec!["bytes".to_string(), "size".to_string(), "len".to_string()],
             custom_mappings: HashMap::new(),
         }
@@ -151,7 +163,9 @@ pub struct BpftraceCollectionConfig {
     pub target_pids: Vec<u32>,
 }
 
-fn default_use_sudo() -> bool { true }
+fn default_use_sudo() -> bool {
+    true
+}
 
 impl Default for BpftraceCollectionConfig {
     fn default() -> Self {
@@ -213,7 +227,9 @@ impl std::fmt::Display for BpftraceAdapterError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::ScriptLoadFailed { message } => write!(f, "Script load failed: {}", message),
-            Self::ParseError { line, reason } => write!(f, "Parse error: {} (line: {})", reason, line),
+            Self::ParseError { line, reason } => {
+                write!(f, "Parse error: {} (line: {})", reason, line)
+            }
             Self::Timeout => write!(f, "Collection timeout"),
             Self::ProcessError { code, message } => {
                 write!(f, "Process error: {} (code: {:?})", message, code)
@@ -271,13 +287,16 @@ impl BpftraceAdapter {
 
         // 解析输出
         let timeout = Duration::from_secs(self.config.duration_sec);
+        let mut saw_control_line = false;
+        let mut timed_out = false;
         for line in reader.lines() {
             if start_time.elapsed() > timeout {
+                timed_out = true;
                 break;
             }
 
             let line_str = match line {
-            Ok(l) => l,
+                Ok(l) => l,
                 Err(e) => {
                     result.stats.dropped_lines += 1;
                     result.errors.push(BpftraceAdapterError::ParseError {
@@ -292,12 +311,19 @@ impl BpftraceAdapter {
 
             // 解析事件
             match self.parse_line(&line_str) {
-                Ok(Some(event)) => {
-                    result.events.push(event);
-                    result.stats.parsed_events += 1;
+                Ok((Some(event), is_control)) => {
+                    if is_control {
+                        saw_control_line = true;
+                    } else {
+                        result.events.push(event);
+                        result.stats.parsed_events += 1;
+                    }
                 }
-                Ok(None) => {
+                Ok((None, is_control)) => {
                     // 忽略非数据事件（start/end等）
+                    if is_control {
+                        saw_control_line = true;
+                    }
                 }
                 Err(e) => {
                     result.stats.dropped_lines += 1;
@@ -306,9 +332,9 @@ impl BpftraceAdapter {
             }
         }
 
-        // 停止进程并校验退出状态
+        // 停止进程并校验退出状态（仅因到达窗口 deadline 而 break 时视为预期停止）
         let parsed = result.events.len();
-        match finalize_bpftrace_child(child, parsed) {
+        match finalize_bpftrace_child(child, parsed, saw_control_line, timed_out) {
             Ok(_stderr_lines) => {}
             Err(e) => {
                 result.errors.push(BpftraceAdapterError::ProcessError {
@@ -325,7 +351,7 @@ impl BpftraceAdapter {
         // 确定状态
         let has_bpftrace_fatal = result.errors.iter().any(|e| {
             matches!(e, BpftraceAdapterError::ProcessError { message, .. }
-                if message.starts_with("BPFTRACE_EXIT_NONZERO") || message.starts_with("BPFTRACE_NO_OUTPUT"))
+                if message.starts_with("BPFTRACE_EXIT_NONZERO") || message.starts_with("BPFTRACE_NO_OUTPUT") || message.starts_with("BPFTRACE_WAIT_FAILED"))
         });
         result.status = if result.errors.is_empty() {
             CollectionStatus::Success
@@ -350,39 +376,50 @@ impl BpftraceAdapter {
 
         cmd.arg(&self.config.script_path)
             .args(&self.config.extra_args);
-        
+
         // 添加目标 PID 过滤（如果指定了 target_pids）
         // bpftrace 支持 -p PID 参数进行进程过滤
         for pid in &self.config.target_pids {
             cmd.arg("-p").arg(pid.to_string());
         }
-        
-        cmd.stdout(Stdio::piped())
-            .stderr(Stdio::piped());
 
-        cmd.spawn().map_err(|e| BpftraceAdapterError::ScriptLoadFailed {
-            message: format!("Failed to spawn bpftrace: {}", e),
-        })
+        cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+
+        cmd.spawn()
+            .map_err(|e| BpftraceAdapterError::ScriptLoadFailed {
+                message: format!("Failed to spawn bpftrace: {}", e),
+            })
     }
 
-    /// 解析单行输出
-    fn parse_line(&self, line: &str) -> Result<Option<BpftraceRawEvent>, BpftraceAdapterError> {
+    /// 解析单行输出。
+    ///
+    /// 返回 `(event, is_control_line)`：
+    /// - 控制行（start/stats/end）返回 `(None, true)`；
+    /// - 空行或无法识别为非控制行时返回 `(None, false)`；
+    /// - 数据事件返回 `(Some(event), false)`。
+    fn parse_line(
+        &self,
+        line: &str,
+    ) -> Result<(Option<BpftraceRawEvent>, bool), BpftraceAdapterError> {
         // 跳过空行
         if line.trim().is_empty() {
-            return Ok(None);
+            return Ok((None, false));
         }
 
         // 解析JSON
-        let json: Value = serde_json::from_str(line).map_err(|e| BpftraceAdapterError::ParseError {
-            line: line.to_string(),
-            reason: format!("JSON parse error: {}", e),
-        })?;
+        let json: Value =
+            serde_json::from_str(line).map_err(|e| BpftraceAdapterError::ParseError {
+                line: line.to_string(),
+                reason: format!("JSON parse error: {}", e),
+            })?;
 
         // 确保是对象
-        let obj = json.as_object().ok_or_else(|| BpftraceAdapterError::ParseError {
-            line: line.to_string(),
-            reason: "Expected JSON object".to_string(),
-        })?;
+        let obj = json
+            .as_object()
+            .ok_or_else(|| BpftraceAdapterError::ParseError {
+                line: line.to_string(),
+                reason: "Expected JSON object".to_string(),
+            })?;
 
         // 提取事件类型
         let event_type = obj
@@ -393,8 +430,11 @@ impl BpftraceAdapter {
 
         // 跳过控制事件
         match event_type {
-            BpftraceEventType::Start | BpftraceEventType::End | BpftraceEventType::Stats | BpftraceEventType::SoftirqStats => {
-                return Ok(None);
+            BpftraceEventType::Start
+            | BpftraceEventType::End
+            | BpftraceEventType::Stats
+            | BpftraceEventType::SoftirqStats => {
+                return Ok((None, true));
             }
             _ => {}
         }
@@ -440,44 +480,51 @@ impl BpftraceAdapter {
             }
         }
 
-        Ok(Some(BpftraceRawEvent {
-            event_type,
-            timestamp_ms,
-            pid,
-            comm,
-            fields,
-        }))
+        Ok((
+            Some(BpftraceRawEvent {
+                event_type,
+                timestamp_ms,
+                pid,
+                comm,
+                fields,
+            }),
+            false,
+        ))
     }
 
     /// 检查指标是否允许通过过滤（白名单优先）
     fn is_metric_allowed(&self, metric_name: &str) -> bool {
         // 如果白名单非空，只允许白名单中的指标
         if !self.config.metric_whitelist.is_empty() {
-            return self.config.metric_whitelist.iter()
+            return self
+                .config
+                .metric_whitelist
+                .iter()
                 .any(|pattern| Self::match_pattern(metric_name, pattern));
         }
-        
+
         // 如果黑名单非空，不允许黑名单中的指标
         if !self.config.metric_blacklist.is_empty() {
-            return !self.config.metric_blacklist.iter()
+            return !self
+                .config
+                .metric_blacklist
+                .iter()
                 .any(|pattern| Self::match_pattern(metric_name, pattern));
         }
-        
+
         // 无过滤，允许所有
         true
     }
-    
+
     /// 简单的通配符匹配（支持*通配符）
     fn match_pattern(name: &str, pattern: &str) -> bool {
         if pattern == "*" || pattern == name {
             return true;
         }
-        if pattern.ends_with("*") {
-            let prefix = &pattern[..pattern.len()-1];
+        if let Some(prefix) = pattern.strip_suffix("*") {
             return name.starts_with(prefix);
         }
-        if pattern.starts_with("*") {
-            let suffix = &pattern[1..];
+        if let Some(suffix) = pattern.strip_prefix("*") {
             return name.ends_with(suffix);
         }
         name == pattern
@@ -542,12 +589,10 @@ impl BpftraceAdapter {
             metrics.insert("bytes_total".to_string(), total);
             metrics.insert("bytes_avg".to_string(), total / bytes.len() as f64);
         }
-        
+
         // 应用指标过滤
         if !self.config.metric_whitelist.is_empty() || !self.config.metric_blacklist.is_empty() {
-            metrics = metrics.into_iter()
-                .filter(|(name, _)| self.is_metric_allowed(name))
-                .collect();
+            metrics.retain(|name, _| self.is_metric_allowed(name));
         }
 
         metrics
@@ -565,8 +610,7 @@ pub fn resolve_script_path(relative_path: &str) -> String {
     }
 
     // 从相对路径提取文件名部分，如 "scripts/bpftrace/block_io/io_latency.bt" -> "block_io/io_latency.bt"
-    let trimmed = relative_path
-        .trim_start_matches("scripts/bpftrace/");
+    let trimmed = relative_path.trim_start_matches("scripts/bpftrace/");
 
     // 回退到系统路径（部署模式）
     let system_path = format!("/usr/share/podflow/bpftrace/{}", trimmed);
@@ -587,18 +631,42 @@ use crate::types::evidence::CollectionError;
 ///
 /// 返回 stderr 文本行；失败时返回 `CollectionError`，
 /// 错误码分别为 `BPFTRACE_EXIT_NONZERO` 或 `BPFTRACE_NO_OUTPUT`。
-/// 根据退出码、已解析行数和 stderr 内容统一校验 bpftrace 执行结果。
+/// 判断事件类型是否为控制行（start/stats/end）。
+///
+/// 控制行不携带业务数据，但证明 bpftrace 已正常启动/运行，用于在健康窗口内
+/// 0 数据事件时区分“合法无数据”与“完全没有输出”。
+pub fn is_control_event_type(event_type: &str) -> bool {
+    matches!(event_type, "start" | "stats" | "end")
+}
+
+/// 根据退出码、已解析行数、是否见过控制行和 stderr 内容统一校验结果。
+///
+/// * `expected_stop` 为 true 时表示这是由采集器主动终止的窗口：信号终止
+///   （exit_code 为 None）或退出码 0 均属正常，只有遇到非零退出码才报错。
 fn check_bpftrace_result(
     exit_code: Option<i32>,
     parsed: usize,
+    saw_control_line: bool,
+    expected_stop: bool,
     stderr_lines: Vec<String>,
 ) -> Result<Vec<String>, CollectionError> {
-    let success = exit_code.map(|c| c == 0).unwrap_or(false);
+    let success = if expected_stop {
+        // 主动停止场景：收到信号（None）或 0 都正常
+        exit_code.is_none_or(|c| c == 0)
+    } else {
+        // 非主动停止：必须有明确 0 退出码
+        exit_code == Some(0)
+    };
+
     if !success {
         return Err(CollectionError {
             code: "BPFTRACE_EXIT_NONZERO".into(),
             message: if stderr_lines.is_empty() {
-                format!("bpftrace exited with non-zero status: {:?}", exit_code)
+                if exit_code.is_none() {
+                    "bpftrace terminated by signal".to_string()
+                } else {
+                    format!("bpftrace exited with non-zero status: {:?}", exit_code)
+                }
             } else {
                 stderr_lines.join("\n")
             },
@@ -607,7 +675,9 @@ fn check_bpftrace_result(
         });
     }
 
-    if parsed == 0 {
+    // NO_OUTPUT：只有在既没有解析到数据、也没有收到任何控制行时才报错。
+    // 阈值型/健康窗口内 0 数据事件是合法结果。
+    if parsed == 0 && !saw_control_line {
         return Err(CollectionError {
             code: "BPFTRACE_NO_OUTPUT".into(),
             message: "bpftrace produced no usable output".into(),
@@ -619,55 +689,136 @@ fn check_bpftrace_result(
     Ok(stderr_lines)
 }
 
-/// 结束 bpftrace 子进程：读 stderr、等待退出码，并统一校验输出。
+/// 结束 bpftrace 子进程：优雅 SIGINT、强制 SIGKILL、有界读取 stderr 并校验结果。
 ///
-/// * `child`    – 已启动的 bpftrace 子进程
-/// * `parsed`   – 已解析出的数据行/事件数
+/// * `child`         – 已启动的 bpftrace 子进程
+/// * `parsed`        – 已解析出的数据行/事件数
+/// * `saw_control_line` – 本次窗口中是否收到过 start/stats/end 控制行
+/// * `expected_stop` – 是否由我方主动结束（超时 break 后调用应为 true）
 ///
 /// 返回 stderr 文本行；失败时返回 `CollectionError`，
-/// 错误码分别为 `BPFTRACE_EXIT_NONZERO` 或 `BPFTRACE_NO_OUTPUT`。
-pub fn finalize_bpftrace_child(mut child: std::process::Child, parsed: usize) -> Result<Vec<String>, CollectionError> {
-    // 进程若仍在运行则结束它，避免 wait 无限阻塞；已结束也继续读取状态
-    let killed = child.kill().is_ok();
+/// 错误码分别为 `BPFTRACE_EXIT_NONZERO`、`BPFTRACE_NO_OUTPUT` 或 `BPFTRACE_WAIT_FAILED`。
+///
+/// # 终止策略说明
+/// 采用 SIGINT（而非 SIGKILL）作为首选终止信号：
+/// - 当启动形式为 `sudo bpftrace ...` 时，sudo 会把 SIGINT 转发给实际 bpftrace 进程，
+///   bpftrace 收到 SIGINT 后执行 END 探针并正常退出，避免产生持有 stderr 写端的孤儿进程。
+/// - 当不使用 sudo 直接启动 bpftrace 时，SIGINT 同样会触发 END 正常退出。
+/// - 若 SIGINT 未在 deadline 内结束，再降级为 SIGKILL 强制回收。
+pub fn finalize_bpftrace_child(
+    mut child: std::process::Child,
+    parsed: usize,
+    saw_control_line: bool,
+    expected_stop: bool,
+) -> Result<Vec<String>, CollectionError> {
+    use std::thread;
 
-    let mut stderr_lines = Vec::new();
-    if let Some(stderr) = child.stderr.take() {
-        let reader = BufReader::new(stderr);
-        for line in reader.lines().flatten() {
-            if !line.trim().is_empty() {
-                stderr_lines.push(line);
-            }
+    // 1) 先尝试优雅 SIGINT，仅在进程仍在运行且尚未退出时发送。
+    let pid = child.id() as i32;
+    if let Ok(None) = child.try_wait() {
+        unsafe {
+            // sudo 会转发 SIGINT 给 bpftrace；bpftrace 收到 SIGINT 后执行 END 正常退出。
+            libc::kill(pid, libc::SIGINT);
         }
     }
 
-    let exit_code = match child.wait() {
-        Ok(status) => status.code(),
-        Err(e) => {
+    // 2) 等待进程退出，带 deadline，避免无限阻塞。
+    let mut last_status: Option<std::process::ExitStatus> = None;
+    let wait_deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < wait_deadline {
+        if let Ok(Some(status)) = child.try_wait() {
+            last_status = Some(status);
+            break;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+
+    // 3) 如果仍未退出，发送 SIGKILL 强制终止并继续等待。
+    if last_status.is_none() {
+        let _ = child.kill();
+        let kill_deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < kill_deadline {
+            if let Ok(Some(status)) = child.try_wait() {
+                last_status = Some(status);
+                break;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    // 4) 若仍无法获取状态，说明 wait 异常。
+    let status = match last_status {
+        Some(s) => s,
+        None => {
             return Err(CollectionError {
                 code: "BPFTRACE_WAIT_FAILED".into(),
-                message: format!("failed to wait bpftrace process: {}", e),
+                message: "bpftrace process did not exit after SIGINT/SIGKILL".into(),
                 retryable: Some(false),
                 detail: None,
             });
         }
     };
 
-    // 如果子进程是被当前函数杀掉的，wait 可能报信号终止（code 为 None），
-    // 这在真实 bpftrace 采集场景属于异常退出，按非零退出处理。
-    if killed && exit_code.is_none() {
-        return Err(CollectionError {
-            code: "BPFTRACE_EXIT_NONZERO".into(),
-            message: if stderr_lines.is_empty() {
-                "bpftrace terminated by signal".into()
-            } else {
-                stderr_lines.join("\n")
-            },
-            retryable: Some(false),
-            detail: Some(serde_json::json!({ "exit_code": exit_code })),
-        });
+    // 5) 带 deadline 读取 stderr。先确保进程已停止，再用非阻塞 IO  drain 残留。
+    let stderr_lines = if let Some(stderr) = child.stderr.take() {
+        drain_stderr_with_deadline(stderr, Duration::from_millis(500))
+    } else {
+        Vec::new()
+    };
+
+    check_bpftrace_result(
+        status.code(),
+        parsed,
+        saw_control_line,
+        expected_stop,
+        stderr_lines,
+    )
+}
+
+/// 将 stderr 管道设为非阻塞，在 deadline 内 drain 所有残留行。
+fn drain_stderr_with_deadline(
+    stderr: std::process::ChildStderr,
+    deadline: Duration,
+) -> Vec<String> {
+    use std::io::Read;
+    use std::os::unix::io::AsRawFd;
+
+    // 设为非阻塞模式，避免孤儿进程持有写端时 read 无限挂起。
+    // fcntl 失败时无法保证非阻塞，直接跳过 drain 并记录，避免退回到无界阻塞读。
+    let fd = stderr.as_raw_fd();
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL, 0) };
+    if flags < 0 {
+        eprintln!("bpftrace stderr fcntl(F_GETFL) failed, skipping drain");
+        return Vec::new();
+    }
+    unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) };
+
+    let start = Instant::now();
+    let mut output = String::new();
+
+    let mut stderr = stderr;
+    while start.elapsed() < deadline {
+        let mut buf = [0u8; 4096];
+        match stderr.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                output.push_str(&String::from_utf8_lossy(&buf[..n]));
+            }
+            Err(e)
+                if e.kind() == std::io::ErrorKind::WouldBlock
+                    || e.kind() == std::io::ErrorKind::Interrupted =>
+            {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(_) => break,
+        }
     }
 
-    check_bpftrace_result(exit_code, parsed, stderr_lines)
+    output
+        .lines()
+        .map(|s| s.to_string())
+        .filter(|s| !s.trim().is_empty())
+        .collect()
 }
 
 /// 计算百分位数
@@ -681,7 +832,7 @@ fn percentile(sorted_data: &[f64], p: f64) -> f64 {
     let index = (p / 100.0) * (sorted.len() as f64 - 1.0);
     let lower = index.floor() as usize;
     let upper = index.ceil() as usize;
-    
+
     if lower == upper {
         sorted[lower]
     } else {
@@ -812,9 +963,18 @@ fn aggregate_softirq_metrics(events: &[BpftraceRawEvent]) -> HashMap<String, f64
     }
 
     // 软中断速率
-    metrics.insert("net_rx_softirq_rate".to_string(), net_rx_count as f64 / duration_secs);
-    metrics.insert("net_tx_softirq_rate".to_string(), net_tx_count as f64 / duration_secs);
-    metrics.insert("total_softirq_rate".to_string(), (net_rx_count + net_tx_count) as f64 / duration_secs);
+    metrics.insert(
+        "net_rx_softirq_rate".to_string(),
+        net_rx_count as f64 / duration_secs,
+    );
+    metrics.insert(
+        "net_tx_softirq_rate".to_string(),
+        net_tx_count as f64 / duration_secs,
+    );
+    metrics.insert(
+        "total_softirq_rate".to_string(),
+        (net_rx_count + net_tx_count) as f64 / duration_secs,
+    );
 
     // 软中断延迟统计
     if !latencies.is_empty() {
@@ -834,15 +994,24 @@ fn aggregate_softirq_metrics(events: &[BpftraceRawEvent]) -> HashMap<String, f64
 
         // 超过 1ms 的延迟事件占比
         let high_latency_count = latencies.iter().filter(|&&v| v > 1000.0).count();
-        metrics.insert("softirq_high_latency_ratio".to_string(), high_latency_count as f64 / latencies.len() as f64);
+        metrics.insert(
+            "softirq_high_latency_ratio".to_string(),
+            high_latency_count as f64 / latencies.len() as f64,
+        );
     }
 
     // ksoftirqd 活动指标
-    metrics.insert("ksoftirqd_wakeup_rate".to_string(), ksoftirqd_wakeups as f64 / duration_secs);
+    metrics.insert(
+        "ksoftirqd_wakeup_rate".to_string(),
+        ksoftirqd_wakeups as f64 / duration_secs,
+    );
 
     // 按 vec 类型的事件计数
     for (vec_name, count) in &vec_counts {
-        metrics.insert(format!("softirq_vec_{}_count", vec_name.to_lowercase()), *count as f64);
+        metrics.insert(
+            format!("softirq_vec_{}_count", vec_name.to_lowercase()),
+            *count as f64,
+        );
     }
 
     metrics
@@ -864,12 +1033,30 @@ mod tests {
 
     #[test]
     fn test_parse_event_type() {
-        assert_eq!(BpftraceEventType::from("io_complete"), BpftraceEventType::IoComplete);
-        assert_eq!(BpftraceEventType::from("tcp_connect"), BpftraceEventType::TcpConnect);
-        assert_eq!(BpftraceEventType::from("softirq_latency"), BpftraceEventType::SoftirqLatency);
-        assert_eq!(BpftraceEventType::from("ksoftirqd_wakeup"), BpftraceEventType::KsoftirqdWakeup);
-        assert_eq!(BpftraceEventType::from("softirq_stats"), BpftraceEventType::SoftirqStats);
-        assert_eq!(BpftraceEventType::from("unknown"), BpftraceEventType::Unknown("unknown".to_string()));
+        assert_eq!(
+            BpftraceEventType::from("io_complete"),
+            BpftraceEventType::IoComplete
+        );
+        assert_eq!(
+            BpftraceEventType::from("tcp_connect"),
+            BpftraceEventType::TcpConnect
+        );
+        assert_eq!(
+            BpftraceEventType::from("softirq_latency"),
+            BpftraceEventType::SoftirqLatency
+        );
+        assert_eq!(
+            BpftraceEventType::from("ksoftirqd_wakeup"),
+            BpftraceEventType::KsoftirqdWakeup
+        );
+        assert_eq!(
+            BpftraceEventType::from("softirq_stats"),
+            BpftraceEventType::SoftirqStats
+        );
+        assert_eq!(
+            BpftraceEventType::from("unknown"),
+            BpftraceEventType::Unknown("unknown".to_string())
+        );
     }
 
     #[test]
@@ -1013,7 +1200,7 @@ mod tests {
 
     #[test]
     fn test_check_bpftrace_result_nonzero() {
-        let result = check_bpftrace_result(Some(1), 0, vec!["bpftrace failed".into()]);
+        let result = check_bpftrace_result(Some(1), 0, false, true, vec!["bpftrace failed".into()]);
         assert!(result.is_err());
         let err = result.unwrap_err();
         assert_eq!(err.code, "BPFTRACE_EXIT_NONZERO");
@@ -1022,8 +1209,121 @@ mod tests {
 
     #[test]
     fn test_check_bpftrace_result_no_output() {
-        let result = check_bpftrace_result(Some(0), 0, vec![]);
+        let result = check_bpftrace_result(Some(0), 0, false, true, vec![]);
         assert!(result.is_err());
         assert_eq!(result.unwrap_err().code, "BPFTRACE_NO_OUTPUT");
+    }
+
+    #[test]
+    fn test_check_bpftrace_result_control_line_no_data_is_success() {
+        // 收到控制行但 0 数据事件：健康窗口内的合法结果
+        let result = check_bpftrace_result(Some(0), 0, true, true, vec![]);
+        assert!(result.is_ok());
+    }
+
+    #[test]
+    fn test_finalize_bpftrace_child_expected_stop() {
+        // 模拟 bpftrace 输出控制行后长时间 sleep，采集器主动停止。
+        // 用 sh 代替真实 bpftrace/sudo，验证 finalize 不会误报并能在限定时间内返回。
+        let child = std::process::Command::new("sh")
+            .arg("-c")
+            .arg("echo '{\"type\":\"start\"}'; sleep 30")
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("failed to spawn sh");
+
+        // 让控制行有机会输出
+        std::thread::sleep(std::time::Duration::from_millis(100));
+
+        let result = std::panic::catch_unwind(|| finalize_bpftrace_child(child, 0, true, true));
+
+        assert!(result.is_ok(), "finalize_bpftrace_child should not panic");
+        let inner = result.unwrap();
+        assert!(
+            inner.is_ok(),
+            "expected stop with control line should return Ok: {:?}",
+            inner
+        );
+    }
+
+    #[test]
+    fn test_finalize_bpftrace_child_unexpected_nonzero_exit() {
+        // 模拟 bpftrace 意外非零退出
+        let child = std::process::Command::new("sh")
+            .arg("-c")
+            .arg("echo '{\"type\":\"start\"}'; exit 1")
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("failed to spawn sh");
+
+        // 等待子进程自然退出
+        std::thread::sleep(std::time::Duration::from_millis(200));
+
+        let result = finalize_bpftrace_child(child, 0, false, false);
+        assert!(
+            result.is_err(),
+            "unexpected non-zero exit should return Err"
+        );
+        assert_eq!(result.unwrap_err().code, "BPFTRACE_EXIT_NONZERO");
+    }
+
+    #[test]
+    fn test_finalize_bpftrace_child_signal_death_is_failure() {
+        // 模拟 bpftrace 在窗口内被 OOM killer 或 SIGSEGV 崩溃提前退出：
+        // 输出 start 控制行后自杀，EOF 提前退出且非预期停止，应判为失败。
+        let child = std::process::Command::new("sh")
+            .arg("-c")
+            .arg("echo '{\"type\":\"start\"}'; sleep 0.2; kill -SEGV $$")
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("failed to spawn sh");
+
+        // 让子进程有时间输出 start 并自杀
+        std::thread::sleep(std::time::Duration::from_millis(500));
+
+        let result = finalize_bpftrace_child(child, 0, true, false);
+        assert!(
+            result.is_err(),
+            "signal death before expected stop should return Err"
+        );
+        assert_eq!(result.unwrap_err().code, "BPFTRACE_EXIT_NONZERO");
+    }
+
+    #[test]
+    fn test_finalize_bpftrace_child_no_output_any_line() {
+        // 没有任何输出行，0 数据，应返回 NO_OUTPUT
+        let child = std::process::Command::new("sh")
+            .arg("-c")
+            .arg("exit 0")
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("failed to spawn sh");
+
+        std::thread::sleep(std::time::Duration::from_millis(50));
+
+        let result = finalize_bpftrace_child(child, 0, false, true);
+        assert!(result.is_err(), "no output should return Err");
+        assert_eq!(result.unwrap_err().code, "BPFTRACE_NO_OUTPUT");
+    }
+
+    #[test]
+    fn test_finalize_bpftrace_child_control_line_no_data_is_success() {
+        // 有控制行无数据：应返回 success（不挂起）
+        let child = std::process::Command::new("sh")
+            .arg("-c")
+            .arg("echo '{\"type\":\"start\"}'; sleep 30")
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("failed to spawn sh");
+
+        std::thread::sleep(std::time::Duration::from_millis(100));
+
+        let result = finalize_bpftrace_child(child, 0, true, true);
+        assert!(result.is_ok(), "control line + no data should be success");
     }
 }

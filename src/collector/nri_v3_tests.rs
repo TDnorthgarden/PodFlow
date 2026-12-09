@@ -8,11 +8,11 @@
 
 #[cfg(test)]
 mod tests {
-    use crate::collector::nri_mapping_v2::NriMappingTableV2;
-    use crate::collector::nri_mapping_v2::{NriEvent, NriPodEvent, NriContainerInfo};
-    use crate::collector::nri_v3::{NriV3, NriV3Config, CapacityConfig};
-    use crate::collector::nri_persist::PersistConfig;
     use crate::collector::nri_batch::BatchProcessorConfig;
+    use crate::collector::nri_mapping_v2::NriMappingTableV2;
+    use crate::collector::nri_mapping_v2::{NriContainerInfo, NriEvent, NriPodEvent};
+    use crate::collector::nri_persist::PersistConfig;
+    use crate::collector::nri_v3::{CapacityConfig, NriV3, NriV3Config};
     use crate::collector::nri_version::EventVersionManager;
     use std::sync::Arc;
     use tokio::time::{sleep, Duration};
@@ -68,7 +68,9 @@ mod tests {
         assert_eq!(containers[0].container_id, "container-1");
 
         // 测试删除
-        let delete_event = NriEvent::Delete { pod_uid: pod_uid.clone() };
+        let delete_event = NriEvent::Delete {
+            pod_uid: pod_uid.clone(),
+        };
         table.update_from_nri(delete_event).unwrap();
         assert!(table.get_pod_details(&pod_uid).is_none());
     }
@@ -133,9 +135,7 @@ mod tests {
         // 100 个并发任务生成版本
         for _ in 0..100 {
             let vm_clone = Arc::clone(&vm);
-            let handle = tokio::spawn(async move {
-                vm_clone.generate_version()
-            });
+            let handle = tokio::spawn(async move { vm_clone.generate_version() });
             handles.push(handle);
         }
 

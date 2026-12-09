@@ -13,8 +13,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::mpsc;
 
-use super::nri_mapping_v2::{NriEvent, NriPodEvent, NriContainerInfo};
 use super::nri_mapping_v2::NriMappingTableV2;
+use super::nri_mapping_v2::{NriContainerInfo, NriEvent, NriPodEvent};
 
 /// Unix Socket 配置
 #[derive(Debug, Clone)]
@@ -67,7 +67,10 @@ impl NriUnixSocketAdapter {
 
         // 清理旧 socket 文件
         if path.exists() {
-            tracing::info!("[NriSocket] Removing old socket file: {}", self.config.socket_path);
+            tracing::info!(
+                "[NriSocket] Removing old socket file: {}",
+                self.config.socket_path
+            );
             tokio::fs::remove_file(path).await?;
         }
 
@@ -80,12 +83,19 @@ impl NriUnixSocketAdapter {
         let listener = UnixListener::bind(path)?;
         tracing::info!(
             "[NriSocket] Listening at {} (backlog: {})",
-            self.config.socket_path, self.config.backlog
+            self.config.socket_path,
+            self.config.backlog
         );
 
         // 设置权限
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(self.config.permissions))?;
-        tracing::info!("[NriSocket] Socket permissions set to {:o}", self.config.permissions);
+        std::fs::set_permissions(
+            path,
+            std::fs::Permissions::from_mode(self.config.permissions),
+        )?;
+        tracing::info!(
+            "[NriSocket] Socket permissions set to {:o}",
+            self.config.permissions
+        );
 
         // 接受连接循环
         loop {
@@ -96,7 +106,9 @@ impl NriUnixSocketAdapter {
                     let buffer_size = self.config.recv_buffer_size;
 
                     tokio::spawn(async move {
-                        if let Err(e) = handle_connection(stream, event_tx, table, buffer_size).await {
+                        if let Err(e) =
+                            handle_connection(stream, event_tx, table, buffer_size).await
+                        {
                             tracing::error!("[NriSocket] Connection handler error: {}", e);
                         }
                     });
@@ -164,7 +176,7 @@ async fn handle_connection(
 }
 
 /// NRI 帧格式
-/// 
+///
 /// 简单二进制帧格式：
 /// - 4 bytes: 魔数 (0x4E524900 = "NRI\0")
 /// - 4 bytes: 事件数量 (u32, big-endian)
@@ -189,12 +201,6 @@ async fn handle_connection(
 ///
 /// 简化版：使用 JSON Lines 格式（更易调试）
 #[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
-struct NriFrame {
-    version: u32,
-    events: Vec<NriFrameEvent>,
-}
-
-#[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
 struct NriFrameEvent {
     event_type: String, // "ADD", "UPDATE", "DELETE"
     pod_uid: String,
@@ -211,7 +217,7 @@ struct NriFrameContainer {
 }
 
 /// 解析 NRI 帧（JSON Lines 格式）
-/// 
+///
 /// 每行一个 JSON 对象，支持批量传输
 fn parse_nri_frame(data: &[u8]) -> Result<Vec<NriEvent>, String> {
     let text = String::from_utf8_lossy(data);
@@ -224,8 +230,8 @@ fn parse_nri_frame(data: &[u8]) -> Result<Vec<NriEvent>, String> {
         }
 
         // 尝试解析为帧事件
-        let frame_event: NriFrameEvent = serde_json::from_str(line)
-            .map_err(|e| format!("JSON parse error: {}", e))?;
+        let frame_event: NriFrameEvent =
+            serde_json::from_str(line).map_err(|e| format!("JSON parse error: {}", e))?;
 
         // 转换为内部事件格式
         let event = match frame_event.event_type.as_str() {
@@ -247,13 +253,13 @@ fn parse_nri_frame(data: &[u8]) -> Result<Vec<NriEvent>, String> {
                     containers,
                 })
             }
-            "DELETE" | "Delete" => {
-                NriEvent::Delete {
-                    pod_uid: frame_event.pod_uid,
-                }
-            }
+            "DELETE" | "Delete" => NriEvent::Delete {
+                pod_uid: frame_event.pod_uid,
+            },
             "REMOVE_CONTAINER" | "RemoveContainer" => {
-                let container_id = frame_event.containers.first()
+                let container_id = frame_event
+                    .containers
+                    .first()
                     .map(|c| c.container_id.clone())
                     .unwrap_or_default();
                 NriEvent::RemoveContainer {
@@ -295,28 +301,27 @@ fn serialize_nri_event(event: &NriEvent) -> Result<String, serde_json::Error> {
                 containers,
             }
         }
-        NriEvent::Delete { pod_uid } => {
-            NriFrameEvent {
-                event_type: "DELETE".to_string(),
-                pod_uid: pod_uid.clone(),
-                pod_name: String::new(),
-                namespace: String::new(),
-                containers: vec![],
-            }
-        }
-        NriEvent::RemoveContainer { pod_uid, container_id } => {
-            NriFrameEvent {
-                event_type: "REMOVE_CONTAINER".to_string(),
-                pod_uid: pod_uid.clone(),
-                pod_name: String::new(),
-                namespace: String::new(),
-                containers: vec![NriFrameContainer {
-                    container_id: container_id.clone(),
-                    cgroup_ids: vec![],
-                    pids: vec![],
-                }],
-            }
-        }
+        NriEvent::Delete { pod_uid } => NriFrameEvent {
+            event_type: "DELETE".to_string(),
+            pod_uid: pod_uid.clone(),
+            pod_name: String::new(),
+            namespace: String::new(),
+            containers: vec![],
+        },
+        NriEvent::RemoveContainer {
+            pod_uid,
+            container_id,
+        } => NriFrameEvent {
+            event_type: "REMOVE_CONTAINER".to_string(),
+            pod_uid: pod_uid.clone(),
+            pod_name: String::new(),
+            namespace: String::new(),
+            containers: vec![NriFrameContainer {
+                container_id: container_id.clone(),
+                cgroup_ids: vec![],
+                pids: vec![],
+            }],
+        },
     };
 
     serde_json::to_string(&frame_event)
@@ -358,7 +363,7 @@ impl std::error::Error for SocketError {
 }
 
 /// 启动事件处理任务
-/// 
+///
 /// 从 channel 接收事件并批量处理
 pub fn start_event_processor(
     mut event_rx: mpsc::Receiver<NriEvent>,
@@ -372,7 +377,7 @@ pub fn start_event_processor(
             if let Some(vm) = version_mgr.as_deref() {
                 let pod_uid = match &event {
                     NriEvent::AddOrUpdate(pod) => &pod.pod_uid,
-                    NriEvent::Delete { pod_uid } => &pod_uid,
+                    NriEvent::Delete { pod_uid } => pod_uid,
                     NriEvent::RemoveContainer { pod_uid, .. } => pod_uid,
                 };
 
@@ -381,11 +386,18 @@ pub fn start_event_processor(
                     Ok(true) => {
                         // 版本检查通过，发送到V3批量处理器
                         if let Err(e) = batch_tx.try_send(event) {
-                            tracing::error!("[NriSocket] Failed to send event to V3 batch processor: {:?}", e);
+                            tracing::error!(
+                                "[NriSocket] Failed to send event to V3 batch processor: {:?}",
+                                e
+                            );
                         }
                     }
                     Ok(false) => {
-                        tracing::warn!("[NriSocket] Event version {} is stale for pod {}, skipping", version, pod_uid);
+                        tracing::warn!(
+                            "[NriSocket] Event version {} is stale for pod {}, skipping",
+                            version,
+                            pod_uid
+                        );
                     }
                     Err(e) => {
                         tracing::error!("[NriSocket] Version check failed: {:?}", e);
@@ -394,7 +406,10 @@ pub fn start_event_processor(
             } else {
                 // 无版本控制，直接发送到V3批量处理器
                 if let Err(e) = batch_tx.try_send(event) {
-                    tracing::error!("[NriSocket] Failed to send event to V3 batch processor: {:?}", e);
+                    tracing::error!(
+                        "[NriSocket] Failed to send event to V3 batch processor: {:?}",
+                        e
+                    );
                 }
             }
         }

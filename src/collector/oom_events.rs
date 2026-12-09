@@ -2,12 +2,12 @@
 //!
 //! 监听内核 OOM Kill 事件，自动触发故障诊断
 
-use crate::types::error::PodflowError;
-use crate::collector::nri_mapping_v2::NriMappingTableV2;
 use crate::collector::nri_mapping_v2::AttributionInfo;
+use crate::collector::nri_mapping_v2::NriMappingTableV2;
+use crate::types::error::PodflowError;
 use serde::Deserialize;
-use std::process::{Command, Stdio};
 use std::io::{BufRead, BufReader};
+use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc;
@@ -81,10 +81,12 @@ impl OomEventListener {
         let (tx, mut rx) = mpsc::channel::<OomEvent>(100);
 
         // 启动 bpftrace 监听 OOM 事件
-        let script_path = "scripts/bpftrace/templates/oom_events.bt";
+        let script_path = crate::collector::bpftrace_adapter::resolve_script_path(
+            "scripts/bpftrace/templates/oom_events.bt",
+        );
 
         let mut child = match Command::new("sudo")
-            .args(["bpftrace", script_path])
+            .args(["bpftrace", &script_path])
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
@@ -108,12 +110,13 @@ impl OomEventListener {
 
         // 在独立线程中读取 bpftrace 输出
         std::thread::spawn(move || {
-            for line in reader.lines() {
-                if let Ok(line_str) = line {
-                    if let Ok(event) = serde_json::from_str::<OomEvent>(&line_str) {
-                        if event.event_type == "oom_kill" {
-                            let _ = tx_clone.try_send(event);
-                        }
+            // 使用 filter_map(Result::ok) 跳过单行读取错误，保持监听不中断。
+            // map_while(Result::ok) 会在首次遇到错误时终止迭代，导致 OOM 监听静默失效。
+            #[allow(clippy::lines_filter_map_ok)]
+            for line_str in reader.lines().filter_map(Result::ok) {
+                if let Ok(event) = serde_json::from_str::<OomEvent>(&line_str) {
+                    if event.event_type == "oom_kill" {
+                        let _ = tx_clone.try_send(event);
                     }
                 }
             }
@@ -121,10 +124,7 @@ impl OomEventListener {
 
         // 处理 OOM 事件
         while let Some(event) = rx.recv().await {
-            tracing::warn!(
-                "OOM Kill detected: pid={}, comm={}",
-                event.pid, event.comm
-            );
+            tracing::warn!("OOM Kill detected: pid={}, comm={}", event.pid, event.comm);
 
             let _ = self.handle_oom_event(event).await;
         }
@@ -135,10 +135,17 @@ impl OomEventListener {
     /// 处理单个 OOM 事件
     async fn handle_oom_event(&self, event: OomEvent) -> Result<(), PodflowError> {
         // 通过 PID 查询归属信息
-        let attribution = match self.nri_table.resolve_attribution(None, None, Some(event.pid)) {
+        let attribution = match self
+            .nri_table
+            .resolve_attribution(None, None, Some(event.pid))
+        {
             Ok(info) => info,
             Err(e) => {
-                tracing::warn!("Could not resolve attribution for PID {}: {:?}", event.pid, e);
+                tracing::warn!(
+                    "Could not resolve attribution for PID {}: {:?}",
+                    event.pid,
+                    e
+                );
                 // 即使没有归属信息，也尝试触发诊断
                 AttributionInfo {
                     pod_uid: None,
@@ -175,8 +182,11 @@ impl OomEventListener {
     /// 检查是否在冷却期
     fn is_in_cooldown(&self, key: &str, now_ms: u64) -> Result<bool, PodflowError> {
         let cooldown_ms = self.config.cooldown_secs * 1000;
-        let triggers = self.last_trigger.lock().map_err(|_| PodflowError::lock_error("Failed to acquire lock"))?;
-        
+        let triggers = self
+            .last_trigger
+            .lock()
+            .map_err(|_| PodflowError::lock_error("Failed to acquire lock"))?;
+
         if let Some(&last_time) = triggers.get(key) {
             Ok((now_ms - last_time) < cooldown_ms)
         } else {
@@ -186,7 +196,10 @@ impl OomEventListener {
 
     /// 记录触发时间
     fn record_trigger(&self, key: &str, ts_ms: u64) -> Result<(), PodflowError> {
-        let mut triggers = self.last_trigger.lock().map_err(|_| PodflowError::lock_error("Failed to acquire lock"))?;
+        let mut triggers = self
+            .last_trigger
+            .lock()
+            .map_err(|_| PodflowError::lock_error("Failed to acquire lock"))?;
         triggers.insert(key.to_string(), ts_ms);
         Ok(())
     }
@@ -225,7 +238,7 @@ impl OomEventListener {
         });
 
         let url = format!("{}/v1/diagnostics:trigger", self.config.server_url);
-        
+
         tracing::info!("Triggering OOM diagnosis for PID {} at {}", event.pid, url);
 
         match reqwest::Client::new()

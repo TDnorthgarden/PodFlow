@@ -40,7 +40,8 @@ _podflow_completion() {
 }
 
 complete -F _podflow_completion podflow
-"#.to_string()
+"#
+    .to_string()
 }
 
 /// Generate zsh completion script
@@ -72,7 +73,8 @@ _podflow() {
             ;;
     esac
 }
-"#.to_string()
+"#
+    .to_string()
 }
 
 /// Generate fish completion script
@@ -97,15 +99,21 @@ command completion
 command config
 command health
 ' -p 'podflow'
-"#.to_string()
+"#
+    .to_string()
 }
 
 /// Generate completion script based on shell type
-pub fn generate_completion_script(shell: &str) -> Result<String, crate::types::error::PodflowError> {
+pub fn generate_completion_script(
+    shell: &str,
+) -> Result<String, crate::types::error::PodflowError> {
     match shell {
         "bash" => Ok(generate_bash_completion()),
         "zsh" => Ok(generate_zsh_completion()),
         "fish" => Ok(generate_fish_completion()),
-        _ => Err(crate::types::error::PodflowError::InvalidInput(format!("Unsupported shell: {}", shell))),
+        _ => Err(crate::types::error::PodflowError::InvalidInput(format!(
+            "Unsupported shell: {}",
+            shell
+        ))),
     }
 }

@@ -12,18 +12,18 @@
 //!
 //! 同时实现了 Runtime 客户端接口，用于向 containerd 注册插件。
 
-use crate::types::error::PodflowError;
 use crate::metrics::UnifiedMetrics;
+use crate::types::error::PodflowError;
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::sync::Arc;
-use std::os::unix::fs::PermissionsExt;
 use std::time::{Duration, Instant};
 use tokio::net::UnixListener;
 use tokio::sync::{mpsc, RwLock};
 use tokio::time::sleep;
 use tokio_stream::wrappers::UnixListenerStream;
 use tonic::{Request, Response, Status};
-use tracing::{debug, error, info, warn, instrument};
+use tracing::{debug, error, info, instrument, warn};
 
 // 从 protobuf 生成的代码
 pub mod nri_proto {
@@ -31,19 +31,15 @@ pub mod nri_proto {
 }
 
 use nri_proto::{
-    ConfigureRequest, ConfigureResponse,
-    CreateContainerRequest, CreateContainerResponse,
-    UpdateContainerRequest, UpdateContainerResponse,
-    StopContainerRequest, StopContainerResponse,
-    SynchronizeRequest, SynchronizeResponse,
-    RegisterPluginRequest,
-    UnregisterPluginRequest,
     plugin_server::{Plugin, PluginServer},
     runtime_client::RuntimeClient,
+    ConfigureRequest, ConfigureResponse, CreateContainerRequest, CreateContainerResponse,
+    RegisterPluginRequest, StopContainerRequest, StopContainerResponse, SynchronizeRequest,
+    SynchronizeResponse, UnregisterPluginRequest, UpdateContainerRequest, UpdateContainerResponse,
 };
 
-use super::nri_mapping_v2::{NriContainerInfo, NriEvent, NriPodEvent};
 use super::nri_mapping_v2::NriMappingTableV2;
+use super::nri_mapping_v2::{NriContainerInfo, NriEvent, NriPodEvent};
 
 /// Containerd NRI Plugin 配置
 #[derive(Debug, Clone)]
@@ -117,35 +113,39 @@ impl ContainerdNriConfig {
         // 验证 socket 路径
         if self.socket_path.is_empty() {
             return Err(ConfigValidationError::InvalidSocketPath(
-                "socket_path cannot be empty".to_string()
+                "socket_path cannot be empty".to_string(),
             ));
         }
-        
+
         if !self.socket_path.ends_with(".sock") {
-            warn!("[ContainerdNri] socket_path does not end with .sock: {}", self.socket_path);
+            warn!(
+                "[ContainerdNri] socket_path does not end with .sock: {}",
+                self.socket_path
+            );
         }
-        
+
         // 验证插件名称
         if self.plugin_name.is_empty() {
             return Err(ConfigValidationError::InvalidPluginName(
-                "plugin_name cannot be empty".to_string()
+                "plugin_name cannot be empty".to_string(),
             ));
         }
-        
+
         // 验证插件索引
         if self.plugin_idx.len() != 2 || !self.plugin_idx.chars().all(|c| c.is_ascii_digit()) {
-            return Err(ConfigValidationError::InvalidPluginIdx(
-                format!("plugin_idx must be 2 digits, got: {}", self.plugin_idx)
-            ));
+            return Err(ConfigValidationError::InvalidPluginIdx(format!(
+                "plugin_idx must be 2 digits, got: {}",
+                self.plugin_idx
+            )));
         }
-        
+
         // 验证运行时 socket 路径（如果启用自动注册）
         if self.auto_register && self.runtime_socket_path.is_empty() {
             return Err(ConfigValidationError::InvalidRuntimeSocket(
-                "runtime_socket_path cannot be empty when auto_register is enabled".to_string()
+                "runtime_socket_path cannot be empty when auto_register is enabled".to_string(),
             ));
         }
-        
+
         info!("[ContainerdNri] Config validation passed");
         Ok(())
     }
@@ -168,61 +168,72 @@ impl Default for ContainerdNriConfig {
 
 impl ContainerdNriConfig {
     /// 从环境变量创建配置
-    /// 支持的环境变量：
-    /// - NUTS_NRI_SOCKET_PATH: Unix Socket 路径
-    /// - NUTS_NRI_PLUGIN_NAME: 插件名称
-    /// - NUTS_NRI_PLUGIN_IDX: 插件索引 (00-99)
-    /// - NUTS_NRI_VERSION: NRI 协议版本
-    /// - NUTS_NRI_AUTO_REGISTER: 是否自动注册 (true/false)
-    /// - NUTS_NRI_RUNTIME_SOCKET: containerd NRI 套接字路径
+    /// 支持的环境变量（旧名 NUTS_NRI_* 仍兼容）：
+    /// - PODFLOW_NRI_SOCKET_PATH: Unix Socket 路径
+    /// - PODFLOW_NRI_PLUGIN_NAME: 插件名称
+    /// - PODFLOW_NRI_PLUGIN_IDX: 插件索引 (00-99)
+    /// - PODFLOW_NRI_VERSION: NRI 协议版本
+    /// - PODFLOW_NRI_AUTO_REGISTER: 是否自动注册 (true/false)
+    /// - PODFLOW_NRI_RUNTIME_SOCKET: containerd NRI 套接字路径
     pub fn from_env() -> Result<Self, ConfigValidationError> {
-        use std::env;
-        
         let mut config = Self::default();
-        
-        // 从环境变量读取基本配置
-        if let Ok(val) = env::var("NUTS_NRI_SOCKET_PATH") {
+
+        // 从环境变量读取基本配置（新名 PODFLOW_NRI_*，兼容旧名 NUTS_NRI_*）
+        if let Some(val) =
+            crate::utils::env::var_legacy("PODFLOW_NRI_SOCKET_PATH", "NUTS_NRI_SOCKET_PATH")
+        {
             if !val.is_empty() {
                 config.socket_path = val;
             }
         }
-        
-        if let Ok(val) = env::var("NUTS_NRI_PLUGIN_NAME") {
+
+        if let Some(val) =
+            crate::utils::env::var_legacy("PODFLOW_NRI_PLUGIN_NAME", "NUTS_NRI_PLUGIN_NAME")
+        {
             if !val.is_empty() {
                 config.plugin_name = val;
             }
         }
-        
-        if let Ok(val) = env::var("NUTS_NRI_PLUGIN_IDX") {
+
+        if let Some(val) =
+            crate::utils::env::var_legacy("PODFLOW_NRI_PLUGIN_IDX", "NUTS_NRI_PLUGIN_IDX")
+        {
             if !val.is_empty() {
                 config.plugin_idx = val;
             }
         }
-        
-        if let Ok(val) = env::var("NUTS_NRI_VERSION") {
+
+        if let Some(val) = crate::utils::env::var_legacy("PODFLOW_NRI_VERSION", "NUTS_NRI_VERSION")
+        {
             if !val.is_empty() {
                 config.nri_version = val;
             }
         }
-        
-        if let Ok(val) = env::var("NUTS_NRI_AUTO_REGISTER") {
-            config.auto_register = val.parse().unwrap_or(true);
+
+        if let Some(val) =
+            crate::utils::env::var_legacy("PODFLOW_NRI_AUTO_REGISTER", "NUTS_NRI_AUTO_REGISTER")
+        {
+            if !val.is_empty() {
+                config.auto_register = val.parse().unwrap_or(true);
+            }
         }
-        
-        if let Ok(val) = env::var("NUTS_NRI_RUNTIME_SOCKET") {
+
+        if let Some(val) =
+            crate::utils::env::var_legacy("PODFLOW_NRI_RUNTIME_SOCKET", "NUTS_NRI_RUNTIME_SOCKET")
+        {
             if !val.is_empty() {
                 config.runtime_socket_path = val;
             }
         }
-        
+
         info!("[ContainerdNri] Configuration loaded from environment variables");
-        
+
         // 验证配置
         config.validate()?;
-        
+
         Ok(config)
     }
-    
+
     /// 创建配置（优先从环境变量读取，失败则使用默认值）
     pub fn from_env_or_default() -> Self {
         match Self::from_env() {
@@ -231,7 +242,10 @@ impl ContainerdNriConfig {
                 config
             }
             Err(e) => {
-                warn!("[ContainerdNri] Failed to load from environment ({}), using defaults", e);
+                warn!(
+                    "[ContainerdNri] Failed to load from environment ({}), using defaults",
+                    e
+                );
                 let config = Self::default();
                 if let Err(e) = config.validate() {
                     error!("[ContainerdNri] Default config validation failed: {}", e);
@@ -258,25 +272,61 @@ impl ContainerdNriConfig {
             },
             circuit_breaker_config: CircuitBreakerConfig {
                 failure_threshold: nri.circuit_breaker.failure_threshold,
-                reset_timeout: std::time::Duration::from_secs(nri.circuit_breaker.reset_timeout_secs),
+                reset_timeout: std::time::Duration::from_secs(
+                    nri.circuit_breaker.reset_timeout_secs,
+                ),
                 half_open_max_calls: nri.circuit_breaker.half_open_max_calls,
             },
         };
 
-        // 环境变量覆盖
-        use std::env;
-        if let Ok(val) = env::var("NUTS_NRI_SOCKET_PATH") {
-            if !val.is_empty() { config.socket_path = val; }
+        // 环境变量覆盖（新名 PODFLOW_NRI_*，兼容旧名 NUTS_NRI_*）
+        if let Some(val) =
+            crate::utils::env::var_legacy("PODFLOW_NRI_SOCKET_PATH", "NUTS_NRI_SOCKET_PATH")
+        {
+            if !val.is_empty() {
+                config.socket_path = val;
+            }
         }
-        if let Ok(val) = env::var("NUTS_NRI_PLUGIN_NAME") {
-            if !val.is_empty() { config.plugin_name = val; }
+        if let Some(val) =
+            crate::utils::env::var_legacy("PODFLOW_NRI_PLUGIN_NAME", "NUTS_NRI_PLUGIN_NAME")
+        {
+            if !val.is_empty() {
+                config.plugin_name = val;
+            }
         }
-        if let Ok(val) = env::var("NUTS_NRI_RUNTIME_SOCKET") {
-            if !val.is_empty() { config.runtime_socket_path = val; }
+        if let Some(val) =
+            crate::utils::env::var_legacy("PODFLOW_NRI_PLUGIN_IDX", "NUTS_NRI_PLUGIN_IDX")
+        {
+            if !val.is_empty() {
+                config.plugin_idx = val;
+            }
+        }
+        if let Some(val) = crate::utils::env::var_legacy("PODFLOW_NRI_VERSION", "NUTS_NRI_VERSION")
+        {
+            if !val.is_empty() {
+                config.nri_version = val;
+            }
+        }
+        if let Some(val) =
+            crate::utils::env::var_legacy("PODFLOW_NRI_AUTO_REGISTER", "NUTS_NRI_AUTO_REGISTER")
+        {
+            if !val.is_empty() {
+                config.auto_register = val.parse().unwrap_or(true);
+            }
+        }
+        if let Some(val) =
+            crate::utils::env::var_legacy("PODFLOW_NRI_RUNTIME_SOCKET", "NUTS_NRI_RUNTIME_SOCKET")
+        {
+            if !val.is_empty() {
+                config.runtime_socket_path = val;
+            }
         }
 
         if let Err(e) = config.validate() {
-            warn!("[ContainerdNri] Config from nri section validation failed: {}", e);
+            warn!(
+                "[ContainerdNri] Config from nri section validation failed: {}",
+                e
+            );
         }
 
         info!("[ContainerdNri] Configuration loaded from config.yaml nri section (with env overrides)");
@@ -300,9 +350,9 @@ pub enum ConfigValidationError {
 /// 熔断器状态
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CircuitBreakerState {
-    Closed,      // 正常状态
-    Open,        // 熔断状态，拒绝请求
-    HalfOpen,    // 半开状态，测试恢复
+    Closed,   // 正常状态
+    Open,     // 熔断状态，拒绝请求
+    HalfOpen, // 半开状态，测试恢复
 }
 
 /// 熔断器
@@ -330,17 +380,23 @@ impl CircuitBreaker {
         let state = *self.state.read().await;
         match state {
             CircuitBreakerState::HalfOpen => {
-                let successes = self.success_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                let successes = self
+                    .success_count
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                    + 1;
                 if successes >= self.config.half_open_max_calls {
                     let mut state = self.state.write().await;
                     *state = CircuitBreakerState::Closed;
-                    self.failure_count.store(0, std::sync::atomic::Ordering::SeqCst);
-                    self.success_count.store(0, std::sync::atomic::Ordering::SeqCst);
+                    self.failure_count
+                        .store(0, std::sync::atomic::Ordering::SeqCst);
+                    self.success_count
+                        .store(0, std::sync::atomic::Ordering::SeqCst);
                     info!("[CircuitBreaker] State changed to Closed");
                 }
             }
             CircuitBreakerState::Closed => {
-                self.failure_count.store(0, std::sync::atomic::Ordering::SeqCst);
+                self.failure_count
+                    .store(0, std::sync::atomic::Ordering::SeqCst);
             }
             _ => {}
         }
@@ -353,13 +409,19 @@ impl CircuitBreaker {
 
         match state {
             CircuitBreakerState::Closed => {
-                let failures = self.failure_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                let failures = self
+                    .failure_count
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                    + 1;
                 if failures >= self.config.failure_threshold {
                     let mut state = self.state.write().await;
                     *state = CircuitBreakerState::Open;
                     *self.last_failure_time.write().await = Some(Instant::now());
                     new_state = CircuitBreakerState::Open;
-                    warn!("[CircuitBreaker] State changed to Open after {} failures", failures);
+                    warn!(
+                        "[CircuitBreaker] State changed to Open after {} failures",
+                        failures
+                    );
                 }
             }
             CircuitBreakerState::HalfOpen => {
@@ -387,7 +449,8 @@ impl CircuitBreaker {
                     if last.elapsed() >= self.config.reset_timeout {
                         let mut state = self.state.write().await;
                         *state = CircuitBreakerState::HalfOpen;
-                        self.success_count.store(0, std::sync::atomic::Ordering::SeqCst);
+                        self.success_count
+                            .store(0, std::sync::atomic::Ordering::SeqCst);
                         info!("[CircuitBreaker] State changed to HalfOpen");
                         true
                     } else {
@@ -452,7 +515,10 @@ impl ContainerdNriPlugin {
 
         // 清理旧 socket 文件
         if path.exists() {
-            tracing::info!("[ContainerdNri] Removing old socket file: {}", self.config.socket_path);
+            tracing::info!(
+                "[ContainerdNri] Removing old socket file: {}",
+                self.config.socket_path
+            );
             tokio::fs::remove_file(path).await.map_err(|e| {
                 ContainerdNriError::SocketError(format!("Failed to remove old socket: {}", e))
             })?;
@@ -519,7 +585,11 @@ impl ContainerdNriPlugin {
                         "[ContainerdNri] Registration attempt {} to {}{}",
                         attempts,
                         runtime_socket,
-                        if in_background_retry { " (background)" } else { "" }
+                        if in_background_retry {
+                            " (background)"
+                        } else {
+                            ""
+                        }
                     );
 
                     match Self::register_with_runtime(
@@ -527,7 +597,9 @@ impl ContainerdNriPlugin {
                         &socket_path,
                         &plugin_name,
                         &plugin_idx,
-                    ).await {
+                    )
+                    .await
+                    {
                         Ok(_) => {
                             metrics.set_connected(true);
                             info!(
@@ -541,10 +613,12 @@ impl ContainerdNriPlugin {
                             metrics.record_retry();
 
                             // 计算延迟：初始阶段用指数退避，后台阶段用固定 30s
-                            let delay = if !in_background_retry && attempts < retry_config.max_retries {
+                            let delay = if !in_background_retry
+                                && attempts < retry_config.max_retries
+                            {
                                 std::cmp::min(
                                     retry_config.initial_delay.mul_f64(
-                                        retry_config.backoff_multiplier.powi(attempts as i32 - 1)
+                                        retry_config.backoff_multiplier.powi(attempts as i32 - 1),
                                     ),
                                     retry_config.max_delay,
                                 )
@@ -622,9 +696,10 @@ impl ContainerdNriPlugin {
 
         // 检查运行时 socket 是否存在
         if !Path::new(runtime_socket).exists() {
-            return Err(ContainerdNriError::ConnectionError(
-                format!("Runtime socket does not exist: {}", runtime_socket)
-            ));
+            return Err(ContainerdNriError::ConnectionError(format!(
+                "Runtime socket does not exist: {}",
+                runtime_socket
+            )));
         }
 
         // 检查插件 socket 是否存在（containerd 需要连回来）
@@ -641,14 +716,20 @@ impl ContainerdNriPlugin {
 
         // 连接 containerd NRI Runtime
         let channel = tonic::transport::Endpoint::from_shared(runtime_uri.clone())
-            .map_err(|e| ContainerdNriError::ConnectionError(
-                format!("Failed to create endpoint for {}: {}", runtime_uri, e)
-            ))?
+            .map_err(|e| {
+                ContainerdNriError::ConnectionError(format!(
+                    "Failed to create endpoint for {}: {}",
+                    runtime_uri, e
+                ))
+            })?
             .connect()
             .await
-            .map_err(|e| ContainerdNriError::ConnectionError(
-                format!("Failed to connect to runtime at {}: {}", runtime_uri, e)
-            ))?;
+            .map_err(|e| {
+                ContainerdNriError::ConnectionError(format!(
+                    "Failed to connect to runtime at {}: {}",
+                    runtime_uri, e
+                ))
+            })?;
 
         let mut runtime_client = RuntimeClient::new(channel);
 
@@ -669,12 +750,9 @@ impl ContainerdNriPlugin {
         );
 
         // 发送注册请求
-        let response = runtime_client
-            .register_plugin(request)
-            .await
-            .map_err(|e| ContainerdNriError::RegistrationError(
-                format!("RegisterPlugin RPC failed: {}", e)
-            ))?;
+        let response = runtime_client.register_plugin(request).await.map_err(|e| {
+            ContainerdNriError::RegistrationError(format!("RegisterPlugin RPC failed: {}", e))
+        })?;
 
         let resp = response.into_inner();
 
@@ -685,12 +763,14 @@ impl ContainerdNriPlugin {
             );
             Ok(())
         } else {
-            Err(ContainerdNriError::RegistrationError(
-                format!(
-                    "Runtime rejected plugin registration: {}",
-                    if resp.error_message.is_empty() { "unknown error".to_string() } else { resp.error_message }
-                )
-            ))
+            Err(ContainerdNriError::RegistrationError(format!(
+                "Runtime rejected plugin registration: {}",
+                if resp.error_message.is_empty() {
+                    "unknown error".to_string()
+                } else {
+                    resp.error_message
+                }
+            )))
         }
     }
 
@@ -711,9 +791,10 @@ impl ContainerdNriPlugin {
 
         // 检查运行时 socket 是否存在
         if !Path::new(runtime_socket).exists() {
-            return Err(ContainerdNriError::ConnectionError(
-                format!("Runtime socket does not exist: {}", runtime_socket)
-            ));
+            return Err(ContainerdNriError::ConnectionError(format!(
+                "Runtime socket does not exist: {}",
+                runtime_socket
+            )));
         }
 
         // 构造 Unix Socket URI (tonic 格式: unix://path)
@@ -721,14 +802,20 @@ impl ContainerdNriPlugin {
 
         // 连接 containerd NRI Runtime
         let channel = tonic::transport::Endpoint::from_shared(runtime_uri.clone())
-            .map_err(|e| ContainerdNriError::ConnectionError(
-                format!("Failed to create endpoint for {}: {}", runtime_uri, e)
-            ))?
+            .map_err(|e| {
+                ContainerdNriError::ConnectionError(format!(
+                    "Failed to create endpoint for {}: {}",
+                    runtime_uri, e
+                ))
+            })?
             .connect()
             .await
-            .map_err(|e| ContainerdNriError::ConnectionError(
-                format!("Failed to connect to runtime at {}: {}", runtime_uri, e)
-            ))?;
+            .map_err(|e| {
+                ContainerdNriError::ConnectionError(format!(
+                    "Failed to connect to runtime at {}: {}",
+                    runtime_uri, e
+                ))
+            })?;
 
         let mut runtime_client = RuntimeClient::new(channel);
 
@@ -747,9 +834,9 @@ impl ContainerdNriPlugin {
         let response = runtime_client
             .unregister_plugin(request)
             .await
-            .map_err(|e| ContainerdNriError::RegistrationError(
-                format!("UnregisterPlugin RPC failed: {}", e)
-            ))?;
+            .map_err(|e| {
+                ContainerdNriError::RegistrationError(format!("UnregisterPlugin RPC failed: {}", e))
+            })?;
 
         let resp = response.into_inner();
 
@@ -760,28 +847,34 @@ impl ContainerdNriPlugin {
             );
             Ok(())
         } else {
-            Err(ContainerdNriError::RegistrationError(
-                format!(
-                    "Runtime rejected plugin unregistration: {}",
-                    if resp.error_message.is_empty() { "unknown error".to_string() } else { resp.error_message }
-                )
-            ))
+            Err(ContainerdNriError::RegistrationError(format!(
+                "Runtime rejected plugin unregistration: {}",
+                if resp.error_message.is_empty() {
+                    "unknown error".to_string()
+                } else {
+                    resp.error_message
+                }
+            )))
         }
     }
 
     /// 转换 containerd Pod 为内部事件
     #[allow(dead_code)]
-fn convert_pod(&self, pod: &nri_proto::PodSandbox) -> NriPodEvent {
+    fn convert_pod(&self, pod: &nri_proto::PodSandbox) -> NriPodEvent {
         let containers = vec![]; // 会在后续事件中填充
 
         // 提取额外的CRI兼容信息
         let runtime_handler = pod.runtime_handler.clone();
         let ips = pod.ips.clone();
-        
+
         // 提取namespace信息
-        let namespaces = pod.linux.as_ref()
+        let namespaces = pod
+            .linux
+            .as_ref()
             .map(|linux| {
-                linux.namespaces.iter()
+                linux
+                    .namespaces
+                    .iter()
                     .map(|ns| format!("{}:{}", ns.r#type, ns.path))
                     .collect::<Vec<_>>()
             })
@@ -802,25 +895,35 @@ fn convert_pod(&self, pod: &nri_proto::PodSandbox) -> NriPodEvent {
 
     /// 转换 containerd Container 为内部事件
     fn convert_container(&self, container: &nri_proto::Container) -> NriContainerInfo {
-        let cgroup_ids = container.linux.as_ref()
+        let cgroup_ids = container
+            .linux
+            .as_ref()
             .map(|linux| linux.cgroups.iter().map(|&id| id.to_string()).collect())
             .unwrap_or_default();
 
-        let pids = container.linux.as_ref()
+        let pids = container
+            .linux
+            .as_ref()
             .map(|linux| linux.pids.iter().map(|&pid| pid as u32).collect())
             .unwrap_or_default();
 
         // 提取namespace信息
-        let namespaces = container.linux.as_ref()
+        let namespaces = container
+            .linux
+            .as_ref()
             .map(|linux| {
-                linux.namespaces.iter()
+                linux
+                    .namespaces
+                    .iter()
                     .map(|ns| format!("{}:{}", ns.r#type, ns.path))
                     .collect::<Vec<_>>()
             })
             .unwrap_or_default();
 
         // 提取cgroup路径
-        let cgroup_path = container.linux.as_ref()
+        let cgroup_path = container
+            .linux
+            .as_ref()
             .map(|linux| linux.cgroup_path.clone())
             .unwrap_or_default();
 
@@ -837,7 +940,12 @@ fn convert_pod(&self, pod: &nri_proto::PodSandbox) -> NriPodEvent {
     }
 
     /// 从 Pod 和 Container 创建完整事件
-    fn create_event(&self, _event_type: &str, pod: &nri_proto::PodSandbox, container: &nri_proto::Container) -> NriEvent {
+    fn create_event(
+        &self,
+        _event_type: &str,
+        pod: &nri_proto::PodSandbox,
+        container: &nri_proto::Container,
+    ) -> NriEvent {
         let container_info = self.convert_container(container);
 
         let pod_event = NriPodEvent {
@@ -906,8 +1014,10 @@ impl Plugin for ContainerdNriPlugin {
         );
 
         // 按 pod_uid 分组容器
-        let mut pod_containers: std::collections::HashMap<String, Vec<crate::collector::nri_mapping_v2::NriContainerInfo>> =
-            std::collections::HashMap::new();
+        let mut pod_containers: std::collections::HashMap<
+            String,
+            Vec<crate::collector::nri_mapping_v2::NriContainerInfo>,
+        > = std::collections::HashMap::new();
         for container in &req.containers {
             let container_info = self.convert_container(container);
             pod_containers
@@ -939,14 +1049,15 @@ impl Plugin for ContainerdNriPlugin {
                 containers,
             };
             if let Err(e) = self.event_tx.try_send(NriEvent::AddOrUpdate(pod_event)) {
-                warn!("[ContainerdNri] Failed to send sync orphan container event: {}", e);
+                warn!(
+                    "[ContainerdNri] Failed to send sync orphan container event: {}",
+                    e
+                );
             }
         }
 
         // 返回空的更新列表（暂不需要修改容器）
-        let response = SynchronizeResponse {
-            updates: vec![],
-        };
+        let response = SynchronizeResponse { updates: vec![] };
 
         Ok(Response::new(response))
     }
@@ -975,9 +1086,7 @@ impl Plugin for ContainerdNriPlugin {
 
         info!(
             "[ContainerdNri] CreateContainer: pod_uid={}, pod_name={}, container_id={}",
-            pod.pod_uid,
-            pod.name,
-            container.container_id
+            pod.pod_uid, pod.name, container.container_id
         );
 
         // 发送 ADD 事件
@@ -1029,9 +1138,7 @@ impl Plugin for ContainerdNriPlugin {
 
         info!(
             "[ContainerdNri] UpdateContainer: pod_uid={}, container_id={}, state={}",
-            pod.pod_uid,
-            container.container_id,
-            container.state
+            pod.pod_uid, container.container_id, container.state
         );
 
         // 发送 UPDATE 事件
@@ -1081,8 +1188,7 @@ impl Plugin for ContainerdNriPlugin {
 
         info!(
             "[ContainerdNri] StopContainer: pod_uid={}, container_id={}",
-            pod.pod_uid,
-            container.container_id
+            pod.pod_uid, container.container_id
         );
 
         // 发送 RemoveContainer 事件（仅移除该容器，保留 Pod 的其他容器）
@@ -1136,7 +1242,6 @@ impl From<ContainerdNriError> for PodflowError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::Path;
     use tempfile::TempDir;
     use tokio::net::UnixListener;
 
@@ -1152,7 +1257,8 @@ mod tests {
             plugin_socket,
             plugin_name,
             plugin_idx,
-        ).await;
+        )
+        .await;
 
         assert!(result.is_err());
         match result.unwrap_err() {
@@ -1167,10 +1273,10 @@ mod tests {
     async fn test_register_with_runtime_plugin_socket_not_exists() {
         let temp_dir = TempDir::new().unwrap();
         let runtime_socket = temp_dir.path().join("runtime.sock");
-        
+
         // 创建运行时socket文件
         UnixListener::bind(&runtime_socket).unwrap();
-        
+
         let plugin_socket = "/nonexistent/plugin.sock";
         let plugin_name = "test-plugin";
         let plugin_idx = "001";
@@ -1180,7 +1286,8 @@ mod tests {
             plugin_socket,
             plugin_name,
             plugin_idx,
-        ).await;
+        )
+        .await;
 
         // 应该成功，因为插件socket不存在只是警告
         assert!(result.is_ok());
@@ -1198,7 +1305,8 @@ mod tests {
             plugin_socket,
             plugin_name,
             plugin_idx,
-        ).await;
+        )
+        .await;
 
         assert!(result.is_err());
         match result.unwrap_err() {
@@ -1225,7 +1333,8 @@ mod tests {
             plugin_socket.to_str().unwrap(),
             plugin_name,
             plugin_idx,
-        ).await;
+        )
+        .await;
 
         // 由于没有真实的containerd运行时，预期连接失败，但应该能到达连接阶段
         assert!(result.is_err());

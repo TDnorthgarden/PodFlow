@@ -63,7 +63,8 @@ impl NriPersistStore {
 
         tracing::info!(
             "[NriPersist] Database opened at {} (cache: {}MB)",
-            config.db_path, config.cache_capacity_mb
+            config.db_path,
+            config.cache_capacity_mb
         );
 
         Ok(Self { db, config })
@@ -74,24 +75,24 @@ impl NriPersistStore {
         let key = format!("pod:{}", pod.pod_uid);
         let value = serde_json::to_vec(pod)?;
         self.db.insert(key, value)?;
-        
+
         if !self.config.flush_async {
             self.db.flush()?;
         }
-        
+
         Ok(())
     }
 
     /// 加载所有 Pod
     pub fn load_all_pods(&self) -> Result<Vec<PodInfoRecord>, PersistError> {
         let mut pods = Vec::new();
-        
+
         for item in self.db.scan_prefix("pod:") {
             let (_, value) = item?;
             let pod: PodInfoRecord = serde_json::from_slice(&value)?;
             pods.push(pod);
         }
-        
+
         tracing::info!("[NriPersist] Loaded {} pods from database", pods.len());
         Ok(pods)
     }
@@ -114,13 +115,13 @@ impl NriPersistStore {
     /// 加载所有容器
     pub fn load_all_containers(&self) -> Result<Vec<ContainerRecord>, PersistError> {
         let mut containers = Vec::new();
-        
+
         for item in self.db.scan_prefix("container:") {
             let (_, value) = item?;
             let container: ContainerRecord = serde_json::from_slice(&value)?;
             containers.push(container);
         }
-        
+
         Ok(containers)
     }
 
@@ -135,13 +136,13 @@ impl NriPersistStore {
     /// 加载所有 cgroup
     pub fn load_all_cgroups(&self) -> Result<Vec<CgroupRecord>, PersistError> {
         let mut cgroups = Vec::new();
-        
+
         for item in self.db.scan_prefix("cgroup:") {
             let (_, value) = item?;
             let cgroup: CgroupRecord = serde_json::from_slice(&value)?;
             cgroups.push(cgroup);
         }
-        
+
         Ok(cgroups)
     }
 
@@ -156,7 +157,7 @@ impl NriPersistStore {
     /// 加载所有 PID 映射
     pub fn load_all_pids(&self) -> Result<Vec<(u32, PidRecord)>, PersistError> {
         let mut pids = Vec::new();
-        
+
         for item in self.db.scan_prefix("pid:") {
             let (key, value) = item?;
             let key_str = String::from_utf8_lossy(&key);
@@ -167,7 +168,7 @@ impl NriPersistStore {
                 }
             }
         }
-        
+
         Ok(pids)
     }
 
@@ -235,26 +236,21 @@ impl NriPersistStore {
         }
 
         // 清理已删除条目的旧键（幽灵条目修复）
-        let prefix_map: [(&str, bool); 3] = [
-            ("pod:", true),
-            ("container:", true),
-            ("cgroup:", true),
-        ];
+        let prefix_map: [(&str, bool); 3] =
+            [("pod:", true), ("container:", true), ("cgroup:", true)];
         for (prefix, _) in &prefix_map {
             let mut stale_keys = Vec::new();
-            for result in self.db.scan_prefix(prefix.as_bytes()) {
-                if let Ok((key, _)) = result {
-                    let key_str = String::from_utf8_lossy(&key);
-                    let id = &key_str[prefix.len()..];
-                    let exists = match *prefix {
-                        "pod:" => pods.contains_key(id),
-                        "container:" => containers.contains_key(id),
-                        "cgroup:" => cgroups.contains_key(id),
-                        _ => false,
-                    };
-                    if !exists {
-                        stale_keys.push(key);
-                    }
+            for (key, _) in self.db.scan_prefix(prefix.as_bytes()).flatten() {
+                let key_str = String::from_utf8_lossy(&key);
+                let id = &key_str[prefix.len()..];
+                let exists = match *prefix {
+                    "pod:" => pods.contains_key(id),
+                    "container:" => containers.contains_key(id),
+                    "cgroup:" => cgroups.contains_key(id),
+                    _ => false,
+                };
+                if !exists {
+                    stale_keys.push(key);
                 }
             }
             for key in stale_keys {
@@ -279,8 +275,8 @@ impl NriPersistStore {
         // 保存快照元数据
         // Calculate checksum for data integrity verification
         let checksum = {
-            use std::hash::{Hash, Hasher};
             use std::collections::hash_map::DefaultHasher;
+            use std::hash::{Hash, Hasher};
             let mut hasher = DefaultHasher::new();
             info.pod_count.hash(&mut hasher);
             info.container_count.hash(&mut hasher);
@@ -302,13 +298,20 @@ impl NriPersistStore {
 
         tracing::info!(
             "[NriPersist] Snapshot completed: {} pods, {} containers, {} cgroups, {} pids in {}ms",
-            info.pod_count, info.container_count, info.cgroup_count, info.pid_count, info.elapsed_ms
+            info.pod_count,
+            info.container_count,
+            info.cgroup_count,
+            info.pid_count,
+            info.elapsed_ms
         );
 
         Ok(info)
     }
 
     /// 获取数据库统计
+    // The export format is inherently nested; a type alias would hide the structure
+    // and still need the same generic parameter, so allow the complex signature.
+    #[allow(clippy::type_complexity)]
     pub fn db_export(&self) -> Vec<(Vec<u8>, Vec<u8>, impl Iterator<Item = Vec<Vec<u8>>>)> {
         self.db.export()
     }
@@ -492,44 +495,54 @@ impl std::error::Error for PersistError {
 }
 
 /// 从持久化存储恢复映射表
-/// 
+///
 /// 返回恢复后的表和元数据
 pub fn restore_from_persist(
     config: PersistConfig,
-) -> Result<(super::nri_mapping_v2::NriMappingTableV2, Option<PersistMetadata>), PersistError> {
+) -> Result<
+    (
+        super::nri_mapping_v2::NriMappingTableV2,
+        Option<PersistMetadata>,
+    ),
+    PersistError,
+> {
     let store = NriPersistStore::open(config)?;
-    
+
     // 加载元数据
     let meta = store.load_metadata()?;
-    
+
     // 加载所有数据
     let pods = store.load_all_pods()?;
     let containers = store.load_all_containers()?;
     let cgroups = store.load_all_cgroups()?;
     let pids = store.load_all_pids()?;
-    
+
     // 验证数据完整性（checksum校验）
     if let Some(ref metadata) = meta {
         if let Some(stored_checksum) = metadata.checksum {
             let calculated_checksum = calculate_data_checksum(&pods, &containers, &cgroups, &pids)?;
             if calculated_checksum != stored_checksum {
                 tracing::warn!(
-                    "[Persist] Checksum validation failed: stored={}, calculated={}", 
-                    stored_checksum, calculated_checksum
+                    "[Persist] Checksum validation failed: stored={}, calculated={}",
+                    stored_checksum,
+                    calculated_checksum
                 );
-                
+
                 // 发出告警
                 emit_persistence_alert(
                     "checksum_mismatch",
                     &format!("Persistence data corruption detected: checksum mismatch (stored: {}, calculated: {})", 
                              stored_checksum, calculated_checksum)
                 );
-                
+
                 // 继续恢复但记录警告
-                return Ok((build_table_from_data(pods, containers, cgroups, pids), Some(metadata.clone())));
+                return Ok((
+                    build_table_from_data(pods, containers, cgroups, pids),
+                    Some(metadata.clone()),
+                ));
             }
         }
-        
+
         // 检查数据年龄
         let now = chrono::Utc::now().timestamp_millis();
         if now - metadata.last_snapshot_ms > MAX_SNAPSHOT_AGE_MS {
@@ -538,15 +551,17 @@ pub fn restore_from_persist(
                 now - metadata.last_snapshot_ms,
                 MAX_SNAPSHOT_AGE_MS
             );
-            
+
             emit_persistence_alert(
                 "stale_data",
-                &format!("Persistence data is stale: {} hours old", 
-                         (now - metadata.last_snapshot_ms) / (60 * 60 * 1000))
+                &format!(
+                    "Persistence data is stale: {} hours old",
+                    (now - metadata.last_snapshot_ms) / (60 * 60 * 1000)
+                ),
             );
         }
     }
-    
+
     // 过滤过期条目（超过 24 小时的 Pod 不加载）
     let now = chrono::Utc::now().timestamp_millis();
     let stale_count_before = pods.len();
@@ -562,25 +577,33 @@ pub fn restore_from_persist(
         .collect();
     let stale_skipped = stale_count_before - pods.len();
     if stale_skipped > 0 {
-        tracing::info!("[Persist] Skipped {} stale pod entries during restore", stale_skipped);
+        tracing::info!(
+            "[Persist] Skipped {} stale pod entries during restore",
+            stale_skipped
+        );
     }
 
     // 构建新的映射表
     let table = build_table_from_data(pods, containers, cgroups, pids);
-    
+
     // 更新时间戳
     if let Some(ref m) = meta {
-        table.last_update_ms.store(m.last_snapshot_ms, std::sync::atomic::Ordering::Release);
+        table
+            .last_update_ms
+            .store(m.last_snapshot_ms, std::sync::atomic::Ordering::Release);
     }
-    
+
     tracing::info!(
         "[NriPersist] Restored {} pods, {} containers, {} cgroups, {} pids from database",
-        table.pod_count(), table.container_count(), table.cgroup_count(), table.pid_count()
+        table.pod_count(),
+        table.container_count(),
+        table.cgroup_count(),
+        table.pid_count()
     );
-    
+
     // 关闭存储
     store.close()?;
-    
+
     Ok((table, meta))
 }
 
@@ -595,28 +618,28 @@ fn calculate_data_checksum(
     use std::hash::{Hash, Hasher};
 
     let mut hasher = DefaultHasher::new();
-    
+
     // 对所有记录进行哈希
     for pod in pods {
         pod.pod_uid.hash(&mut hasher);
         pod.pod_name.hash(&mut hasher);
         pod.namespace.hash(&mut hasher);
     }
-    
+
     for container in containers {
         container.container_id.hash(&mut hasher);
         container.pod_uid.hash(&mut hasher);
     }
-    
+
     for cgroup in cgroups {
         cgroup.cgroup_id.hash(&mut hasher);
     }
-    
+
     for (pid, pid_record) in pids {
         pid.hash(&mut hasher);
         pid_record.pid.hash(&mut hasher);
     }
-    
+
     Ok(hasher.finish() as u32)
 }
 
@@ -633,7 +656,7 @@ fn build_table_from_data(
         cgroups.len() * 2,
         pids.len() * 2,
     );
-    
+
     // 恢复容器映射
     for container in containers {
         table.container_map.insert(
@@ -645,7 +668,7 @@ fn build_table_from_data(
             },
         );
     }
-    
+
     // 恢复 cgroup 映射
     for cgroup in cgroups {
         table.cgroup_map.insert(
@@ -658,7 +681,7 @@ fn build_table_from_data(
             },
         );
     }
-    
+
     // 恢复 PID 映射
     for (pid, pid_record) in pids {
         table.pid_map.insert(
@@ -669,7 +692,7 @@ fn build_table_from_data(
             },
         );
     }
-    
+
     // 恢复 Pod 映射（最后，因为依赖容器信息）
     for pod in pods {
         table.pod_map.insert(
@@ -683,18 +706,18 @@ fn build_table_from_data(
             },
         );
     }
-    
+
     table
 }
 
 /// 发出持久化告警
 fn emit_persistence_alert(alert_type: &str, message: &str) {
     tracing::error!("[Persist Alert] {}: {}", alert_type, message);
-    
+
     // 这里可以集成到外部告警系统
     // 例如发送到 Prometheus、Slack、Email 等
     // 目前先记录到日志
-    
+
     // TODO: 集成到配置的告警平台
     // match &config.alert_platform {
     //     Some(platform) => {
@@ -709,14 +732,14 @@ fn emit_persistence_alert(alert_type: &str, message: &str) {
 }
 
 /// 启动后台快照任务
-/// 
+///
 /// 定期将映射表快照保存到持久化存储
 pub fn start_snapshot_task(
     table: Arc<super::nri_mapping_v2::NriMappingTableV2>,
     config: PersistConfig,
 ) -> tokio::task::JoinHandle<()> {
     let interval = std::time::Duration::from_secs(config.snapshot_interval_secs);
-    
+
     tokio::spawn(async move {
         let store = match NriPersistStore::open(config) {
             Ok(s) => s,
@@ -725,12 +748,12 @@ pub fn start_snapshot_task(
                 return;
             }
         };
-        
+
         let mut ticker = tokio::time::interval(interval);
-        
+
         loop {
             ticker.tick().await;
-            
+
             // 执行快照
             match store.snapshot_table(
                 &table.pod_map,
@@ -741,7 +764,8 @@ pub fn start_snapshot_task(
                 Ok(info) => {
                     tracing::info!(
                         "[NriPersist] Scheduled snapshot completed: {} pods in {}ms",
-                        info.pod_count, info.elapsed_ms
+                        info.pod_count,
+                        info.elapsed_ms
                     );
                 }
                 Err(e) => {

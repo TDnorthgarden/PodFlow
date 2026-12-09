@@ -5,13 +5,13 @@
 
 use std::path::Path;
 use tonic::transport::Channel;
-use tracing::{info, warn, debug, error};
+use tracing::{debug, error, info, warn};
 
 // 引入生成的 protobuf 代码用于类型定义
 use crate::collector::proto::collector_client::CollectorClient;
 use crate::collector::proto::{
-    CollectRequest, ReadProcRequest, CancelRequest, HealthRequest, PermissionCheckRequest,
-    CollectResponse, ReadProcResponse, CancelResponse, HealthResponse, PermissionCheckResponse,
+    CancelRequest, CancelResponse, CollectRequest, CollectResponse, HealthRequest, HealthResponse,
+    PermissionCheckRequest, PermissionCheckResponse, ReadProcRequest, ReadProcResponse,
 };
 
 /// 采集器客户端错误
@@ -53,7 +53,7 @@ pub struct CollectorClientWrapper {
 
 impl CollectorClientWrapper {
     /// 连接到 collector daemon
-    /// 
+    ///
     /// # Arguments
     /// * `socket_path` - Unix Socket 路径，默认为 "/run/podflow/collector.sock"
     pub async fn connect(socket_path: &str) -> Result<Self, CollectorClientError> {
@@ -63,21 +63,21 @@ impl CollectorClientWrapper {
         }
 
         // 构建 Unix Socket 连接
-        let endpoint = Channel::from_shared("unix://".to_string() + socket_path)
-            .map_err(|e| CollectorClientError::ConnectionError(
-                format!("Invalid socket endpoint: {}", e)
-            ))?;
+        let endpoint = Channel::from_shared("unix://".to_string() + socket_path).map_err(|e| {
+            CollectorClientError::ConnectionError(format!("Invalid socket endpoint: {}", e))
+        })?;
 
-        let channel = endpoint.connect()
-            .await
-            .map_err(|e| CollectorClientError::ConnectionError(
-                format!("Failed to connect to Unix socket: {}", e)
-            ))?;
+        let channel = endpoint.connect().await.map_err(|e| {
+            CollectorClientError::ConnectionError(format!(
+                "Failed to connect to Unix socket: {}",
+                e
+            ))
+        })?;
 
         let client = CollectorClient::new(channel);
 
         info!("Connected to collector daemon at {}", socket_path);
-        
+
         Ok(Self {
             socket_path: socket_path.to_string(),
             client: Some(client),
@@ -105,7 +105,9 @@ impl CollectorClientWrapper {
         scope_pid: Option<u32>,
         evidence_type: &str,
     ) -> Result<CollectResponse, CollectorClientError> {
-        let client = self.client.as_mut()
+        let client = self
+            .client
+            .as_mut()
             .ok_or_else(|| CollectorClientError::ConnectionError("Not connected".to_string()))?;
 
         let request = tonic::Request::new(CollectRequest {
@@ -119,17 +121,26 @@ impl CollectorClientWrapper {
             params: std::collections::HashMap::new(),
         });
 
-        debug!("Sending collect_bpftrace request: task_id={}, script={}", task_id, script_path);
+        debug!(
+            "Sending collect_bpftrace request: task_id={}, script={}",
+            task_id, script_path
+        );
 
         match client.collect_bpftrace(request).await {
             Ok(response) => {
                 let resp = response.into_inner();
-                info!("Collection completed: id={}, status={}", resp.collection_id, resp.status);
+                info!(
+                    "Collection completed: id={}, status={}",
+                    resp.collection_id, resp.status
+                );
                 Ok(resp)
             }
             Err(status) => {
                 error!("Collection failed: {}", status);
-                Err(CollectorClientError::Other(format!("gRPC error: {}", status)))
+                Err(CollectorClientError::Other(format!(
+                    "gRPC error: {}",
+                    status
+                )))
             }
         }
     }
@@ -141,7 +152,9 @@ impl CollectorClientWrapper {
         path: &str,
         pid: Option<u32>,
     ) -> Result<ReadProcResponse, CollectorClientError> {
-        let client = self.client.as_mut()
+        let client = self
+            .client
+            .as_mut()
             .ok_or_else(|| CollectorClientError::ConnectionError("Not connected".to_string()))?;
 
         let request = tonic::Request::new(ReadProcRequest {
@@ -151,7 +164,10 @@ impl CollectorClientWrapper {
             follow_symlink: false,
         });
 
-        debug!("Sending read_proc request: task_id={}, path={}", task_id, path);
+        debug!(
+            "Sending read_proc request: task_id={}, path={}",
+            task_id, path
+        );
 
         match client.read_proc(request).await {
             Ok(response) => {
@@ -161,7 +177,10 @@ impl CollectorClientWrapper {
             }
             Err(status) => {
                 error!("Read proc failed: {}", status);
-                Err(CollectorClientError::Other(format!("gRPC error: {}", status)))
+                Err(CollectorClientError::Other(format!(
+                    "gRPC error: {}",
+                    status
+                )))
             }
         }
     }
@@ -172,7 +191,9 @@ impl CollectorClientWrapper {
         collection_id: &str,
         reason: &str,
     ) -> Result<CancelResponse, CollectorClientError> {
-        let client = self.client.as_mut()
+        let client = self
+            .client
+            .as_mut()
             .ok_or_else(|| CollectorClientError::ConnectionError("Not connected".to_string()))?;
 
         let request = tonic::Request::new(CancelRequest {
@@ -180,29 +201,41 @@ impl CollectorClientWrapper {
             reason: reason.to_string(),
         });
 
-        debug!("Sending cancel_collection request: collection_id={}", collection_id);
+        debug!(
+            "Sending cancel_collection request: collection_id={}",
+            collection_id
+        );
 
         match client.cancel_collection(request).await {
             Ok(response) => {
                 let resp = response.into_inner();
-                info!("Collection cancelled: id={}, success={}", collection_id, resp.success);
+                info!(
+                    "Collection cancelled: id={}, success={}",
+                    collection_id, resp.success
+                );
                 Ok(resp)
             }
             Err(status) => {
                 error!("Cancel collection failed: {}", status);
-                Err(CollectorClientError::Other(format!("gRPC error: {}", status)))
+                Err(CollectorClientError::Other(format!(
+                    "gRPC error: {}",
+                    status
+                )))
             }
         }
     }
 
     /// 健康检查
-    pub async fn health(&mut self, include_stats: bool) -> Result<HealthResponse, CollectorClientError> {
-        let client = self.client.as_mut()
+    pub async fn health(
+        &mut self,
+        include_stats: bool,
+    ) -> Result<HealthResponse, CollectorClientError> {
+        let client = self
+            .client
+            .as_mut()
             .ok_or_else(|| CollectorClientError::ConnectionError("Not connected".to_string()))?;
 
-        let request = tonic::Request::new(HealthRequest {
-            include_stats,
-        });
+        let request = tonic::Request::new(HealthRequest { include_stats });
 
         debug!("Sending health request: include_stats={}", include_stats);
 
@@ -214,19 +247,25 @@ impl CollectorClientWrapper {
             }
             Err(status) => {
                 error!("Health check failed: {}", status);
-                Err(CollectorClientError::Other(format!("gRPC error: {}", status)))
+                Err(CollectorClientError::Other(format!(
+                    "gRPC error: {}",
+                    status
+                )))
             }
         }
     }
 
     /// 检查当前 UID 的权限
-    pub async fn check_permission(&mut self, uid: u32) -> Result<PermissionCheckResponse, CollectorClientError> {
-        let client = self.client.as_mut()
+    pub async fn check_permission(
+        &mut self,
+        uid: u32,
+    ) -> Result<PermissionCheckResponse, CollectorClientError> {
+        let client = self
+            .client
+            .as_mut()
             .ok_or_else(|| CollectorClientError::ConnectionError("Not connected".to_string()))?;
 
-        let request = tonic::Request::new(PermissionCheckRequest {
-            uid,
-        });
+        let request = tonic::Request::new(PermissionCheckRequest { uid });
 
         debug!("Sending check_permission request: uid={}", uid);
 
@@ -238,7 +277,10 @@ impl CollectorClientWrapper {
             }
             Err(status) => {
                 error!("Permission check failed: {}", status);
-                Err(CollectorClientError::Other(format!("gRPC error: {}", status)))
+                Err(CollectorClientError::Other(format!(
+                    "gRPC error: {}",
+                    status
+                )))
             }
         }
     }
@@ -250,7 +292,7 @@ impl CollectorClientWrapper {
 }
 
 /// 自动回退的采集器
-/// 
+///
 /// 优先使用 daemon，如果不可用则回退到开发模式（直接执行）
 pub struct AutoFallbackCollector {
     client: Option<CollectorClientWrapper>,
@@ -263,7 +305,7 @@ impl AutoFallbackCollector {
     /// 创建新的自动回退采集器
     pub async fn new(socket_path: &str, allow_dev_mode: bool) -> Self {
         let client = CollectorClientWrapper::try_connect(socket_path).await;
-        
+
         if client.is_none() && allow_dev_mode {
             warn!("Collector daemon not available, will use dev mode (direct execution)");
         }
@@ -293,11 +335,26 @@ impl AutoFallbackCollector {
         match &mut self.client {
             Some(client) => {
                 // 使用 daemon 模式
-                client.collect_bpftrace(task_id, script_path, duration_secs, scope_pid, evidence_type).await
+                client
+                    .collect_bpftrace(
+                        task_id,
+                        script_path,
+                        duration_secs,
+                        scope_pid,
+                        evidence_type,
+                    )
+                    .await
             }
             None if self.allow_dev_mode => {
                 // 回退到开发模式
-                self.collect_dev_mode(task_id, script_path, duration_secs, scope_pid, evidence_type).await
+                self.collect_dev_mode(
+                    task_id,
+                    script_path,
+                    duration_secs,
+                    scope_pid,
+                    evidence_type,
+                )
+                .await
             }
             None => {
                 // 无 daemon 且不允许开发模式
@@ -324,7 +381,7 @@ impl AutoFallbackCollector {
             Duration::from_secs(duration_secs + 5), // 额外5秒缓冲
             Command::new("sudo")
                 .args(["bpftrace", script_path])
-                .output()
+                .output(),
         )
         .await
         .map_err(|_| CollectorClientError::Timeout)?
@@ -337,7 +394,11 @@ impl AutoFallbackCollector {
             collection_id: format!("dev-mode-{}", uuid::Uuid::new_v4()),
             raw_output: stdout.as_bytes().to_vec(),
             duration_ms: duration_secs * 1000, // 估算
-            status: if output.status.success() { "success".to_string() } else { "error".to_string() },
+            status: if output.status.success() {
+                "success".to_string()
+            } else {
+                "error".to_string()
+            },
             error_msg: if output.status.success() {
                 None
             } else {

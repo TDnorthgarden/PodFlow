@@ -35,7 +35,7 @@ impl EventVersionManager {
     }
 
     /// 生成新版本号（毫秒时间戳 + 序列号）
-    /// 
+    ///
     /// 格式：高 44 位 = 毫秒时间戳，低 20 位 = 序列号
     /// 支持 174 年时间范围，每毫秒 100 万个序列号
     pub fn generate_version(&self) -> u64 {
@@ -45,14 +45,15 @@ impl EventVersionManager {
     }
 
     /// 尝试更新 Pod 版本（CAS 操作）
-    /// 
+    ///
     /// 返回：
     /// - Ok(true): 版本更新成功，事件应被处理
     /// - Ok(false): 版本已过时，事件应被丢弃
     /// - Err(e): 内部错误
     pub fn try_update(&self, pod_uid: &str, new_version: u64) -> Result<bool, VersionError> {
         // 获取或创建该 Pod 的版本条目
-        let entry = self.pod_versions
+        let entry = self
+            .pod_versions
             .entry(pod_uid.to_string())
             .or_insert_with(|| AtomicU64::new(0));
 
@@ -62,7 +63,9 @@ impl EventVersionManager {
         if new_version <= current {
             tracing::debug!(
                 "[VersionManager] Stale event rejected: pod={}, new_version={}, current={}",
-                pod_uid, new_version, current
+                pod_uid,
+                new_version,
+                current
             );
             return Ok(false);
         }
@@ -72,7 +75,8 @@ impl EventVersionManager {
             Ok(_) => {
                 tracing::debug!(
                     "[VersionManager] Version updated: pod={}, version={}",
-                    pod_uid, new_version
+                    pod_uid,
+                    new_version
                 );
                 Ok(true)
             }
@@ -98,7 +102,8 @@ impl EventVersionManager {
 
     /// 强制设置版本（用于从持久化恢复）
     pub fn force_set_version(&self, pod_uid: &str, version: u64) {
-        let entry = self.pod_versions
+        let entry = self
+            .pod_versions
             .entry(pod_uid.to_string())
             .or_insert_with(|| AtomicU64::new(0));
         entry.store(version, Ordering::Release);
@@ -113,7 +118,7 @@ impl EventVersionManager {
     }
 
     /// 检查版本差值（用于检测时钟回拨或异常）
-    /// 
+    ///
     /// 如果新版本比当前版本小超过阈值，可能是时钟回拨
     pub fn is_clock_rollback(&self, pod_uid: &str, new_version: u64, threshold_ms: u64) -> bool {
         let current = self.get_version(pod_uid);
@@ -132,7 +137,8 @@ impl EventVersionManager {
     /// 获取所有 Pod 的版本统计
     pub fn stats(&self) -> VersionStats {
         let total_pods = self.pod_versions.len();
-        let total_versions: u64 = self.pod_versions
+        let total_versions: u64 = self
+            .pod_versions
             .iter()
             .map(|e| e.value().load(Ordering::Acquire))
             .sum();
@@ -151,8 +157,9 @@ impl EventVersionManager {
     /// 清理已删除 Pod 的版本记录（可选的 GC）
     pub fn cleanup_deleted_pods(&self, active_pods: &[String]) {
         let active_set: std::collections::HashSet<_> = active_pods.iter().cloned().collect();
-        
-        let to_remove: Vec<String> = self.pod_versions
+
+        let to_remove: Vec<String> = self
+            .pod_versions
             .iter()
             .filter(|e| !active_set.contains(e.key()))
             .map(|e| e.key().clone())
@@ -160,7 +167,10 @@ impl EventVersionManager {
 
         for pod_uid in to_remove {
             self.pod_versions.remove(&pod_uid);
-            tracing::debug!("[VersionManager] Cleaned up version record for deleted pod: {}", pod_uid);
+            tracing::debug!(
+                "[VersionManager] Cleaned up version record for deleted pod: {}",
+                pod_uid
+            );
         }
     }
 }
@@ -225,13 +235,13 @@ impl<T> VersionedEvent<T> {
 }
 
 /// 事件版本控制的 trait 接口
-/// 
+///
 /// 可以被 NriMappingTableV2 实现以集成版本控制
 pub trait VersionedEventHandler {
     type Event;
 
     /// 处理带版本的事件
-    /// 
+    ///
     /// 自动进行版本检查，旧版本事件会被丢弃
     fn handle_versioned_event(
         &self,
@@ -248,7 +258,7 @@ mod tests {
         let manager = EventVersionManager::new();
         let v1 = manager.generate_version();
         let v2 = manager.generate_version();
-        
+
         assert!(v2 >= v1, "Versions should be monotonically increasing");
     }
 
@@ -256,10 +266,10 @@ mod tests {
     fn test_version_update_accept() {
         let manager = EventVersionManager::new();
         let version = manager.generate_version();
-        
+
         let result = manager.try_update("pod-001", version);
         assert!(result.unwrap(), "First update should be accepted");
-        
+
         // 相同版本应该被拒绝
         let result = manager.try_update("pod-001", version);
         assert!(!result.unwrap(), "Same version should be rejected");
@@ -270,10 +280,10 @@ mod tests {
         let manager = EventVersionManager::new();
         let v1 = manager.generate_version();
         let v2 = manager.generate_version();
-        
+
         // 先更新到 v2
         manager.try_update("pod-002", v2).unwrap();
-        
+
         // 尝试用 v1 更新（应该被拒绝）
         let result = manager.try_update("pod-002", v1);
         assert!(!result.unwrap(), "Stale version should be rejected");
@@ -284,13 +294,13 @@ mod tests {
         let manager = EventVersionManager::new();
         let now = chrono::Utc::now().timestamp_millis() as u64;
         let current_version = (now << 20) | 1;
-        
+
         manager.force_set_version("pod-003", current_version);
-        
+
         // 模拟 10 秒前的版本
         let old_ts = now - 10000;
         let old_version = (old_ts << 20) | 1;
-        
+
         assert!(
             manager.is_clock_rollback("pod-003", old_version, 5000),
             "Should detect clock rollback"

@@ -15,8 +15,8 @@ use std::sync::Arc;
 use tokio::sync::mpsc;
 use tonic::{Request, Response, Status, Streaming};
 
-use super::nri_mapping_v2::{NriContainerInfo, NriEvent, NriPodEvent};
 use super::nri_mapping_v2::NriMappingTableV2;
+use super::nri_mapping_v2::{NriContainerInfo, NriEvent, NriPodEvent};
 
 /// 从 NRI 官方 protobuf 生成的代码
 /// 注意：实际使用时需要通过 build.rs 生成
@@ -242,7 +242,10 @@ impl NriGrpcService {
                 })
             }
             _ => {
-                tracing::debug!("[NriGrpc] Unknown or unsupported event type: {:?}", msg.event_type);
+                tracing::debug!(
+                    "[NriGrpc] Unknown or unsupported event type: {:?}",
+                    msg.event_type
+                );
                 None
             }
         }
@@ -257,29 +260,36 @@ impl NriGrpcService {
         // 查找现有 Pod
         if let Some((mut pod, _)) = self.table.get_pod_details(pod_uid) {
             // 检查容器是否已存在
-            if let Some(existing) = pod.containers.iter_mut().find(|c| {
-                c.container_id == container.container_id
-            }) {
+            if let Some(existing) = pod
+                .containers
+                .iter_mut()
+                .find(|c| c.container_id == container.container_id)
+            {
                 // 更新现有容器
                 existing.cgroup_ids = extract_cgroup_ids(&container.linux);
             } else {
                 // 添加新容器
-                pod.containers.push(super::nri_mapping_v2::ContainerMapping {
-                    container_id: container.container_id.clone(),
-                    pod_uid: pod_uid.to_string(),
-                    cgroup_ids: extract_cgroup_ids(&container.linux),
-                });
+                pod.containers
+                    .push(super::nri_mapping_v2::ContainerMapping {
+                        container_id: container.container_id.clone(),
+                        pod_uid: pod_uid.to_string(),
+                        cgroup_ids: extract_cgroup_ids(&container.linux),
+                    });
             }
 
             Some(NriEvent::AddOrUpdate(NriPodEvent {
                 pod_uid: pod.pod_uid,
                 pod_name: pod.pod_name,
                 namespace: pod.namespace,
-                containers: pod.containers.iter().map(|c| super::nri_mapping_v2::NriContainerInfo {
-                    container_id: c.container_id.clone(),
-                    cgroup_ids: c.cgroup_ids.clone(),
-                    pids: vec![],
-                }).collect(),
+                containers: pod
+                    .containers
+                    .iter()
+                    .map(|c| super::nri_mapping_v2::NriContainerInfo {
+                        container_id: c.container_id.clone(),
+                        cgroup_ids: c.cgroup_ids.clone(),
+                        pids: vec![],
+                    })
+                    .collect(),
             }))
         } else {
             None
@@ -287,11 +297,7 @@ impl NriGrpcService {
     }
 
     /// 从 Pod 中移除容器
-    fn remove_container_from_pod(
-        &self,
-        pod_uid: &str,
-        container_id: &str,
-    ) -> Option<NriEvent> {
+    fn remove_container_from_pod(&self, pod_uid: &str, container_id: &str) -> Option<NriEvent> {
         if let Some((mut pod, _)) = self.table.get_pod_details(pod_uid) {
             pod.containers.retain(|c| c.container_id != container_id);
 
@@ -305,11 +311,15 @@ impl NriGrpcService {
                     pod_uid: pod.pod_uid,
                     pod_name: pod.pod_name,
                     namespace: pod.namespace,
-                    containers: pod.containers.iter().map(|c| super::nri_mapping_v2::NriContainerInfo {
-                        container_id: c.container_id.clone(),
-                        cgroup_ids: c.cgroup_ids.clone(),
-                        pids: vec![],
-                    }).collect(),
+                    containers: pod
+                        .containers
+                        .iter()
+                        .map(|c| super::nri_mapping_v2::NriContainerInfo {
+                            container_id: c.container_id.clone(),
+                            cgroup_ids: c.cgroup_ids.clone(),
+                            pids: vec![],
+                        })
+                        .collect(),
                 }))
             }
         } else {
@@ -383,7 +393,9 @@ impl NriPlugin for NriGrpcService {
         let req = request.into_inner();
         tracing::info!(
             "[NriGrpc] Plugin registration: {} v{} (events: {:?})",
-            req.plugin_name, req.plugin_version, req.supported_events
+            req.plugin_name,
+            req.plugin_version,
+            req.supported_events
         );
 
         // 保存插件信息
@@ -431,7 +443,8 @@ impl NriPlugin for NriGrpcService {
 
         tracing::info!(
             "[NriGrpc] Event stream closed. Processed: {}, Errors: {}",
-            processed, errors
+            processed,
+            errors
         );
 
         let final_response = nri_proto::EventResponse {
@@ -469,7 +482,10 @@ pub async fn start_nri_grpc_server(
     });
 
     // 配置服务器
-    let _addr: std::net::SocketAddr = config.listen_addr.parse().map_err(|e| GrpcError::Io(std::io::Error::new(std::io::ErrorKind::InvalidInput, e)))?;
+    let _addr: std::net::SocketAddr = config
+        .listen_addr
+        .parse()
+        .map_err(|e| GrpcError::Io(std::io::Error::new(std::io::ErrorKind::InvalidInput, e)))?;
 
     // 构建服务（实际使用时应从 protobuf 生成）
     // 这里简化处理，直接使用自定义实现
@@ -483,7 +499,9 @@ pub async fn start_nri_grpc_server(
         //     .serve(addr)
         //     .await
 
-        tracing::warn!("[NriGrpc] Full gRPC server requires protobuf generation. Use nri_socket for now.");
+        tracing::warn!(
+            "[NriGrpc] Full gRPC server requires protobuf generation. Use nri_socket for now."
+        );
 
         // 保持存活直到取消
         tokio::signal::ctrl_c().await.ok();

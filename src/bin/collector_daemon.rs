@@ -25,7 +25,7 @@ use tokio::net::UnixListener;
 use tokio::process::Command;
 use tokio::sync::{Mutex, RwLock};
 use tonic::{transport::Server, Request, Response, Status};
-use tracing::{info, error};
+use tracing::{error, info};
 
 // 导入公共认证类型
 use podflow::auth::PeerUid;
@@ -115,7 +115,7 @@ impl Collector for CollectorService {
     ) -> Result<Response<CollectResponse>, Status> {
         let req = request.into_inner();
         let collection_id = format!("{}-{}", req.task_id, uuid::Uuid::new_v4());
-        
+
         info!(
             "Collection request: id={}, script={}, duration={}s, pid={:?}",
             collection_id, req.script_path, req.duration_secs, req.scope_pid
@@ -125,7 +125,8 @@ impl Collector for CollectorService {
         if !self.is_script_allowed(&req.script_path) {
             error!("Script not in whitelist: {}", req.script_path);
             return Err(Status::permission_denied(format!(
-                "Script not in whitelist: {}", req.script_path
+                "Script not in whitelist: {}",
+                req.script_path
             )));
         }
 
@@ -146,10 +147,7 @@ impl Collector for CollectorService {
                 let bytes_collected = output.len() as u64;
                 info!(
                     "Collection {} completed: {} events, {} bytes, {} ms",
-                    collection_id,
-                    event_count,
-                    bytes_collected,
-                    duration_ms
+                    collection_id, event_count, bytes_collected, duration_ms
                 );
                 CollectResponse {
                     collection_id,
@@ -162,7 +160,10 @@ impl Collector for CollectorService {
                 }
             }
             Err((status, msg)) => {
-                error!("Collection {} failed: status={}, msg={}", collection_id, status, msg);
+                error!(
+                    "Collection {} failed: status={}, msg={}",
+                    collection_id, status, msg
+                );
                 CollectResponse {
                     collection_id,
                     raw_output: Vec::new(),
@@ -184,26 +185,26 @@ impl Collector for CollectorService {
         request: Request<ReadProcRequest>,
     ) -> Result<Response<ReadProcResponse>, Status> {
         let req = request.into_inner();
-        
+
         // 安全验证：只允许访问 /proc/<pid>/ 下的特定文件
         let allowed_files = ["maps", "status", "stat", "cmdline", "environ", "fd"];
         let _path = Path::new(&req.path);
-        
+
         // 检查路径是否在允许的范围内
         if !is_safe_proc_path(&req.path, &allowed_files) {
-            return Err(Status::permission_denied("Access to this path is not allowed"));
+            return Err(Status::permission_denied(
+                "Access to this path is not allowed",
+            ));
         }
 
         let full_path = format!("/proc/{}", req.path);
-        
+
         match tokio::fs::read(&full_path).await {
-            Ok(content) => {
-                Ok(Response::new(ReadProcResponse {
-                    content,
-                    exists: true,
-                    error_msg: None,
-                }))
-            }
+            Ok(content) => Ok(Response::new(ReadProcResponse {
+                content,
+                exists: true,
+                error_msg: None,
+            })),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 Ok(Response::new(ReadProcResponse {
                     content: Vec::new(),
@@ -211,9 +212,7 @@ impl Collector for CollectorService {
                     error_msg: Some(format!("File not found: {}", full_path)),
                 }))
             }
-            Err(e) => {
-                Err(Status::internal(format!("Failed to read file: {}", e)))
-            }
+            Err(e) => Err(Status::internal(format!("Failed to read file: {}", e))),
         }
     }
 
@@ -223,9 +222,9 @@ impl Collector for CollectorService {
         request: Request<CancelRequest>,
     ) -> Result<Response<CancelResponse>, Status> {
         let req = request.into_inner();
-        
+
         let mut active = self.state.active_collections.lock().await;
-        
+
         if let Some(handle) = active.remove(&req.collection_id) {
             handle.abort();
             info!("Collection {} cancelled: {}", req.collection_id, req.reason);
@@ -247,16 +246,13 @@ impl Collector for CollectorService {
         request: Request<HealthRequest>,
     ) -> Result<Response<HealthResponse>, Status> {
         let include_stats = request.into_inner().include_stats;
-        
+
         let uptime_secs = self.state.start_time.elapsed().as_secs();
         let active_collections = self.state.active_collections.lock().await.len() as u32;
-        
+
         let (total, capabilities) = if include_stats {
             let stats = self.state.stats.read().await;
-            (
-                stats.total_requests,
-                check_capabilities(),
-            )
+            (stats.total_requests, check_capabilities())
         } else {
             (0, vec![])
         };
@@ -273,7 +269,7 @@ impl Collector for CollectorService {
     }
 
     /// 权限检查
-    /// 
+    ///
     /// 客户端主动上报 UID 进行权限验证。
     /// 注意：真正的 Unix Socket 层 UID 验证应在连接层实现（TODO）。
     async fn check_permission(
@@ -282,20 +278,27 @@ impl Collector for CollectorService {
     ) -> Result<Response<PermissionCheckResponse>, Status> {
         let uid = request.into_inner().uid;
         let allowed = self.config.allowed_uids.contains(&uid);
-        
+
         info!(
             "[Auth] Permission check from UID {}, allowed: {}, allowed_list: {:?}",
             uid, allowed, self.config.allowed_uids
         );
-        
+
         let message = if allowed {
             format!("UID {} is allowed to use collector", uid)
         } else {
-            format!("UID {} is not in allowed list: {:?}", uid, self.config.allowed_uids)
+            format!(
+                "UID {} is not in allowed list: {:?}",
+                uid, self.config.allowed_uids
+            )
         };
 
         let permissions = if allowed {
-            vec!["collect".to_string(), "read_proc".to_string(), "cancel".to_string()]
+            vec![
+                "collect".to_string(),
+                "read_proc".to_string(),
+                "cancel".to_string(),
+            ]
         } else {
             vec![]
         };
@@ -321,11 +324,12 @@ impl CollectorService {
         if self.config.allow_any_script {
             return true;
         }
-        
+
         // 检查是否为白名单中的路径
-        self.config.script_whitelist.iter().any(|allowed| {
-            script_path.ends_with(allowed) || allowed.ends_with(script_path)
-        })
+        self.config
+            .script_whitelist
+            .iter()
+            .any(|allowed| script_path.ends_with(allowed) || allowed.ends_with(script_path))
     }
 
     /// 运行 bpftrace 采集
@@ -336,10 +340,13 @@ impl CollectorService {
         duration_secs: u64,
     ) -> Result<(String, u32), (String, String)> {
         let script_path = &req.script_path;
-        
+
         // 检查脚本文件是否存在
         if !Path::new(script_path).exists() {
-            return Err(("error".to_string(), format!("Script not found: {}", script_path)));
+            return Err((
+                "error".to_string(),
+                format!("Script not found: {}", script_path),
+            ));
         }
 
         // 构建命令
@@ -347,54 +354,66 @@ impl CollectorService {
         cmd.arg(script_path)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        
+
         // 如果有目标 PID，添加到环境变量
         if let Some(pid) = req.scope_pid {
             cmd.env("TARGET_PID", pid.to_string());
         }
-        
+
         // 启动进程
-        let mut child = cmd.spawn()
-            .map_err(|e| ("error".to_string(), format!("Failed to spawn bpftrace: {}", e)))?;
+        let mut child = cmd.spawn().map_err(|e| {
+            (
+                "error".to_string(),
+                format!("Failed to spawn bpftrace: {}", e),
+            )
+        })?;
 
         // 获取 stdout
-        let stdout = child.stdout.take()
+        let stdout = child
+            .stdout
+            .take()
             .ok_or(("error".to_string(), "Failed to capture stdout".to_string()))?;
 
         // 在超时内读取输出
         let timeout = Duration::from_secs(duration_secs);
         let read_future = tokio::time::timeout(timeout, read_to_end(stdout));
-        
+
         let output_result = read_future.await;
-        
+
         // 终止进程
         let _ = child.kill().await;
-        
+
         match output_result {
             Ok(Ok(output)) => {
                 let output_str = String::from_utf8_lossy(&output);
                 let event_count = output_str.lines().count() as u32;
                 Ok((output_str.to_string(), event_count))
             }
-            Ok(Err(e)) => {
-                Err(("error".to_string(), format!("Failed to read output: {}", e)))
-            }
-            Err(_) => {
-                Err(("timeout".to_string(), format!("Collection timed out after {}s", duration_secs)))
-            }
+            Ok(Err(e)) => Err(("error".to_string(), format!("Failed to read output: {}", e))),
+            Err(_) => Err((
+                "timeout".to_string(),
+                format!("Collection timed out after {}s", duration_secs),
+            )),
         }
     }
 
     /// 更新统计信息
-    async fn update_stats(&self, result: &Result<(String, u32), (String, String)>, evidence_type: &str) {
+    async fn update_stats(
+        &self,
+        result: &Result<(String, u32), (String, String)>,
+        evidence_type: &str,
+    ) {
         let mut stats = self.state.stats.write().await;
         stats.total_requests += 1;
-        
+
         match result {
             Ok((output, _)) => {
                 stats.success_count += 1;
                 stats.bytes_collected_total += output.len() as u64;
-                *stats.evidence_type_counts.entry(evidence_type.to_string()).or_insert(0) += 1;
+                *stats
+                    .evidence_type_counts
+                    .entry(evidence_type.to_string())
+                    .or_insert(0) += 1;
             }
             Err((status, _)) => {
                 if status == "timeout" {
@@ -411,17 +430,17 @@ impl CollectorService {
 fn is_safe_proc_path(path: &str, allowed_files: &[&str]) -> bool {
     // 路径格式应该是: <pid>/<file> 或 <pid>/task/<tid>/<file>
     let parts: Vec<&str> = path.split('/').collect();
-    
+
     // 至少需要两部分: pid/file
     if parts.len() < 2 {
         return false;
     }
-    
+
     // 验证 PID 部分是数字
-    if !parts[0].parse::<u32>().is_ok() {
+    if parts[0].parse::<u32>().is_err() {
         return false;
     }
-    
+
     // 检查文件是否在白名单中
     let file_name = parts[parts.len() - 1];
     allowed_files.contains(&file_name)
@@ -438,7 +457,7 @@ async fn read_to_end<R: tokio::io::AsyncRead + Unpin>(mut reader: R) -> std::io:
 /// 检查当前进程的 capabilities
 fn check_capabilities() -> Vec<String> {
     let mut caps = vec![];
-    
+
     // 读取 /proc/self/status
     if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
         for line in status.lines() {
@@ -463,35 +482,36 @@ fn check_capabilities() -> Vec<String> {
             }
         }
     }
-    
+
     caps
 }
 
 /// 创建安全的 Unix Socket
 async fn create_secure_socket(path: &str) -> std::io::Result<UnixListener> {
     use std::os::unix::fs::PermissionsExt;
-    
+
     // 如果 socket 文件已存在，删除它
     if Path::new(path).exists() {
         tokio::fs::remove_file(path).await?;
     }
-    
+
     // 确保目录存在
-    let dir = Path::new(path).parent().unwrap_or(Path::new("/run/podflow"));
+    let dir = Path::new(path)
+        .parent()
+        .unwrap_or(Path::new("/run/podflow"));
     tokio::fs::create_dir_all(dir).await?;
     tokio::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755)).await?;
-    
+
     // 创建 socket
     let listener = UnixListener::bind(path)?;
-    
+
     // 设置权限 (0660 = rw-rw----)
     tokio::fs::set_permissions(path, std::fs::Permissions::from_mode(0o660)).await?;
-    
+
     info!("Unix socket created at {} with permissions 0660", path);
-    
+
     Ok(listener)
 }
-
 
 /// 权限验证拦截器
 #[derive(Clone)]
@@ -528,20 +548,19 @@ where
 
     fn call(&mut self, req: http::Request<B>) -> Self::Future {
         let allowed_uids = Arc::clone(&self.allowed_uids);
-        
+
         Box::pin(async move {
             // 从请求扩展中获取 peer UID（由 tonic 的 Unix Socket 连接器设置）
-            let peer_uid = req
-                .extensions()
-                .get::<PeerUid>()
-                .map(|uid| uid.0);
-            
+            let peer_uid = req.extensions().get::<PeerUid>().map(|uid| uid.0);
+
             match peer_uid {
                 Some(uid) => {
                     if allowed_uids.contains(&uid) {
                         tracing::debug!("UID {} authorized for gRPC call", uid);
                         // 继续处理请求
-                        Err(tonic::Status::unimplemented("Request passed auth, continue to handler"))
+                        Err(tonic::Status::unimplemented(
+                            "Request passed auth, continue to handler",
+                        ))
                     } else {
                         tracing::warn!("UID {} not in allowed list: {:?}", uid, allowed_uids);
                         Err(tonic::Status::permission_denied(format!(
@@ -554,7 +573,7 @@ where
                     // 非 Unix Socket 连接或无法获取 UID
                     tracing::warn!("Could not determine peer UID for gRPC call");
                     Err(tonic::Status::unauthenticated(
-                        "Unable to verify caller identity via Unix Socket credentials"
+                        "Unable to verify caller identity via Unix Socket credentials",
                     ))
                 }
             }
@@ -562,33 +581,33 @@ where
     }
 }
 
-
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // 初始化日志
     tracing_subscriber::fmt()
-        .with_env_filter("nuts_collector_daemon=info,error")
+        .with_env_filter("podflow_collector=info,error")
         .init();
 
     // 解析命令行参数
     let args: Vec<String> = std::env::args().collect();
-    
-    let socket_path = args.get(1)
+
+    let socket_path = args
+        .get(1)
         .cloned()
         .unwrap_or_else(|| "/run/podflow/collector.sock".to_string());
 
     info!("Starting podflow-collector v{}", env!("CARGO_PKG_VERSION"));
-    
+
     // 检查权限
     let uid = unsafe { libc::getuid() };
     let caps = check_capabilities();
-    
+
     if uid != 0 && !caps.contains(&"CAP_BPF".to_string()) {
         error!("Insufficient privileges: need root or CAP_BPF");
         eprintln!("Error: This daemon requires root or CAP_BPF capability");
         std::process::exit(1);
     }
-    
+
     info!("Running as UID: {}, Capabilities: {:?}", uid, caps);
 
     // 创建配置
@@ -599,12 +618,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // 创建安全的 Unix Socket
     let listener = create_secure_socket(&socket_path).await?;
-    
+
     info!("Collector daemon listening on {}", socket_path);
 
     // 创建服务
     let service = CollectorService::new(config);
-    
+
     // 启动 gRPC 服务器
     Server::builder()
         .add_service(CollectorServer::new(service))

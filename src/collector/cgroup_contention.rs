@@ -5,8 +5,8 @@
 //! - 内存压力（memory.pressure）
 //! - IO 等待时间（io.stat）
 
-use crate::collector::nri_mapping_v2::NriMappingTableV2;
 use crate::collector::nri_mapping_v2::AttributionSource;
+use crate::collector::nri_mapping_v2::NriMappingTableV2;
 use crate::types::evidence::*;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -175,17 +175,17 @@ fn compute_cpu_stats_v2(
     let delta_usage = s2.usage_us.saturating_sub(s1.usage_us);
     let delta_periods = s2.nr_periods.saturating_sub(s1.nr_periods);
     let delta_throttled = s2.nr_throttled.saturating_sub(s1.nr_throttled);
-    let _delta_throttled_time_ns = s2.throttled_time_ns.saturating_sub(s1.throttled_time_ns);
 
     // 计算可用 CPU 核数：有 quota 时按 quota/period，否则按在线 CPU 数
+    // 去掉 .max(1.0)，避免把亚核配额（如 500m）钳到 1 核导致 usage_percent 低估。
     let cores = if s2.limit_us != u64::MAX && s2.period_us > 0 {
-        (s2.limit_us as f64 / s2.period_us as f64).max(1.0)
+        s2.limit_us as f64 / s2.period_us as f64
     } else {
         online_cpus.max(1.0)
     };
 
     // 窗口内 CPU 使用率；多核下可超过 100%
-    let usage_percent = if wall_us > 0 && delta_usage > 0 {
+    let usage_percent = if wall_us > 0 && delta_usage > 0 && cores > 0.0 {
         (delta_usage as f64 / (wall_us as f64 * cores)) * 100.0
     } else {
         f64::NAN
@@ -210,30 +210,6 @@ fn compute_cpu_stats_v2(
         throttle_rate,
         is_high_contention,
     }
-}
-
-/// 从 cgroup fs 读取 CPU 统计（单点采样，仅供无窗口需求场景使用）
-fn read_cpu_stats(cgroup_path: &Path) -> Option<CpuContentionStats> {
-    let sample = parse_cpu_sample_v2(cgroup_path)?;
-
-    // usage_percent 需要窗口增量，单点无法计算，标记为不可用
-    let throttle_rate = if sample.nr_periods > 0 {
-        (sample.nr_throttled as f64 / sample.nr_periods as f64) * 100.0
-    } else {
-        f64::NAN
-    };
-
-    let is_high_contention = !throttle_rate.is_nan() && throttle_rate > 10.0;
-
-    Some(CpuContentionStats {
-        cpu_usage_us: sample.usage_us,
-        cpu_limit_us: sample.limit_us,
-        nr_throttled: sample.nr_throttled,
-        throttled_time_ns: sample.throttled_time_ns,
-        usage_percent: f64::NAN,
-        throttle_rate,
-        is_high_contention,
-    })
 }
 
 /// 从 cgroup fs 读取内存统计
@@ -316,7 +292,7 @@ fn read_memory_stats(cgroup_path: &Path) -> Option<MemoryContentionStats> {
 /// 解析 memory.pressure 文件
 fn read_memory_pressure(path: &Path) -> Option<(u64, f64)> {
     let content = fs::read_to_string(path).ok()?;
-    
+
     // 格式示例: "some avg10=0.00 avg60=0.00 avg300=0.00 total=12345\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=67890"
     let mut total_wait = 0u64;
     let mut avg10_score = 0.0f64;
@@ -326,16 +302,20 @@ fn read_memory_pressure(path: &Path) -> Option<(u64, f64)> {
             // 提取 total=xxx（微秒）
             if let Some(total_start) = line.find("total=") {
                 let total_str = &line[total_start + 6..];
-                let total_val = total_str.split_whitespace().next()
+                let total_val = total_str
+                    .split_whitespace()
+                    .next()
                     .and_then(|s| s.parse::<u64>().ok())
                     .unwrap_or(0);
                 total_wait += total_val;
             }
-            
+
             // 提取 avg10 分数
             if let Some(avg_start) = line.find("avg10=") {
                 let avg_str = &line[avg_start + 6..];
-                let avg_val = avg_str.split_whitespace().next()
+                let avg_val = avg_str
+                    .split_whitespace()
+                    .next()
                     .and_then(|s| s.parse::<f64>().ok())
                     .unwrap_or(0.0);
                 avg10_score = avg10_score.max(avg_val);
@@ -492,13 +472,14 @@ fn compute_cpu_stats_v1(
     let delta_throttled = s2.nr_throttled.saturating_sub(s1.nr_throttled);
 
     // 计算可用 CPU 核数：有 quota 时按 quota/period，否则按在线 CPU 数
+    // 去掉 .max(1.0)，避免把亚核配额（如 quota=50000/period=100000）钳到 1 核。
     let cores = if s2.quota > 0 {
-        ((s2.quota as f64) / (s2.period_us as f64)).max(1.0)
+        (s2.quota as f64) / (s2.period_us as f64)
     } else {
         online_cpus.max(1.0)
     };
 
-    let usage_percent = if wall_us > 0 && delta_usage_us > 0 {
+    let usage_percent = if wall_us > 0 && delta_usage_us > 0 && cores > 0.0 {
         (delta_usage_us as f64 / (wall_us as f64 * cores)) * 100.0
     } else {
         f64::NAN
@@ -510,7 +491,11 @@ fn compute_cpu_stats_v1(
         f64::NAN
     };
 
-    let limit_us = if s2.quota > 0 { s2.quota as u64 } else { u64::MAX };
+    let limit_us = if s2.quota > 0 {
+        s2.quota as u64
+    } else {
+        u64::MAX
+    };
 
     let is_high_contention = (!usage_percent.is_nan() && usage_percent > 95.0)
         || (!throttle_rate.is_nan() && throttle_rate > 10.0);
@@ -526,10 +511,11 @@ fn compute_cpu_stats_v1(
     }
 }
 
-
-
 /// 从 cgroup v1 读取内存统计
-fn read_memory_stats_v1(memory_path: &Path, errors: &mut Vec<CollectionError>) -> Option<MemoryContentionStats> {
+fn read_memory_stats_v1(
+    memory_path: &Path,
+    errors: &mut Vec<CollectionError>,
+) -> Option<MemoryContentionStats> {
     let usage_path = memory_path.join("memory.usage_in_bytes");
     let limit_path = memory_path.join("memory.limit_in_bytes");
     let stat_path = memory_path.join("memory.stat");
@@ -539,15 +525,22 @@ fn read_memory_stats_v1(memory_path: &Path, errors: &mut Vec<CollectionError>) -
         return None;
     }
 
-    let memory_usage = fs::read_to_string(&usage_path).ok()?.trim().parse::<u64>().unwrap_or(0);
-    let memory_limit = fs::read_to_string(&limit_path).ok().and_then(|s| {
-        let t = s.trim();
-        if t.is_empty() {
-            Some(u64::MAX)
-        } else {
-            t.parse::<u64>().ok().or(Some(u64::MAX))
-        }
-    }).unwrap_or(u64::MAX);
+    let memory_usage = fs::read_to_string(&usage_path)
+        .ok()?
+        .trim()
+        .parse::<u64>()
+        .unwrap_or(0);
+    let memory_limit = fs::read_to_string(&limit_path)
+        .ok()
+        .and_then(|s| {
+            let t = s.trim();
+            if t.is_empty() {
+                Some(u64::MAX)
+            } else {
+                t.parse::<u64>().ok().or(Some(u64::MAX))
+            }
+        })
+        .unwrap_or(u64::MAX);
 
     let usage_percent = if memory_limit > 0 && memory_limit != u64::MAX {
         (memory_usage as f64 / memory_limit as f64) * 100.0
@@ -573,18 +566,16 @@ fn read_memory_stats_v1(memory_path: &Path, errors: &mut Vec<CollectionError>) -
     // PSI: 优先 cgroup v1 memory.pressure，缺失回退 /proc/pressure/memory
     let (pressure_wait, pressure_score) = if pressure_path.exists() {
         read_memory_pressure(&pressure_path).unwrap_or((0, 0.0))
+    } else if let Some((wait, score)) = read_proc_pressure("/proc/pressure/memory") {
+        errors.push(CollectionError {
+            code: "CGROUP_PSI_FALLBACK_USED".into(),
+            message: "cgroup memory.pressure missing, fallback to /proc/pressure/memory".into(),
+            retryable: Some(false),
+            detail: None,
+        });
+        (wait, score)
     } else {
-        if let Some((wait, score)) = read_proc_pressure("/proc/pressure/memory") {
-            errors.push(CollectionError {
-                code: "CGROUP_PSI_FALLBACK_USED".into(),
-                message: "cgroup memory.pressure missing, fallback to /proc/pressure/memory".into(),
-                retryable: Some(false),
-                detail: None,
-            });
-            (wait, score)
-        } else {
-            (0, 0.0)
-        }
+        (0, 0.0)
     };
 
     let is_high_contention = usage_percent > 90.0 || pressure_score > 50.0;
@@ -643,9 +634,16 @@ fn read_io_stats_v1(blkio_path: &Path) -> Option<IoContentionStats> {
     let io_wait_time = wait_ns / 1000;
     let device_io_time_ms = io_wait_time / 1000;
 
-    let io_weight = blkio_path.join("blkio.weight")
+    let io_weight = blkio_path
+        .join("blkio.weight")
         .exists()
-        .then(|| fs::read_to_string(blkio_path.join("blkio.weight")).ok()?.trim().parse::<u32>().ok())
+        .then(|| {
+            fs::read_to_string(blkio_path.join("blkio.weight"))
+                .ok()?
+                .trim()
+                .parse::<u32>()
+                .ok()
+        })
         .flatten()
         .unwrap_or(100);
 
@@ -667,28 +665,12 @@ fn read_proc_pressure(path: &str) -> Option<(u64, f64)> {
     read_memory_pressure(Path::new(path))
 }
 
-/// 查找 cgroup 路径
-fn find_cgroup_path(cgroup_id: &str, pod_uid: Option<&str>, container_id: Option<&str>) -> Option<std::path::PathBuf> {
-    // 尝试常见的 cgroup v2 路径
-    let possible_paths = vec![
-        format!("/sys/fs/cgroup{}", cgroup_id),
-        format!("/sys/fs/cgroup/kubepods/{}", cgroup_id),
-        format!("/sys/fs/cgroup/kubepods/pod{}/{}", pod_uid.unwrap_or(""), container_id.unwrap_or("")),
-        format!("/sys/fs/cgroup/system.slice/{}" , cgroup_id),
-    ];
-
-    for path_str in possible_paths {
-        let path = std::path::PathBuf::from(&path_str);
-        if path.exists() {
-            return Some(path);
-        }
-    }
-
-    None
-}
-
 fn nz(v: f64) -> f64 {
-    if v.is_nan() { 0.0 } else { v }
+    if v.is_nan() {
+        0.0
+    } else {
+        v
+    }
 }
 
 /// 计算综合争抢评分 (0-100)
@@ -746,9 +728,16 @@ fn make_scope_key(pod_uid: Option<&str>, cgroup_id: Option<&str>) -> String {
     format!("{:x}", hasher.finalize())
 }
 
-fn make_evidence_id(task_id: &str, evidence_type: &str, collection_id: &str, scope_key: &str) -> String {
+fn make_evidence_id(
+    task_id: &str,
+    evidence_type: &str,
+    collection_id: &str,
+    scope_key: &str,
+) -> String {
     let mut hasher = Sha256::new();
-    hasher.update(format!("{task_id}|{evidence_type}|{collection_id}|{scope_key}"));
+    hasher.update(format!(
+        "{task_id}|{evidence_type}|{collection_id}|{scope_key}"
+    ));
     format!("{:x}", hasher.finalize())
 }
 
@@ -759,13 +748,21 @@ fn make_collection_id() -> String {
 /// 获取在线 CPU 数量（简化实现：读取 /proc/cpuinfo）
 fn online_cpu_count() -> f64 {
     fs::read_to_string("/proc/cpuinfo")
-        .map(|content| content.lines().filter(|l| l.trim().starts_with("processor")).count() as f64)
+        .map(|content| {
+            content
+                .lines()
+                .filter(|l| l.trim().starts_with("processor"))
+                .count() as f64
+        })
         .unwrap_or(1.0)
         .max(1.0)
 }
 
 /// 同步核心：从指定 cgroup 根目录采集资源争抢证据
-pub fn collect_from_base_path(cfg: &CgroupContentionConfig, cgroup_root: &Path) -> Result<Evidence, CollectionError> {
+pub fn collect_from_base_path(
+    cfg: &CgroupContentionConfig,
+    cgroup_root: &Path,
+) -> Result<Evidence, CollectionError> {
     let collection_id = make_collection_id();
     let mut errors: Vec<CollectionError> = Vec::new();
 
@@ -834,36 +831,51 @@ pub fn collect_from_base_path(cfg: &CgroupContentionConfig, cgroup_root: &Path) 
 
     // 如果无法解析 cgroup_id，返回 partial 证据
     if cgroup_id.is_none() {
-        return build_evidence_from_stats(cfg, collection_id, scope_key, scope, None, None, None, errors);
+        return build_evidence_from_stats(
+            cfg,
+            collection_id,
+            scope_key,
+            scope,
+            None,
+            None,
+            None,
+            errors,
+        );
     }
 
     let cgroup_id_str = cgroup_id.unwrap();
 
-    // 拒绝非法 cgroup_id：不允许绝对路径或向上越界
-    if cgroup_id_str.starts_with('/') {
-        errors.push(CollectionError {
-            code: "CGROUP_ID_INVALID".into(),
-            message: "cgroup_id must be relative, absolute paths are not allowed".into(),
-            retryable: Some(false),
-            detail: None,
-        });
-        return build_evidence_from_stats(cfg, collection_id, scope_key, scope, None, None, None, errors);
-    }
-    if Path::new(&cgroup_id_str).components().any(|c| matches!(c, Component::ParentDir)) {
+    // 拒绝非法 cgroup_id：不允许向上越界。
+    // NRI 表的 cgroups_path 惯例以 / 开头（如 /kubepods/...），因此保留对绝对路径的支持；
+    // 后续 trim_start_matches('/') + join 已保证拼接后的路径安全。
+    if Path::new(&cgroup_id_str)
+        .components()
+        .any(|c| matches!(c, Component::ParentDir))
+    {
         errors.push(CollectionError {
             code: "CGROUP_ID_INVALID".into(),
             message: "cgroup_id contains parent directory references".into(),
             retryable: Some(false),
             detail: None,
         });
-        return build_evidence_from_stats(cfg, collection_id, scope_key, scope, None, None, None, errors);
+        return build_evidence_from_stats(
+            cfg,
+            collection_id,
+            scope_key,
+            scope,
+            None,
+            None,
+            None,
+            errors,
+        );
     }
 
     let rel_path = cgroup_id_str.trim_start_matches('/');
     let cgroup_path = cgroup_root.join(rel_path);
 
     // 判断 v2 或 v1：v2 下 cpu.stat / memory.current 等文件与 cgroup 同目录
-    let is_v2 = cgroup_path.join("cpu.stat").exists() || cgroup_path.join("memory.current").exists();
+    let is_v2 =
+        cgroup_path.join("cpu.stat").exists() || cgroup_path.join("memory.current").exists();
 
     // v2 要求合并路径存在；v1 是各控制器独立层级，不依赖合并路径
     if is_v2 && !cgroup_path.exists() {
@@ -873,7 +885,16 @@ pub fn collect_from_base_path(cfg: &CgroupContentionConfig, cgroup_root: &Path) 
             retryable: Some(false),
             detail: None,
         });
-        return build_evidence_from_stats(cfg, collection_id, scope_key, scope, None, None, None, errors);
+        return build_evidence_from_stats(
+            cfg,
+            collection_id,
+            scope_key,
+            scope,
+            None,
+            None,
+            None,
+            errors,
+        );
     }
 
     let mut cpu_stats: Option<CpuContentionStats> = None;
@@ -881,10 +902,12 @@ pub fn collect_from_base_path(cfg: &CgroupContentionConfig, cgroup_root: &Path) 
     let io_stats: Option<IoContentionStats>;
 
     // CPU 窗口采样间隔：取配置窗口与 1s 的较小值，至少 1ms
-    let window_us = ((cfg.time_window.end_time_ms.saturating_sub(cfg.time_window.start_time_ms)) as u64)
+    let window_us = ((cfg
+        .time_window
+        .end_time_ms
+        .saturating_sub(cfg.time_window.start_time_ms)) as u64)
         .saturating_mul(1000)
-        .min(1_000_000)
-        .max(1_000);
+        .clamp(1_000, 1_000_000);
     let online_cpus = online_cpu_count();
 
     if is_v2 {
@@ -916,7 +939,9 @@ pub fn collect_from_base_path(cfg: &CgroupContentionConfig, cgroup_root: &Path) 
                 } else if let Some((wait, score)) = read_proc_pressure("/proc/pressure/memory") {
                     errors.push(CollectionError {
                         code: "CGROUP_PSI_FALLBACK_USED".into(),
-                        message: "cgroup v2 memory.pressure missing, fallback to /proc/pressure/memory".into(),
+                        message:
+                            "cgroup v2 memory.pressure missing, fallback to /proc/pressure/memory"
+                                .into(),
                         retryable: Some(false),
                         detail: None,
                     });
@@ -945,7 +970,9 @@ pub fn collect_from_base_path(cfg: &CgroupContentionConfig, cgroup_root: &Path) 
         let memory_subsystem = "memory";
         let blkio_subsystem = "blkio";
 
-        let cpu_path_v1 = cpu_subsystem.as_ref().map(|s| cgroup_root.join(s).join(rel_path));
+        let cpu_path_v1 = cpu_subsystem
+            .as_ref()
+            .map(|s| cgroup_root.join(s).join(rel_path));
         let memory_path_v1 = cgroup_root.join(memory_subsystem).join(rel_path);
         let blkio_path_v1 = cgroup_root.join(blkio_subsystem).join(rel_path);
 
@@ -992,9 +1019,21 @@ pub fn collect_from_base_path(cfg: &CgroupContentionConfig, cgroup_root: &Path) 
         io_stats = read_io_stats_v1(&blkio_path_v1);
     }
 
-    build_evidence_from_stats(cfg, collection_id, scope_key, scope, cpu_stats, memory_stats, io_stats, errors)
+    build_evidence_from_stats(
+        cfg,
+        collection_id,
+        scope_key,
+        scope,
+        cpu_stats,
+        memory_stats,
+        io_stats,
+        errors,
+    )
 }
 
+// Internal helper used once; introducing a builder struct would add churn for a
+// single conversion function.
+#[allow(clippy::too_many_arguments)]
 fn build_evidence_from_stats(
     cfg: &CgroupContentionConfig,
     collection_id: String,
@@ -1005,7 +1044,8 @@ fn build_evidence_from_stats(
     io_stats: Option<IoContentionStats>,
     errors: Vec<CollectionError>,
 ) -> Result<Evidence, CollectionError> {
-    let (contention_score, _primary_type) = calculate_contention_score(&cpu_stats, &memory_stats, &io_stats);
+    let (contention_score, _primary_type) =
+        calculate_contention_score(&cpu_stats, &memory_stats, &io_stats);
 
     let has_cgroup = cfg.cgroup_id.is_some();
     let attribution = if let Some(ref table) = cfg.nri_table {
@@ -1023,17 +1063,33 @@ fn build_evidence_from_stats(
                 mapping_version: Some(info.mapping_version),
             },
             Err(_) => Attribution {
-                status: if has_cgroup { "nri_mapped".into() } else { "cgroup_fallback".into() },
+                status: if has_cgroup {
+                    "nri_mapped".into()
+                } else {
+                    "cgroup_fallback".into()
+                },
                 confidence: Some(if has_cgroup { 0.9 } else { 0.5 }),
-                source: if has_cgroup { Some("nri".into()) } else { Some("cgroup_fs".into()) },
+                source: if has_cgroup {
+                    Some("nri".into())
+                } else {
+                    Some("cgroup_fs".into())
+                },
                 mapping_version: None,
             },
         }
     } else {
         Attribution {
-            status: if has_cgroup { "nri_mapped".into() } else { "cgroup_fallback".into() },
+            status: if has_cgroup {
+                "nri_mapped".into()
+            } else {
+                "cgroup_fallback".into()
+            },
             confidence: Some(if has_cgroup { 0.9 } else { 0.5 }),
-            source: if has_cgroup { Some("nri".into()) } else { Some("cgroup_fs".into()) },
+            source: if has_cgroup {
+                Some("nri".into())
+            } else {
+                Some("cgroup_fs".into())
+            },
             mapping_version: None,
         }
     };
@@ -1101,10 +1157,18 @@ fn build_evidence_from_stats(
         errors,
     };
 
-    let evidence_id = make_evidence_id(&cfg.task_id, "cgroup_contention", &collection_id, &scope_key);
+    let evidence_id = make_evidence_id(
+        &cfg.task_id,
+        "cgroup_contention",
+        &collection_id,
+        &scope_key,
+    );
 
     let collected_metrics: Vec<String> = metric_summary.keys().cloned().collect();
-    let collected_events: Vec<String> = events_topology.iter().map(|e| e.event_type.clone()).collect();
+    let collected_events: Vec<String> = events_topology
+        .iter()
+        .map(|e| e.event_type.clone())
+        .collect();
 
     let selection = Selection {
         requested_metrics: cfg.requested_metrics.clone(),
@@ -1130,130 +1194,6 @@ fn build_evidence_from_stats(
 }
 
 /// 运行 cgroup 资源争抢采集
-pub async fn run_cgroup_contention_collect(
-    cfg: &CgroupContentionConfig,
-) -> Result<Evidence, CollectionError> {
-    let collection_id = make_collection_id();
-    let scope_key = make_scope_key(
-        cfg.pod.as_ref().and_then(|p| p.uid.as_ref().map(|s| s.as_str())),
-        cfg.cgroup_id.as_ref().map(|s| s.as_str()),
-    );
-
-    // 查找 cgroup 路径
-    let cgroup_path = if let Some(ref cid) = cfg.cgroup_id {
-        find_cgroup_path(cid, cfg.pod.as_ref().and_then(|p| p.uid.as_deref()), cfg.container_id.as_deref())
-    } else {
-        None
-    };
-
-    // 采集各项统计
-    let cpu_stats = cgroup_path.as_ref().and_then(|p| read_cpu_stats(p));
-    let memory_stats = cgroup_path.as_ref().and_then(|p| read_memory_stats(p));
-    let io_stats = cgroup_path.as_ref().and_then(|p| read_io_stats(p));
-
-    // 计算争抢评分
-    let (contention_score, _primary_type) = calculate_contention_score(&cpu_stats, &memory_stats, &io_stats);
-
-    // 构建归属信息
-    let has_cgroup = cfg.cgroup_id.is_some();
-    let attribution = Attribution {
-        status: if has_cgroup { "nri_mapped".into() } else { "cgroup_fallback".into() },
-        confidence: Some(if has_cgroup { 0.9 } else { 0.5 }),
-        source: if has_cgroup { Some("nri".into()) } else { Some("cgroup_fs".into()) },
-        mapping_version: None,
-    };
-
-    // 构建范围信息
-    let scope = Scope {
-        pod: cfg.pod.clone(),
-        container_id: cfg.container_id.clone(),
-        cgroup_id: cfg.cgroup_id.clone(),
-        pid_scope: None,
-        scope_key: scope_key.clone(),
-        network_target: None,
-    };
-
-    // 构建元数据
-    let collection = CollectionMeta {
-        collection_id: collection_id.clone(),
-        collection_status: if cpu_stats.is_some() || memory_stats.is_some() { "success".into() } else { "partial".into() },
-        probe_id: "cgroup_contention_fs".into(),
-        errors: vec![],
-    };
-
-    // 构建 metric_summary
-    let mut metric_summary = HashMap::new();
-    if let Some(ref cpu) = cpu_stats {
-        metric_summary.insert("cpu_usage_percent".into(), cpu.usage_percent);
-        metric_summary.insert("cpu_throttle_rate".into(), cpu.throttle_rate);
-        metric_summary.insert("cpu_nr_throttled".into(), cpu.nr_throttled as f64);
-    }
-    if let Some(ref mem) = memory_stats {
-        metric_summary.insert("memory_usage_percent".into(), mem.usage_percent);
-        metric_summary.insert("memory_pressure_score".into(), mem.memory_pressure_score);
-    }
-    if let Some(ref io) = io_stats {
-        metric_summary.insert("io_wait_time_ms".into(), io.io_wait_time_us as f64 / 1000.0);
-    }
-    metric_summary.insert("contention_score".into(), contention_score);
-
-    // 构建 events_topology
-    let mut events_topology = vec![];
-    if let Some(ref cpu) = cpu_stats {
-        if cpu.is_high_contention {
-            events_topology.push(Event {
-                event_type: "cpu_throttle_high".into(),
-                event_time_ms: cfg.time_window.start_time_ms,
-                severity: Some(8),
-                details: Some(json!({
-                    "throttle_rate": cpu.throttle_rate,
-                    "nr_throttled": cpu.nr_throttled,
-                })),
-            });
-        }
-    }
-    if let Some(ref mem) = memory_stats {
-        if mem.is_high_contention {
-            events_topology.push(Event {
-                event_type: "memory_pressure_high".into(),
-                event_time_ms: cfg.time_window.start_time_ms,
-                severity: Some(7),
-                details: Some(json!({
-                    "usage_percent": mem.usage_percent,
-                    "pressure_score": mem.memory_pressure_score,
-                })),
-            });
-        }
-    }
-
-    let collected_metrics: Vec<String> = metric_summary.keys().cloned().collect();
-    let collected_events: Vec<String> = events_topology.iter().map(|e| e.event_type.clone()).collect();
-
-    let selection = Selection {
-        requested_metrics: cfg.requested_metrics.clone(),
-        collected_metrics,
-        requested_events: cfg.requested_events.clone(),
-        collected_events,
-    };
-
-    let evidence_id = make_evidence_id(&cfg.task_id, "cgroup_contention", &collection_id, &scope_key);
-
-    Ok(Evidence {
-        schema_version: "evidence.v0.2".into(),
-        task_id: cfg.task_id.clone(),
-        evidence_id,
-        evidence_type: "cgroup_contention".into(),
-        collection,
-        time_window: cfg.time_window.clone(),
-        scope,
-        selection: Some(selection),
-        metric_summary,
-        events_topology,
-        top_calls: None,
-        attribution,
-    })
-}
-
 /// 资源争抢采集入口（委托同步核心，便于后续统一 spawn_blocking 包装）
 pub async fn run_cgroup_contention_collect_poc(
     cfg: &CgroupContentionConfig,
@@ -1313,25 +1253,6 @@ mod tests {
     }
 
     #[test]
-    fn test_read_cpu_stats_throttle_rate() {
-        let tmp = tempfile::tempdir().unwrap();
-        let cgroup_dir = tmp.path().join("test-throttle");
-        fs::create_dir_all(&cgroup_dir).unwrap();
-
-        fs::write(
-            cgroup_dir.join("cpu.stat"),
-            "usage_usec 3600000000\nnr_periods 1000\nnr_throttled 5\nthrottled_usec 100000",
-        )
-        .unwrap();
-        fs::write(cgroup_dir.join("cpu.max"), "max 100000").unwrap();
-
-        let cpu = read_cpu_stats(&cgroup_dir).unwrap();
-        assert!(cpu.usage_percent.is_nan());
-        assert!((cpu.throttle_rate - 0.5).abs() < 1e-9);
-        assert!(!cpu.is_high_contention);
-    }
-
-    #[test]
     fn test_cpu_usage_window_delta() {
         let online = 4.0;
         let s1 = CpuStatSample {
@@ -1363,7 +1284,11 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let cgroup_dir = tmp.path().join("test-io");
         fs::create_dir_all(&cgroup_dir).unwrap();
-        fs::write(cgroup_dir.join("io.stat"), "8:0 rbytes=1024 wbytes=2048 rios=10 wios=20").unwrap();
+        fs::write(
+            cgroup_dir.join("io.stat"),
+            "8:0 rbytes=1024 wbytes=2048 rios=10 wios=20",
+        )
+        .unwrap();
         assert!(read_io_stats(&cgroup_dir).is_none());
     }
 
@@ -1390,7 +1315,11 @@ mod tests {
         )
         .unwrap();
 
-        fs::write(cgroup_dir.join("io.stat"), "8:0 rbytes=0 wbytes=0 rios=0 wios=0").unwrap();
+        fs::write(
+            cgroup_dir.join("io.stat"),
+            "8:0 rbytes=0 wbytes=0 rios=0 wios=0",
+        )
+        .unwrap();
 
         let cfg = CgroupContentionConfig {
             task_id: "test-task".to_string(),
@@ -1416,7 +1345,9 @@ mod tests {
         assert!(!evidence.metric_summary.contains_key("cpu_usage_percent"));
         assert!(!evidence.metric_summary.contains_key("cpu_throttle_rate"));
         assert!(evidence.metric_summary.contains_key("memory_usage_percent"));
-        assert!(evidence.metric_summary.contains_key("memory_pressure_score"));
+        assert!(evidence
+            .metric_summary
+            .contains_key("memory_pressure_score"));
         assert!(!evidence.metric_summary.contains_key("io_wait_time_ms"));
         assert_eq!(evidence.collection.collection_status, "success");
         assert!(!evidence
@@ -1483,9 +1414,7 @@ mod tests {
         assert!(!evidence.metric_summary.contains_key("cpu_usage_percent"));
         assert!(evidence.metric_summary.contains_key("memory_usage_percent"));
         assert!(evidence.metric_summary.contains_key("io_wait_time_ms"));
-        assert!(
-            (evidence.metric_summary.get("io_wait_time_ms").unwrap() - 0.5).abs() < 0.1
-        );
+        assert!((evidence.metric_summary.get("io_wait_time_ms").unwrap() - 0.5).abs() < 0.1);
         assert_eq!(evidence.collection.collection_status, "success");
     }
 
@@ -1517,7 +1446,11 @@ mod tests {
         assert_eq!(evidence.evidence_type, "cgroup_contention");
         assert!(evidence.metric_summary.contains_key("contention_score"));
         assert_eq!(evidence.collection.collection_status, "partial");
-        assert!(evidence.collection.errors.iter().any(|e| e.code == "CGROUP_ID_NOT_RESOLVED"));
+        assert!(evidence
+            .collection
+            .errors
+            .iter()
+            .any(|e| e.code == "CGROUP_ID_NOT_RESOLVED"));
     }
 
     #[test]
@@ -1542,6 +1475,192 @@ mod tests {
 
         let evidence = collect_from_base_path(&cfg, cgroup_root).unwrap();
         assert_eq!(evidence.collection.collection_status, "failed");
-        assert!(evidence.collection.errors.iter().any(|e| e.code == "CGROUP_ID_INVALID"));
+        assert!(evidence
+            .collection
+            .errors
+            .iter()
+            .any(|e| e.code == "CGROUP_ID_INVALID"));
+    }
+
+    #[test]
+    fn test_cgroup_id_absolute_path_allowed() {
+        // NRI 表的 cgroups_path 惯例为绝对路径，如 /kubepods/burstable/podX/ctrY
+        let tmp = tempfile::tempdir().unwrap();
+        let cgroup_root = tmp.path();
+        let rel = "kubepods/burstable/podX/ctrY";
+        let cgroup_dir = cgroup_root.join(rel);
+        fs::create_dir_all(&cgroup_dir).unwrap();
+
+        fs::write(
+            cgroup_dir.join("cpu.stat"),
+            "usage_usec 3600000000\nnr_periods 1000\nnr_throttled 5\nthrottled_usec 100000",
+        )
+        .unwrap();
+        fs::write(cgroup_dir.join("cpu.max"), "max 100000").unwrap();
+        fs::write(cgroup_dir.join("memory.current"), "900000000").unwrap();
+        fs::write(cgroup_dir.join("memory.max"), "1000000000").unwrap();
+        fs::write(cgroup_dir.join("memory.stat"), "pgpgin 1000\npgpgout 500").unwrap();
+        fs::write(
+            cgroup_dir.join("memory.pressure"),
+            "some avg10=15.00 avg60=0.00 avg300=0.00 total=10000\nfull avg10=10.00 avg60=0.00 avg300=0.00 total=5000",
+        )
+        .unwrap();
+        fs::write(
+            cgroup_dir.join("io.stat"),
+            "8:0 rbytes=0 wbytes=0 rios=0 wios=0",
+        )
+        .unwrap();
+
+        let cfg = CgroupContentionConfig {
+            task_id: "test-task".to_string(),
+            time_window: TimeWindow {
+                start_time_ms: 1000,
+                end_time_ms: 1010,
+                collection_interval_ms: None,
+            },
+            pod: Some(PodInfo {
+                uid: Some("test-pod".to_string()),
+                name: Some("test-pod-name".to_string()),
+                namespace: Some("default".to_string()),
+            }),
+            container_id: Some("ctr-001".to_string()),
+            cgroup_id: Some("/kubepods/burstable/podX/ctrY".to_string()),
+            requested_metrics: vec![],
+            requested_events: vec![],
+            nri_table: None,
+        };
+
+        let evidence = collect_from_base_path(&cfg, cgroup_root).unwrap();
+        assert_eq!(evidence.evidence_type, "cgroup_contention");
+        assert!(!evidence
+            .collection
+            .errors
+            .iter()
+            .any(|e| e.code == "CGROUP_ID_INVALID"));
+        assert!(
+            evidence.collection.collection_status == "success"
+                || evidence.metric_summary.contains_key("memory_usage_bytes"),
+            "collection should succeed or memory metric should be present, got status={:?}, metrics={:?}",
+            evidence.collection.collection_status,
+            evidence.metric_summary.keys().collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn test_subcore_quota_normalization_v2() {
+        // quota=50000/period=100000 → 0.5 核；窗口内满载半核 → usage_percent≈100
+        let s1 = CpuStatSample {
+            usage_us: 0,
+            nr_periods: 0,
+            nr_throttled: 0,
+            throttled_time_ns: 0,
+            limit_us: 50_000,
+            period_us: 100_000,
+        };
+        let s2 = CpuStatSample {
+            usage_us: 500_000, // 500 ms * 1000 us? 直接用 500_000 us 表示半核 1s
+            nr_periods: 10,
+            nr_throttled: 0,
+            throttled_time_ns: 0,
+            limit_us: 50_000,
+            period_us: 100_000,
+        };
+        let wall_us = 1_000_000;
+
+        let cpu = compute_cpu_stats_v2(&s1, &s2, wall_us, 4.0);
+        assert!(
+            (cpu.usage_percent - 100.0).abs() < 1.0,
+            "usage_percent should be ~100 for half-core quota, got {}",
+            cpu.usage_percent
+        );
+    }
+
+    #[test]
+    fn test_sub_core_quota_normalization_v1() {
+        // v1: quota=50000/period=100000 → 0.5 核；usage_percent 不应被钳到 1 核
+        let s1 = CpuStatSampleV1 {
+            usage_ns: 0,
+            nr_periods: 0,
+            nr_throttled: 0,
+            throttled_time_ns: 0,
+            quota: 50_000,
+            period_us: 100_000,
+        };
+        let s2 = CpuStatSampleV1 {
+            usage_ns: 500_000_000, // 500 ms
+            nr_periods: 10,
+            nr_throttled: 0,
+            throttled_time_ns: 0,
+            quota: 50_000,
+            period_us: 100_000,
+        };
+        let wall_us = 1_000_000;
+
+        let cpu = compute_cpu_stats_v1(&s1, &s2, wall_us, 4.0);
+        assert!(
+            (cpu.usage_percent - 100.0).abs() < 1.0,
+            "usage_percent should be ~100 for half-core quota, got {}",
+            cpu.usage_percent
+        );
+    }
+
+    #[test]
+    fn test_collect_from_base_path_v1_cpu_only() {
+        // v1 某些挂载把 cpu 与 cpuacct 分开：仅 cpu 目录存在
+        let tmp = tempfile::tempdir().unwrap();
+        let cgroup_root = tmp.path();
+
+        let rel = "pod-test/ctr-001";
+        let cpu_dir = cgroup_root.join("cpu").join(rel);
+        let mem_dir = cgroup_root.join("memory").join(rel);
+        let blk_dir = cgroup_root.join("blkio").join(rel);
+        fs::create_dir_all(&cpu_dir).unwrap();
+        fs::create_dir_all(&mem_dir).unwrap();
+        fs::create_dir_all(&blk_dir).unwrap();
+
+        fs::write(cpu_dir.join("cpuacct.usage"), "950000000000").unwrap();
+        fs::write(cpu_dir.join("cpu.cfs_quota_us"), "950000").unwrap();
+        fs::write(cpu_dir.join("cpu.cfs_period_us"), "1000000").unwrap();
+        fs::write(
+            cpu_dir.join("cpu.stat"),
+            "nr_periods 1000\nnr_throttled 5\nthrottled_time 500000000",
+        )
+        .unwrap();
+
+        fs::write(mem_dir.join("memory.usage_in_bytes"), "900000000").unwrap();
+        fs::write(mem_dir.join("memory.limit_in_bytes"), "1000000000").unwrap();
+        fs::write(mem_dir.join("memory.stat"), "pgpgin 1000\npgpgout 500").unwrap();
+        fs::write(
+            mem_dir.join("memory.pressure"),
+            "some avg10=15.00 avg60=0.00 avg300=0.00 total=10000\nfull avg10=10.00 avg60=0.00 avg300=0.00 total=5000",
+        )
+        .unwrap();
+
+        fs::write(blk_dir.join("blkio.io_wait_time"), "8:0 500000").unwrap();
+        fs::write(blk_dir.join("blkio.weight"), "200").unwrap();
+
+        let cfg = CgroupContentionConfig {
+            task_id: "test-task".to_string(),
+            time_window: TimeWindow {
+                start_time_ms: 1000,
+                end_time_ms: 1010,
+                collection_interval_ms: None,
+            },
+            pod: Some(PodInfo {
+                uid: Some("test-pod".to_string()),
+                name: Some("test-pod-name".to_string()),
+                namespace: Some("default".to_string()),
+            }),
+            container_id: Some("ctr-001".to_string()),
+            cgroup_id: Some(rel.to_string()),
+            requested_metrics: vec![],
+            requested_events: vec![],
+            nri_table: None,
+        };
+
+        let evidence = collect_from_base_path(&cfg, cgroup_root).unwrap();
+        assert_eq!(evidence.evidence_type, "cgroup_contention");
+        assert!(evidence.metric_summary.contains_key("memory_usage_percent"));
+        assert!(evidence.metric_summary.contains_key("io_wait_time_ms"));
     }
 }

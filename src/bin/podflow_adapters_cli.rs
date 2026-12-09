@@ -210,16 +210,16 @@ impl PythonAdapter {
 
         // 根据输入格式解析数据
         let parsed_data = self.parse_input(&input_data)?;
-        
+
         // 应用过滤器
         let filtered_data = self.apply_filters(&parsed_data)?;
-        
+
         // 应用字段映射
         let mapped_data = self.apply_field_mappings(&filtered_data)?;
-        
+
         // 应用聚合
         let aggregated_data = self.apply_aggregations(&mapped_data)?;
-        
+
         // 应用 Python 脚本（如果有）
         let final_data = if let Some(python_script) = &self.config.python_script {
             self.apply_python_script(&aggregated_data, python_script)?
@@ -241,15 +241,16 @@ impl PythonAdapter {
             "yaml" => {
                 // 如果输入是字符串，尝试解析为 YAML
                 match input_data.as_str() {
-                    Some(yaml_str) => {
-                        serde_yaml::from_str(yaml_str)
-                            .map_err(|e| format!("YAML parsing error: {}", e))
-                    }
+                    Some(yaml_str) => serde_yaml::from_str(yaml_str)
+                        .map_err(|e| format!("YAML parsing error: {}", e)),
                     None => Ok(input_data.clone()),
                 }
             }
             "csv" => self.parse_csv(input_data),
-            _ => Err(format!("Unsupported input format: {}", self.config.input_format.format)),
+            _ => Err(format!(
+                "Unsupported input format: {}",
+                self.config.input_format.format
+            )),
         }
     }
 
@@ -258,31 +259,30 @@ impl PythonAdapter {
         match input_data.as_str() {
             Some(csv_str) => {
                 let mut records = Vec::new();
-                
+
                 // 使用改进的CSV解析器，支持引号转义
                 let parsed_lines = self.parse_csv_lines(csv_str)?;
-                
-                                
+
                 if parsed_lines.is_empty() {
                     return Ok(Value::Array(records));
                 }
 
                 let _delimiter = self.config.input_format.delimiter.as_deref().unwrap_or(",");
                 let has_header = self.config.input_format.header.unwrap_or(true);
-                
+
                 let headers: Vec<String> = if has_header {
-                    parsed_lines[0].iter().map(|s| s.clone()).collect()
+                    parsed_lines[0].to_vec()
                 } else {
                     (0..parsed_lines[0].len())
                         .map(|i| format!("column_{}", i))
                         .collect()
                 };
 
-                                let start_idx = if has_header { 1 } else { 0 };
-                
+                let start_idx = if has_header { 1 } else { 0 };
+
                 for line in parsed_lines.iter().skip(start_idx) {
                     let mut record = serde_json::Map::new();
-                    
+
                     for (i, value) in line.iter().enumerate() {
                         if i < headers.len() {
                             // 尝试智能类型转换
@@ -298,8 +298,8 @@ impl PythonAdapter {
                             record.insert(headers[i].clone(), json_value);
                         }
                     }
-                    
-                                        records.push(Value::Object(record));
+
+                    records.push(Value::Object(record));
                 }
 
                 Ok(Value::Array(records))
@@ -312,19 +312,19 @@ impl PythonAdapter {
     fn parse_csv_lines(&self, csv_str: &str) -> Result<Vec<Vec<String>>, String> {
         let mut lines = Vec::new();
         let _delimiter = self.config.input_format.delimiter.as_deref().unwrap_or(",");
-        
+
         for line in csv_str.lines() {
             if line.trim().is_empty() {
                 continue;
             }
-            
+
             let fields = self.parse_csv_line(line, _delimiter)?;
             lines.push(fields);
         }
-        
+
         Ok(lines)
     }
-    
+
     /// 解析单行CSV，支持引号转义
     fn parse_csv_line(&self, line: &str, _delimiter: &str) -> Result<Vec<String>, String> {
         let mut fields = Vec::new();
@@ -332,7 +332,7 @@ impl PythonAdapter {
         let mut in_quotes = false;
         let mut quote_char = '\0';
         let mut chars = line.chars().peekable();
-        
+
         while let Some(ch) = chars.next() {
             if !in_quotes {
                 match ch {
@@ -372,10 +372,10 @@ impl PythonAdapter {
                 }
             }
         }
-        
+
         // 添加最后一个字段
         fields.push(current_field);
-        
+
         Ok(fields)
     }
 
@@ -391,14 +391,14 @@ impl PythonAdapter {
         if let Value::Array(records) = data {
             for record in records {
                 let mut passes_all_filters = true;
-                
+
                 for filter in filters {
                     if !self.apply_filter(record, filter)? {
                         passes_all_filters = false;
                         break;
                     }
                 }
-                
+
                 if passes_all_filters {
                     filtered_data.push(record.clone());
                 }
@@ -412,7 +412,7 @@ impl PythonAdapter {
                     break;
                 }
             }
-            
+
             if passes_all_filters {
                 filtered_data.push(data.clone());
             }
@@ -423,39 +423,42 @@ impl PythonAdapter {
 
     /// 应用单个过滤器
     fn apply_filter(&self, record: &Value, filter: &FilterConfig) -> Result<bool, String> {
-        let field_value = record.get(&filter.field)
-            .unwrap_or(&Value::Null);
+        let field_value = record.get(&filter.field).unwrap_or(&Value::Null);
 
         match filter.filter_type.as_str() {
-            "equals" => {
-                Ok(field_value == &filter.condition)
-            }
-            "not_equals" => {
-                Ok(field_value != &filter.condition)
-            }
+            "equals" => Ok(field_value == &filter.condition),
+            "not_equals" => Ok(field_value != &filter.condition),
             "greater_than" => {
-                if let (Some(num_val), Some(cond_val)) = (field_value.as_f64(), filter.condition.as_f64()) {
+                if let (Some(num_val), Some(cond_val)) =
+                    (field_value.as_f64(), filter.condition.as_f64())
+                {
                     Ok(num_val > cond_val)
                 } else {
                     Err("Invalid numeric comparison".to_string())
                 }
             }
             "less_than" => {
-                if let (Some(num_val), Some(cond_val)) = (field_value.as_f64(), filter.condition.as_f64()) {
+                if let (Some(num_val), Some(cond_val)) =
+                    (field_value.as_f64(), filter.condition.as_f64())
+                {
                     Ok(num_val < cond_val)
                 } else {
                     Err("Invalid numeric comparison".to_string())
                 }
             }
             "contains" => {
-                if let (Some(str_val), Some(cond_str)) = (field_value.as_str(), filter.condition.as_str()) {
+                if let (Some(str_val), Some(cond_str)) =
+                    (field_value.as_str(), filter.condition.as_str())
+                {
                     Ok(str_val.contains(cond_str))
                 } else {
                     Err("Invalid string comparison".to_string())
                 }
             }
             "regex" => {
-                if let (Some(str_val), Some(pattern)) = (field_value.as_str(), filter.condition.as_str()) {
+                if let (Some(str_val), Some(pattern)) =
+                    (field_value.as_str(), filter.condition.as_str())
+                {
                     let regex = regex::Regex::new(pattern)
                         .map_err(|e| format!("Invalid regex pattern: {}", e))?;
                     Ok(regex.is_match(str_val))
@@ -479,21 +482,24 @@ impl PythonAdapter {
         if let Value::Array(records) = data {
             for record in records {
                 let mut mapped_record = serde_json::Map::new();
-                
-                for (_key, mapping) in &self.config.field_mappings {
+
+                for mapping in self.config.field_mappings.values() {
                     let target_field = &mapping.target_field;
                     let source_value = record.get(&mapping.source_field);
-                    
+
                     let value = if let Some(val) = source_value {
                         self.apply_type_conversion(val, &mapping.type_conversion)?
                     } else if let Some(default_val) = &mapping.default_value {
                         default_val.clone()
                     } else if mapping.required.unwrap_or(false) {
-                        return Err(format!("Required field '{}' is missing", mapping.source_field));
+                        return Err(format!(
+                            "Required field '{}' is missing",
+                            mapping.source_field
+                        ));
                     } else {
                         Value::Null
                     };
-                    
+
                     // 应用验证规则
                     let validated_value = if let Some(validation) = &mapping.validation {
                         match self.validate_field(&value, validation) {
@@ -501,7 +507,10 @@ impl PythonAdapter {
                             Err(e) => {
                                 // 验证失败时，对于非必需字段保留原始值，必需字段返回错误
                                 if mapping.required.unwrap_or(false) {
-                                    return Err(format!("Validation failed for field '{}': {}", mapping.source_field, e));
+                                    return Err(format!(
+                                        "Validation failed for field '{}': {}",
+                                        mapping.source_field, e
+                                    ));
                                 } else {
                                     value
                                 }
@@ -510,36 +519,39 @@ impl PythonAdapter {
                     } else {
                         value
                     };
-                    
+
                     mapped_record.insert(target_field.clone(), validated_value);
                 }
-                
+
                 mapped_data.push(Value::Object(mapped_record));
             }
         } else {
             let mut mapped_record = serde_json::Map::new();
-            
-            for (_key, mapping) in &self.config.field_mappings {
+
+            for mapping in self.config.field_mappings.values() {
                 let target_field = &mapping.target_field;
                 let source_value = data.get(&mapping.source_field);
-                
+
                 let value = if let Some(val) = source_value {
                     self.apply_type_conversion(val, &mapping.type_conversion)?
                 } else if let Some(default_val) = &mapping.default_value {
                     default_val.clone()
                 } else if mapping.required.unwrap_or(false) {
-                    return Err(format!("Required field '{}' is missing", mapping.source_field));
+                    return Err(format!(
+                        "Required field '{}' is missing",
+                        mapping.source_field
+                    ));
                 } else {
                     Value::Null
                 };
-                
+
                 if let Some(validation) = &mapping.validation {
                     self.validate_field(&value, validation)?;
                 }
-                
+
                 mapped_record.insert(target_field.clone(), value);
             }
-            
+
             mapped_data.push(Value::Object(mapped_record));
         }
 
@@ -547,49 +559,43 @@ impl PythonAdapter {
     }
 
     /// 应用类型转换
-    fn apply_type_conversion(&self, value: &Value, conversion: &Option<String>) -> Result<Value, String> {
+    fn apply_type_conversion(
+        &self,
+        value: &Value,
+        conversion: &Option<String>,
+    ) -> Result<Value, String> {
         match conversion {
             None => Ok(value.clone()),
             Some(conv_type) => match conv_type.as_str() {
-                "string" => {
-                    match value {
-                        Value::String(s) => Ok(Value::String(s.clone())),
-                        _ => Ok(Value::String(value.to_string())),
-                    }
+                "string" => match value {
+                    Value::String(s) => Ok(Value::String(s.clone())),
+                    _ => Ok(Value::String(value.to_string())),
                 },
-                "integer" => {
-                    match value.as_i64() {
-                        Some(i) => Ok(Value::Number(i.into())),
-                        None => {
-                            value.as_str().and_then(|s| s.parse::<i64>().ok())
-                                .map(|i| Value::Number(i.into()))
-                                .ok_or_else(|| format!("Cannot convert {} to integer", value))
-                        }
-                    }
-                }
-                "float" => {
-                    match value.as_f64() {
-                        Some(f) => Ok(Value::Number(serde_json::Number::from_f64(f).unwrap())),
-                        None => {
-                            value.as_str().and_then(|s| s.parse::<f64>().ok())
-                                .and_then(|f| serde_json::Number::from_f64(f))
-                                .map(Value::Number)
-                                .ok_or_else(|| format!("Cannot convert {} to float", value))
-                        }
-                    }
-                }
-                "boolean" => {
-                    match value.as_bool() {
-                        Some(b) => Ok(Value::Bool(b)),
-                        None => {
-                            match value.as_str() {
-                                Some("true" | "1" | "yes" | "on") => Ok(Value::Bool(true)),
-                                Some("false" | "0" | "no" | "off") => Ok(Value::Bool(false)),
-                                _ => Err(format!("Cannot convert {} to boolean", value)),
-                            }
-                        }
-                    }
-                }
+                "integer" => match value.as_i64() {
+                    Some(i) => Ok(Value::Number(i.into())),
+                    None => value
+                        .as_str()
+                        .and_then(|s| s.parse::<i64>().ok())
+                        .map(|i| Value::Number(i.into()))
+                        .ok_or_else(|| format!("Cannot convert {} to integer", value)),
+                },
+                "float" => match value.as_f64() {
+                    Some(f) => Ok(Value::Number(serde_json::Number::from_f64(f).unwrap())),
+                    None => value
+                        .as_str()
+                        .and_then(|s| s.parse::<f64>().ok())
+                        .and_then(serde_json::Number::from_f64)
+                        .map(Value::Number)
+                        .ok_or_else(|| format!("Cannot convert {} to float", value)),
+                },
+                "boolean" => match value.as_bool() {
+                    Some(b) => Ok(Value::Bool(b)),
+                    None => match value.as_str() {
+                        Some("true" | "1" | "yes" | "on") => Ok(Value::Bool(true)),
+                        Some("false" | "0" | "no" | "off") => Ok(Value::Bool(false)),
+                        _ => Err(format!("Cannot convert {} to boolean", value)),
+                    },
+                },
                 _ => Err(format!("Unsupported type conversion: {}", conv_type)),
             },
         }
@@ -600,10 +606,21 @@ impl PythonAdapter {
         match validation.rule_type.as_str() {
             "range" => {
                 if let Some(num_val) = value.as_f64() {
-                    let min = validation.params.get("min").and_then(|v| v.as_f64()).unwrap_or(f64::MIN);
-                    let max = validation.params.get("max").and_then(|v| v.as_f64()).unwrap_or(f64::MAX);
+                    let min = validation
+                        .params
+                        .get("min")
+                        .and_then(|v| v.as_f64())
+                        .unwrap_or(f64::MIN);
+                    let max = validation
+                        .params
+                        .get("max")
+                        .and_then(|v| v.as_f64())
+                        .unwrap_or(f64::MAX);
                     if num_val < min || num_val > max {
-                        return Err(format!("Value {} is outside range [{}, {}]", num_val, min, max));
+                        return Err(format!(
+                            "Value {} is outside range [{}, {}]",
+                            num_val, min, max
+                        ));
                     }
                 } else {
                     return Err("Range validation requires numeric value".to_string());
@@ -611,28 +628,50 @@ impl PythonAdapter {
             }
             "length" => {
                 if let Some(str_val) = value.as_str() {
-                    let min = validation.params.get("min").and_then(|v| v.as_u64()).unwrap_or(0);
-                    let max = validation.params.get("max").and_then(|v| v.as_u64()).unwrap_or(u64::MAX);
+                    let min = validation
+                        .params
+                        .get("min")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0);
+                    let max = validation
+                        .params
+                        .get("max")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(u64::MAX);
                     let len = str_val.len() as u64;
                     if len < min || len > max {
-                        return Err(format!("String length {} is outside range [{}, {}]", len, min, max));
+                        return Err(format!(
+                            "String length {} is outside range [{}, {}]",
+                            len, min, max
+                        ));
                     }
                 } else {
                     return Err("Length validation requires string value".to_string());
                 }
             }
             "pattern" => {
-                if let (Some(str_val), Some(pattern)) = (value.as_str(), validation.params.get("pattern").and_then(|v| v.as_str())) {
+                if let (Some(str_val), Some(pattern)) = (
+                    value.as_str(),
+                    validation.params.get("pattern").and_then(|v| v.as_str()),
+                ) {
                     let regex = regex::Regex::new(pattern)
                         .map_err(|e| format!("Invalid regex pattern: {}", e))?;
                     if !regex.is_match(str_val) {
-                        return Err(format!("Value '{}' does not match pattern '{}'", str_val, pattern));
+                        return Err(format!(
+                            "Value '{}' does not match pattern '{}'",
+                            str_val, pattern
+                        ));
                     }
                 } else {
                     return Err("Pattern validation requires string value and pattern".to_string());
                 }
             }
-            _ => return Err(format!("Unsupported validation rule: {}", validation.rule_type)),
+            _ => {
+                return Err(format!(
+                    "Unsupported validation rule: {}",
+                    validation.rule_type
+                ))
+            }
         }
         Ok(())
     }
@@ -650,7 +689,7 @@ impl PythonAdapter {
         if let Value::Array(records) = data {
             // 按分组字段分组
             let mut groups: HashMap<String, Vec<&Value>> = HashMap::new();
-            
+
             for record in records {
                 let mut group_key = String::new();
                 for group_field in aggregations.iter().flat_map(|agg| agg.group_by.iter()) {
@@ -659,14 +698,14 @@ impl PythonAdapter {
                         group_key.push('|');
                     }
                 }
-                
+
                 groups.entry(group_key).or_default().push(record);
             }
 
             // 对每个组应用聚合
             for (group_key, group_records) in groups {
                 let mut aggregated_record = serde_json::Map::new();
-                
+
                 // 添加分组字段值
                 if !group_key.is_empty() {
                     let group_fields: Vec<&str> = group_key.split('|').collect();
@@ -683,10 +722,11 @@ impl PythonAdapter {
 
                 // 应用聚合函数
                 for aggregation in aggregations {
-                    let aggregated_value = self.apply_aggregation_function(&group_records, aggregation)?;
+                    let aggregated_value =
+                        self.apply_aggregation_function(&group_records, aggregation)?;
                     aggregated_record.insert(aggregation.target_field.clone(), aggregated_value);
                 }
-                
+
                 aggregated_data.push(Value::Object(aggregated_record));
             }
         }
@@ -695,9 +735,13 @@ impl PythonAdapter {
     }
 
     /// 应用聚合函数
-    fn apply_aggregation_function(&self, records: &[&Value], aggregation: &AggregationConfig) -> Result<Value, String> {
+    fn apply_aggregation_function(
+        &self,
+        records: &[&Value],
+        aggregation: &AggregationConfig,
+    ) -> Result<Value, String> {
         let mut values = Vec::new();
-        
+
         for record in records {
             if let Some(value) = record.get(&aggregation.aggregate_field) {
                 if let Some(num_val) = value.as_f64() {
@@ -716,7 +760,12 @@ impl PythonAdapter {
             "min" => values.iter().fold(f64::MAX, |a, &b| a.min(b)),
             "max" => values.iter().fold(f64::MIN, |a, &b| a.max(b)),
             "count" => values.len() as f64,
-            _ => return Err(format!("Unsupported aggregation type: {}", aggregation.aggregation_type)),
+            _ => {
+                return Err(format!(
+                    "Unsupported aggregation type: {}",
+                    aggregation.aggregation_type
+                ))
+            }
         };
 
         Ok(Value::Number(serde_json::Number::from_f64(result).unwrap()))
@@ -726,9 +775,9 @@ impl PythonAdapter {
     fn apply_python_script(&self, data: &Value, script_path: &str) -> Result<Value, String> {
         // 使用系统临时目录
         let temp_dir = std::env::temp_dir();
-        let temp_input = temp_dir.join("nuts_adapter_input.json");
-        let temp_output = temp_dir.join("nuts_adapter_output.json");
-        
+        let temp_input = temp_dir.join("podflow_adapter_input.json");
+        let temp_output = temp_dir.join("podflow_adapter_output.json");
+
         fs::write(&temp_input, serde_json::to_string_pretty(data).unwrap())
             .map_err(|e| format!("Failed to write temp input: {}", e))?;
 
@@ -771,7 +820,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
 
     match cli.command {
-        Commands::Adapt { config, input, output, input_format, output_format, verbose } => {
+        Commands::Adapt {
+            config,
+            input,
+            output,
+            input_format,
+            output_format,
+            verbose,
+        } => {
             if verbose {
                 println!("Applying adapter configuration...");
                 println!("  Config: {}", config);
@@ -830,11 +886,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 let headers: Vec<String> = first_record.keys().cloned().collect();
                                 csv_content.push_str(&headers.join(","));
                                 csv_content.push('\n');
-                                
+
                                 for record in records {
                                     if let Value::Object(obj) = record {
-                                        let values: Vec<String> = headers.iter()
-                                            .map(|h| obj.get(h).map(|v| v.to_string()).unwrap_or_else(|| "".to_string()))
+                                        let values: Vec<String> = headers
+                                            .iter()
+                                            .map(|h| {
+                                                obj.get(h)
+                                                    .map(|v| v.to_string())
+                                                    .unwrap_or_else(|| "".to_string())
+                                            })
                                             .collect();
                                         csv_content.push_str(&values.join(","));
                                         csv_content.push('\n');
@@ -884,7 +945,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         Commands::ListTemplates { filter } => {
             println!("Available adapter templates:");
-            
+
             let templates = vec![
                 ("bpftrace", "BPFTrace output adapter"),
                 ("nri", "NRI (Node Resource Interface) adapter"),
@@ -903,7 +964,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 println!("  {} - {}", template_type, description);
             }
         }
-        Commands::GenerateTemplate { adapter_type, output, params } => {
+        Commands::GenerateTemplate {
+            adapter_type,
+            output,
+            params,
+        } => {
             let template = match adapter_type.as_str() {
                 "bpftrace" => generate_bpftrace_template(&params),
                 "nri" => generate_nri_template(&params),
@@ -971,7 +1036,8 @@ fn generate_bpftrace_template(_params: &[String]) -> String {
       "condition": "end"
     }
   ]
-}"#.to_string()
+}"#
+    .to_string()
 }
 
 fn generate_nri_template(_params: &[String]) -> String {
@@ -1011,7 +1077,8 @@ fn generate_nri_template(_params: &[String]) -> String {
       "required": false
     }
   }
-}"#.to_string()
+}"#
+    .to_string()
 }
 
 fn generate_prometheus_template(_params: &[String]) -> String {
@@ -1053,7 +1120,8 @@ fn generate_prometheus_template(_params: &[String]) -> String {
       "target_field": "avg_value"
     }
   ]
-}"#.to_string()
+}"#
+    .to_string()
 }
 
 fn generate_csv_template(_params: &[String]) -> String {
@@ -1089,7 +1157,8 @@ fn generate_csv_template(_params: &[String]) -> String {
       "required": false
     }
   }
-}"#.to_string()
+}"#
+    .to_string()
 }
 
 fn generate_json_template(_params: &[String]) -> String {
@@ -1117,7 +1186,8 @@ fn generate_json_template(_params: &[String]) -> String {
       "required": false
     }
   }
-}"#.to_string()
+}"#
+    .to_string()
 }
 
 fn generate_custom_template(_params: &[String]) -> String {
@@ -1140,5 +1210,6 @@ fn generate_custom_template(_params: &[String]) -> String {
     }
   },
   "python_script": "/path/to/custom_transform.py"
-}"#.to_string()
+}"#
+    .to_string()
 }

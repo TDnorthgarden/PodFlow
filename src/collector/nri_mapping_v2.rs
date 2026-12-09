@@ -213,15 +213,12 @@ impl NriMappingTableV2 {
     /// 从 NRI 事件更新映射表（无锁并发安全）
     pub fn update_from_nri(&self, event: NriEvent) -> Result<(), AttributionError> {
         match event {
-            NriEvent::AddOrUpdate(pod_event) => {
-                self.handle_add_or_update(pod_event)
-            }
-            NriEvent::Delete { pod_uid } => {
-                self.handle_delete(&pod_uid)
-            }
-            NriEvent::RemoveContainer { pod_uid, container_id } => {
-                self.handle_remove_container(&pod_uid, &container_id)
-            }
+            NriEvent::AddOrUpdate(pod_event) => self.handle_add_or_update(pod_event),
+            NriEvent::Delete { pod_uid } => self.handle_delete(&pod_uid),
+            NriEvent::RemoveContainer {
+                pod_uid,
+                container_id,
+            } => self.handle_remove_container(&pod_uid, &container_id),
         }
     }
 
@@ -256,14 +253,21 @@ impl NriMappingTableV2 {
                 let existing = occupied.get_mut();
                 let before_count = existing.containers.len();
                 // 保留已有容器中不在事件里的，用事件容器替换/新增
-                existing.containers.retain(|c| !event_container_ids.contains(&c.container_id));
-                existing.containers.extend(event_container_mappings.iter().cloned());
+                existing
+                    .containers
+                    .retain(|c| !event_container_ids.contains(&c.container_id));
+                existing
+                    .containers
+                    .extend(event_container_mappings.iter().cloned());
                 existing.pod_name = event.pod_name.clone();
                 existing.namespace = event.namespace.clone();
                 existing.updated_at_ms = now;
                 tracing::debug!(
                     "[NriMapping] Merged pod {}: {} existing + {} event = {} total containers",
-                    event.pod_uid, before_count, event.containers.len(), existing.containers.len()
+                    event.pod_uid,
+                    before_count,
+                    event.containers.len(),
+                    existing.containers.len()
                 );
             }
             Entry::Vacant(vacant) => {
@@ -276,7 +280,8 @@ impl NriMappingTableV2 {
                 };
                 tracing::debug!(
                     "[NriMapping] New pod {}: {} containers",
-                    event.pod_uid, event.containers.len()
+                    event.pod_uid,
+                    event.containers.len()
                 );
                 vacant.insert(pod_info);
             }
@@ -354,7 +359,11 @@ impl NriMappingTableV2 {
     }
 
     /// 处理 RemoveContainer 事件（仅移除单个容器，保留 Pod）
-    fn handle_remove_container(&self, pod_uid: &str, container_id: &str) -> Result<(), AttributionError> {
+    fn handle_remove_container(
+        &self,
+        pod_uid: &str,
+        container_id: &str,
+    ) -> Result<(), AttributionError> {
         // 1. 从 container_map 获取并删除容器信息
         if let Some((_, container)) = self.container_map.remove(container_id) {
             // 2. 清理 cgroup_map 和 pid_map
@@ -369,7 +378,9 @@ impl NriMappingTableV2 {
 
         // 3. 从 Pod 的容器列表中移除该容器
         if let Some(mut pod_ref) = self.pod_map.get_mut(pod_uid) {
-            pod_ref.containers.retain(|c| c.container_id != container_id);
+            pod_ref
+                .containers
+                .retain(|c| c.container_id != container_id);
         }
 
         // 原子更新最后时间戳
@@ -396,15 +407,16 @@ impl NriMappingTableV2 {
             if let Some(pod_ref) = self.pod_map.get(uid) {
                 let pod = pod_ref.value();
                 // 获取该 Pod 的第一个 cgroup_id 作为默认 cgroup
-                let default_cgroup = pod.containers.first()
+                let default_cgroup = pod
+                    .containers
+                    .first()
                     .and_then(|c| c.cgroup_ids.first())
                     .cloned()
                     .unwrap_or_default();
 
                 return Ok(AttributionInfo {
                     pod_uid: Some(uid.to_string()),
-                    container_id: pod.containers.first()
-                        .map(|c| c.container_id.clone()),
+                    container_id: pod.containers.first().map(|c| c.container_id.clone()),
                     cgroup_id: default_cgroup,
                     status: AttributionStatus::NriMapped,
                     confidence: 0.9,
@@ -478,15 +490,15 @@ impl NriMappingTableV2 {
     }
 
     /// 生成 scope_key
-    /// 
+    ///
     /// 规则: sha256_hex(pod_uid + "|" + cgroup_id)
     /// 任一字段缺失时用空字符串代替
     pub fn make_scope_key(pod_uid: Option<&str>, cgroup_id: Option<&str>) -> String {
         use sha2::{Digest, Sha256};
-        
+
         let u = pod_uid.unwrap_or("");
         let c = cgroup_id.unwrap_or("");
-        
+
         let mut hasher = Sha256::new();
         hasher.update(format!("{}|{}", u, c));
         format!("{:x}", hasher.finalize())
@@ -528,19 +540,20 @@ impl NriMappingTableV2 {
     }
 
     /// 通过 Pod 名称模糊查询（支持前缀匹配）
-    /// 
+    ///
     /// 返回匹配的 Pod 列表，按名称精确度排序
     pub fn find_pods_by_name(&self, name_prefix: &str) -> Vec<PodInfo> {
         // 收集匹配的 Pod（并行迭代）
-        let mut matches: Vec<PodInfo> = self.pod_map
+        let mut matches: Vec<PodInfo> = self
+            .pod_map
             .iter()
             .filter(|entry| entry.value().pod_name.starts_with(name_prefix))
             .map(|entry| entry.value().clone())
             .collect();
-        
+
         // 按名称长度排序（更精确的匹配优先）
         matches.sort_by_key(|pod| pod.pod_name.len());
-        
+
         matches
     }
 
@@ -572,9 +585,10 @@ impl NriMappingTableV2 {
     /// 获取 Pod 详细信息（包括容器信息）
     pub fn get_pod_details(&self, pod_uid: &str) -> Option<(PodInfo, Vec<ContainerMapping>)> {
         let pod = self.pod_map.get(pod_uid)?.value().clone();
-        
+
         // 获取容器详细信息
-        let containers: Vec<ContainerMapping> = pod.containers
+        let containers: Vec<ContainerMapping> = pod
+            .containers
             .iter()
             .filter_map(|c| {
                 self.container_map
@@ -582,16 +596,20 @@ impl NriMappingTableV2 {
                     .map(|entry| entry.value().clone())
             })
             .collect();
-        
+
         Some((pod, containers))
     }
 
     /// 获取容器详情（包括 cgroup 信息）
-    pub fn get_container_details(&self, container_id: &str) -> Option<(ContainerMapping, Vec<CgroupMapping>)> {
+    pub fn get_container_details(
+        &self,
+        container_id: &str,
+    ) -> Option<(ContainerMapping, Vec<CgroupMapping>)> {
         let container = self.container_map.get(container_id)?.value().clone();
-        
+
         // 获取 cgroup 详细信息
-        let cgroups: Vec<CgroupMapping> = container.cgroup_ids
+        let cgroups: Vec<CgroupMapping> = container
+            .cgroup_ids
             .iter()
             .filter_map(|cg_id| {
                 self.cgroup_map
@@ -599,7 +617,7 @@ impl NriMappingTableV2 {
                     .map(|entry| entry.value().clone())
             })
             .collect();
-        
+
         Some((container, cgroups))
     }
 

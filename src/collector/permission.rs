@@ -6,15 +6,15 @@
 //!
 //! 目标：最小化 podflow 主进程的权限，隔离特权操作到独立组件
 
+use std::future::Future;
 use std::process::Command;
 use std::sync::{Arc, OnceLock};
-use std::future::Future;
 use tokio::sync::RwLock;
 use tracing::{info, warn};
 
 // Linux capabilities 常量（CAP_BPF在Linux 5.8+引入，libc可能未定义）
-const CAP_SYS_ADMIN: u32 = 21;  // 系统管理权限
-const CAP_BPF: u32 = 39;        // BPF权限（Linux 5.8+）
+const CAP_SYS_ADMIN: u32 = 21; // 系统管理权限
+const CAP_BPF: u32 = 39; // BPF权限（Linux 5.8+）
 
 /// 权限控制配置
 #[derive(Debug, Clone)]
@@ -119,7 +119,7 @@ impl PermissionController {
     /// 初始化权限检查
     pub async fn initialize(&self) -> Result<PermissionCheck, PermissionError> {
         let check = self.perform_check().await?;
-        
+
         // 确定有效运行模式
         let effective_mode = if self.config.mode == PrivilegeMode::AutoDetect {
             check.recommended_mode.clone()
@@ -172,7 +172,9 @@ impl PermissionController {
                     ));
                 }
                 Err(e) => {
-                    check.messages.push(format!("Failed to check capabilities: {}", e));
+                    check
+                        .messages
+                        .push(format!("Failed to check capabilities: {}", e));
                 }
             }
         }
@@ -180,14 +182,18 @@ impl PermissionController {
         // 检查 bpfman 可用性
         check.bpfman_available = Self::check_bpfman().await;
         if check.bpfman_available {
-            check.messages.push("bpfman detected and available".to_string());
+            check
+                .messages
+                .push("bpfman detected and available".to_string());
         }
 
         // 检查特权代理可用性
         if let Some(ref proxy) = self.config.privileged_proxy {
             check.proxy_available = Self::check_proxy(proxy).await;
             if check.proxy_available {
-                check.messages.push(format!("Privileged proxy available: {}", proxy));
+                check
+                    .messages
+                    .push(format!("Privileged proxy available: {}", proxy));
             }
         }
 
@@ -209,12 +215,14 @@ impl PermissionController {
 
         for line in status.lines() {
             if line.starts_with("CapEff:") {
-                let caps_hex = line.split(':').nth(1)
+                let caps_hex = line
+                    .split(':')
+                    .nth(1)
                     .map(|s| s.trim())
                     .ok_or("Failed to parse CapEff")?;
                 let caps = u64::from_str_radix(caps_hex, 16)
                     .map_err(|e| format!("Failed to parse capabilities: {}", e))?;
-                
+
                 // 解析有效的 capability 位
                 let mut result = Vec::new();
                 for i in 0..64 {
@@ -287,7 +295,7 @@ impl PermissionController {
             }
             PrivilegeMode::Direct if !check.is_root && !check.has_cap_bpf => {
                 Err(PermissionError::InsufficientPermissions(
-                    "Direct mode requires root or CAP_BPF".to_string()
+                    "Direct mode requires root or CAP_BPF".to_string(),
                 ))
             }
             PrivilegeMode::DevSudo if !self.config.allow_dev_mode => {
@@ -310,7 +318,7 @@ impl PermissionController {
         args: &[String],
     ) -> Result<BpftraceExecutor, PermissionError> {
         let mode = self.effective_mode().await;
-        
+
         let executor = match mode {
             PrivilegeMode::Bpfman => {
                 // 通过 bpfman 执行
@@ -322,7 +330,10 @@ impl PermissionController {
             }
             PrivilegeMode::PrivilegedProxy => {
                 // 通过特权代理执行
-                let proxy = self.config.privileged_proxy.clone()
+                let proxy = self
+                    .config
+                    .privileged_proxy
+                    .clone()
                     .ok_or(PermissionError::ProxyNotAvailable)?;
                 BpftraceExecutor::Proxy {
                     proxy_path: proxy,
@@ -395,7 +406,11 @@ impl BpftraceExecutor {
     /// 转换为 Command
     pub fn to_command(&self) -> Command {
         match self {
-            Self::Bpfman { socket, script_path, args } => {
+            Self::Bpfman {
+                socket,
+                script_path,
+                args,
+            } => {
                 let mut cmd = Command::new("bpfman");
                 cmd.arg("run").arg(script_path);
                 if let Some(sock) = socket {
@@ -404,7 +419,11 @@ impl BpftraceExecutor {
                 cmd.args(args);
                 cmd
             }
-            Self::Proxy { proxy_path, script_path, args } => {
+            Self::Proxy {
+                proxy_path,
+                script_path,
+                args,
+            } => {
                 let mut cmd = Command::new(proxy_path);
                 cmd.arg("run").arg(script_path).args(args);
                 cmd
@@ -440,7 +459,9 @@ impl std::fmt::Display for PermissionError {
             Self::BpfmanNotAvailable => write!(f, "bpfman not available"),
             Self::ProxyNotAvailable => write!(f, "privileged proxy not available"),
             Self::InsufficientPermissions(msg) => write!(f, "insufficient permissions: {}", msg),
-            Self::DevModeNotAllowed => write!(f, "development mode (sudo) is not allowed in production"),
+            Self::DevModeNotAllowed => {
+                write!(f, "development mode (sudo) is not allowed in production")
+            }
             Self::NotInitialized => write!(f, "permission controller not initialized"),
             Self::CheckFailed(msg) => write!(f, "permission check failed: {}", msg),
         }
@@ -463,30 +484,33 @@ static PERMISSION_CONTROLLER: OnceLock<PermissionController> = OnceLock::new();
 /// 初始化全局权限控制器（必须在runtime内调用）
 pub fn init_global_controller_blocking(config: PermissionConfig) -> Result<(), PermissionError> {
     let controller = PermissionController::new(config);
-    
-    PERMISSION_CONTROLLER
-        .set(controller)
-        .map_err(|_| PermissionError::CheckFailed("Global controller already initialized".to_string()))
+
+    PERMISSION_CONTROLLER.set(controller).map_err(|_| {
+        PermissionError::CheckFailed("Global controller already initialized".to_string())
+    })
 }
 
 /// 异步初始化全局权限控制器
-pub async fn init_global_controller<F, Fut>(config: PermissionConfig, runtime_spawn: F) -> Result<(), PermissionError> 
+pub async fn init_global_controller<F, Fut>(
+    config: PermissionConfig,
+    runtime_spawn: F,
+) -> Result<(), PermissionError>
 where
     F: FnOnce(PermissionController) -> Fut,
     Fut: Future<Output = ()>,
 {
     let controller = PermissionController::new(config);
-    
+
     // 先存储控制器
-    PERMISSION_CONTROLLER
-        .set(controller)
-        .map_err(|_| PermissionError::CheckFailed("Global controller already initialized".to_string()))?;
-    
+    PERMISSION_CONTROLLER.set(controller).map_err(|_| {
+        PermissionError::CheckFailed("Global controller already initialized".to_string())
+    })?;
+
     // 然后异步初始化
     if let Some(ctrl) = PERMISSION_CONTROLLER.get() {
         runtime_spawn(ctrl.clone()).await;
     }
-    
+
     Ok(())
 }
 

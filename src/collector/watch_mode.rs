@@ -3,10 +3,10 @@
 //! Provides real-time monitoring of container data by directly accessing
 //! the NRI mapping table instead of using API calls.
 
+use serde_json::json;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::time::interval;
-use serde_json::json;
 
 use super::nri_v3::NriV3;
 
@@ -59,10 +59,10 @@ impl ContainerWatcher {
 
         loop {
             iteration += 1;
-            
+
             // Get real-time data from NRI mapping table
             let watch_data = self.collect_real_time_data().await?;
-            
+
             // Display the data
             self.display_watch_data(&watch_data, iteration).await;
 
@@ -81,7 +81,9 @@ impl ContainerWatcher {
     }
 
     /// Collect real-time data from NRI mapping table
-    async fn collect_real_time_data(&self) -> Result<WatchData, Box<dyn std::error::Error + Send + Sync>> {
+    async fn collect_real_time_data(
+        &self,
+    ) -> Result<WatchData, Box<dyn std::error::Error + Send + Sync>> {
         let table = self.nri_v3.table();
         let metrics = self.nri_v3.metrics();
 
@@ -106,7 +108,7 @@ impl ContainerWatcher {
 
         // Get metrics summary
         let metrics_summary = metrics.export_prometheus();
-        
+
         // Get recent events from metrics
         let recent_events = self.get_recent_events_count(&metrics_summary).await;
 
@@ -149,10 +151,11 @@ impl ContainerWatcher {
             .to_string();
 
         println!("📊 Iteration {} | {}", iteration, timestamp);
-        
+
         // Display table statistics
         println!("  🏗️  Infrastructure:");
-        println!("    Pods: {} | Containers: {} | Cgroups: {} | PIDs: {}",
+        println!(
+            "    Pods: {} | Containers: {} | Cgroups: {} | PIDs: {}",
             data.table_stats.pod_count,
             data.table_stats.container_count,
             data.table_stats.cgroup_count,
@@ -163,18 +166,21 @@ impl ContainerWatcher {
         if let Some(ref pod_info) = data.target_pod_info {
             println!("  🎯 Target Pod:");
             if self.config.detailed {
-                println!("    {}", serde_json::to_string_pretty(pod_info).unwrap_or_default());
-            } else {
-                if let Some(container_count) = pod_info.get("container_count").and_then(|v| v.as_u64()) {
-                    println!("    Containers: {}", container_count);
-                }
+                println!(
+                    "    {}",
+                    serde_json::to_string_pretty(pod_info).unwrap_or_default()
+                );
+            } else if let Some(container_count) =
+                pod_info.get("container_count").and_then(|v| v.as_u64())
+            {
+                println!("    Containers: {}", container_count);
             }
         }
 
         // Display events summary
-        println!("  📈 Events: {} recent | Metrics: {} chars",
-            data.recent_events,
-            data.metrics_summary
+        println!(
+            "  📈 Events: {} recent | Metrics: {} chars",
+            data.recent_events, data.metrics_summary
         );
 
         println!("{}", "─".repeat(40));

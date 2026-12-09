@@ -10,7 +10,7 @@
 
 use std::collections::BinaryHeap;
 use std::sync::Arc;
-use tokio::sync::{mpsc, OwnedSemaphorePermit, Notify, Semaphore};
+use tokio::sync::{mpsc, Notify, OwnedSemaphorePermit, Semaphore};
 
 use super::nri_mapping_v2::NriEvent;
 use super::nri_mapping_v2::NriMappingTableV2;
@@ -37,9 +37,9 @@ impl Default for BatchProcessorConfig {
     fn default() -> Self {
         Self {
             batch_size: 100,
-            max_buffer_ms: 100,      // 100ms 最大延迟
-            max_queue_depth: 10000,  // 1万事件背压
-            worker_threads: 4,       // 4 个工作线程
+            max_buffer_ms: 100,     // 100ms 最大延迟
+            max_queue_depth: 10000, // 1万事件背压
+            worker_threads: 4,      // 4 个工作线程
             enable_priority: true,
             delete_priority_boost: 10, // DELETE 事件优先级+10
         }
@@ -140,10 +140,8 @@ impl NriBatchProcessor {
         let mut handles = Vec::new();
 
         // 启动监控任务
-        let monitor_handle = start_backpressure_monitor(
-            Arc::clone(&backpressure_stats),
-            Arc::clone(&flush_notify),
-        );
+        let monitor_handle =
+            start_backpressure_monitor(Arc::clone(&backpressure_stats), Arc::clone(&flush_notify));
         handles.push(monitor_handle);
 
         // 收集 worker 发送端，用于 dispatcher 分发
@@ -427,11 +425,16 @@ async fn flush_buffer(
         match version_mgr.try_update(pod_uid, version) {
             Ok(true) => {
                 // 版本检查通过
-                tracing::debug!("[NriBatch] Worker {} processing event for pod {}", worker_id, pod_uid);
+                tracing::debug!(
+                    "[NriBatch] Worker {} processing event for pod {}",
+                    worker_id,
+                    pod_uid
+                );
                 if let Err(e) = table.update_from_nri(event) {
                     tracing::error!(
                         "[NriBatch] Worker {} failed to update table: {:?}",
-                        worker_id, e
+                        worker_id,
+                        e
                     );
                 } else {
                     processed += 1;
@@ -442,7 +445,8 @@ async fn flush_buffer(
                 skipped += 1;
                 tracing::debug!(
                     "[NriBatch] Worker {} skipped stale event for pod {}",
-                    worker_id, pod_uid
+                    worker_id,
+                    pod_uid
                 );
             }
             Err(e) => {
@@ -454,7 +458,11 @@ async fn flush_buffer(
     let elapsed = start.elapsed();
     tracing::debug!(
         "[NriBatch] Worker {} flushed {} events (processed: {}, skipped: {}) in {:?}",
-        worker_id, batch_size, processed, skipped, elapsed
+        worker_id,
+        batch_size,
+        processed,
+        skipped,
+        elapsed
     );
 }
 
@@ -546,7 +554,7 @@ mod tests {
         let table = Arc::new(NriMappingTableV2::new());
         let vm = Arc::new(EventVersionManager::new());
         let config = BatchProcessorConfig {
-            batch_size: 100, // 增大批量大小，防止事件被立即处理
+            batch_size: 100,     // 增大批量大小，防止事件被立即处理
             max_buffer_ms: 1000, // 长等待以观察优先级
             max_queue_depth: 100,
             worker_threads: 1,

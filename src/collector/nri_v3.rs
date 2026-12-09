@@ -11,7 +11,7 @@
 //! ```rust,no_run
 //! use podflow::collector::nri_v3::{NriV3, NriV3Config};
 //! use podflow::types::error::PodflowError;
-//! 
+//!
 //! #[tokio::main]
 //! async fn main() -> Result<(), Box<dyn std::error::Error>> {
 //!     let nri = NriV3::new(NriV3Config::default())
@@ -23,12 +23,12 @@
 
 use std::sync::Arc;
 
-use super::nri_mapping_v2::NriEvent;
-use super::nri_mapping_v2::{NriMappingTableV2, NriMappingStats};
-use super::nri_version::EventVersionManager;
-use super::nri_persist::{restore_from_persist, PersistConfig, NriPersistStore};
 use super::nri_batch::{BatchProcessorConfig, NriBatchProcessor};
-use crate::metrics::{UnifiedMetrics, create_metrics};
+use super::nri_mapping_v2::NriEvent;
+use super::nri_mapping_v2::{NriMappingStats, NriMappingTableV2};
+use super::nri_persist::{restore_from_persist, NriPersistStore, PersistConfig};
+use super::nri_version::EventVersionManager;
+use crate::metrics::{create_metrics, UnifiedMetrics};
 
 /// V3 配置
 #[derive(Debug, Clone)]
@@ -118,7 +118,10 @@ impl NriV3 {
         // 4. 创建持久化存储
         let persist_store: Option<Arc<NriPersistStore>> = if config.enable_persistence {
             let store = NriPersistStore::open(config.persistence.clone())?;
-            tracing::info!("[NriV3] Persistence enabled at {}", config.persistence.db_path);
+            tracing::info!(
+                "[NriV3] Persistence enabled at {}",
+                config.persistence.db_path
+            );
             Some(Arc::new(store))
         } else {
             tracing::info!("[NriV3] Persistence disabled");
@@ -140,15 +143,13 @@ impl NriV3 {
             let table_clone = Arc::clone(&table);
             let store_clone = Arc::clone(store);
             let interval = config.persistence.snapshot_interval_secs;
-            
+
             let snapshot_handle = tokio::spawn(async move {
-                let mut ticker = tokio::time::interval(
-                    tokio::time::Duration::from_secs(interval)
-                );
-                
+                let mut ticker = tokio::time::interval(tokio::time::Duration::from_secs(interval));
+
                 loop {
                     ticker.tick().await;
-                    
+
                     let start = std::time::Instant::now();
                     match store_clone.snapshot_table(
                         &table_clone.pod_map,
@@ -160,7 +161,8 @@ impl NriV3 {
                             let elapsed = start.elapsed().as_millis() as u64;
                             tracing::info!(
                                 "[NriV3] Auto snapshot completed: {} pods in {}ms",
-                                info.pod_count, elapsed
+                                info.pod_count,
+                                elapsed
                             );
                         }
                         Err(e) => {
@@ -177,10 +179,10 @@ impl NriV3 {
         let table_clone = Arc::clone(&table);
         let metrics_handle = tokio::spawn(async move {
             let mut ticker = tokio::time::interval(tokio::time::Duration::from_secs(10));
-            
+
             loop {
                 ticker.tick().await;
-                
+
                 // 更新映射表大小指标
                 metrics_clone.update_mapping_table_size(
                     table_clone.pod_count() as u64,
@@ -216,7 +218,11 @@ impl NriV3 {
                 // 清理过期 Pod
                 for pod_uid in &stale_pods {
                     if let Err(e) = table_clone.handle_delete(pod_uid) {
-                        tracing::warn!("[NriV3] Reconciliation: failed to delete stale pod {}: {}", pod_uid, e);
+                        tracing::warn!(
+                            "[NriV3] Reconciliation: failed to delete stale pod {}: {}",
+                            pod_uid,
+                            e
+                        );
                     } else {
                         tracing::info!("[NriV3] Reconciliation: removed stale pod {}", pod_uid);
                     }
@@ -292,12 +298,13 @@ impl NriV3 {
             config.capacity.cgroups * 2,
             config.capacity.pids * 2,
         );
-        
+
         tracing::info!(
             "[NriV3] Created fresh mapping table with capacity: {} pods, {} containers",
-            config.capacity.pods, config.capacity.containers
+            config.capacity.pods,
+            config.capacity.containers
         );
-        
+
         Ok(table)
     }
 
@@ -312,14 +319,21 @@ impl NriV3 {
         };
 
         // 通过批量处理器提交
-        self.batch_processor.submit(event).await
+        self.batch_processor
+            .submit(event)
+            .await
             .map_err(|e| NriV3Error::BatchError(e.to_string()))?;
-        self.metrics.update_batch_queue_depth(self.batch_processor.queue_depth() as u64);
+        self.metrics
+            .update_batch_queue_depth(self.batch_processor.queue_depth() as u64);
 
         // DELETE 事件即时从持久化存储中删除
         if let (Some(pod_uid), Some(store)) = (delete_pod_uid, &self.persist_store) {
             if let Err(e) = store.delete_pod(&pod_uid) {
-                tracing::warn!("[NriV3] Failed to delete pod {} from persistence: {}", pod_uid, e);
+                tracing::warn!(
+                    "[NriV3] Failed to delete pod {} from persistence: {}",
+                    pod_uid,
+                    e
+                );
             }
         }
 
@@ -332,9 +346,11 @@ impl NriV3 {
 
     /// 尝试非阻塞提交
     pub fn try_submit_event(&self, event: NriEvent) -> Result<(), NriV3Error> {
-        self.batch_processor.try_submit(event)
+        self.batch_processor
+            .try_submit(event)
             .map_err(|e| NriV3Error::BatchError(e.to_string()))?;
-        self.metrics.update_batch_queue_depth(self.batch_processor.queue_depth() as u64);
+        self.metrics
+            .update_batch_queue_depth(self.batch_processor.queue_depth() as u64);
         Ok(())
     }
 
@@ -370,12 +386,14 @@ impl NriV3 {
                 &self.table.cgroup_map,
                 &self.table.pid_map,
             )?;
-            
+
             tracing::info!(
                 "[NriV3] Manual snapshot completed: {} pods, {} containers in {}ms",
-                info.pod_count, info.container_count, info.elapsed_ms
+                info.pod_count,
+                info.container_count,
+                info.elapsed_ms
             );
-            
+
             Ok(())
         } else {
             Err(NriV3Error::PersistenceDisabled)
@@ -399,7 +417,12 @@ impl NriV3 {
 
         // 执行最终快照
         if let Some(store) = persist_store {
-            match store.snapshot_table(&table.pod_map, &table.container_map, &table.cgroup_map, &table.pid_map) {
+            match store.snapshot_table(
+                &table.pod_map,
+                &table.container_map,
+                &table.cgroup_map,
+                &table.pid_map,
+            ) {
                 Ok(info) => tracing::info!("[NriV3] Final snapshot: {} pods", info.pod_count),
                 Err(e) => tracing::warn!("[NriV3] Final snapshot failed: {}", e),
             }
@@ -475,8 +498,8 @@ pub async fn create_nri_v3_with_config(config: NriV3Config) -> Result<NriV3, Nri
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::error::PodflowError;
     use crate::collector::nri_mapping_v2::{NriContainerInfo, NriPodEvent};
+    use crate::types::error::PodflowError;
 
     #[tokio::test]
     async fn test_nri_v3_creation() -> Result<(), Box<dyn std::error::Error>> {
@@ -486,7 +509,9 @@ mod tests {
             ..Default::default()
         };
 
-        let nri = NriV3::new(config).await.map_err(|e| PodflowError::internal(&format!("{}: {}", "Failed to create NRI V3", e)))?;
+        let nri = NriV3::new(config).await.map_err(|e| {
+            PodflowError::internal(&format!("{}: {}", "Failed to create NRI V3", e))
+        })?;
 
         // 提交事件
         let event = NriEvent::AddOrUpdate(NriPodEvent {
@@ -500,17 +525,19 @@ mod tests {
             }],
         });
 
-        nri.submit_event(event).await.map_err(|e| PodflowError::internal(&format!("{}: {}", "Failed to submit event", e)))?;
-        
+        nri.submit_event(event)
+            .await
+            .map_err(|e| PodflowError::internal(&format!("{}: {}", "Failed to submit event", e)))?;
+
         // 等待处理
         nri.flush().await;
-        
+
         // 等待事件处理完成
         tokio::time::sleep(tokio::time::Duration::from_millis(200)).await;
 
         // 验证
         assert_eq!(nri.table().pod_count(), 1);
-        
+
         // 获取指标
         let export = nri.metrics().export_prometheus();
         assert!(export.contains("nri_events_total"));
@@ -532,12 +559,11 @@ mod tests {
         let rt = tokio::runtime::Runtime::new().unwrap();
         rt.block_on(async {
             let nri = NriV3::new(config).await.unwrap();
-            
+
             let stats = nri.stats();
             assert!(stats.metrics.get("mapping_table").is_some());
-            
+
             nri.shutdown().await;
         });
     }
 }
-
