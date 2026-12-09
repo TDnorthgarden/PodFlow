@@ -4,6 +4,12 @@
 
 use crate::types::alert::AlertInstance;
 use async_trait::async_trait;
+use lettre::message::{Mailbox, Message};
+use lettre::transport::smtp::authentication::Credentials;
+use lettre::transport::smtp::client::Tls;
+use lettre::transport::smtp::AsyncSmtpTransport;
+use lettre::AsyncTransport;
+use lettre::Tokio1Executor;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::time::Duration;
@@ -754,6 +760,337 @@ impl AlertAdapter for WeChatWorkAdapter {
     }
 }
 
+/// Email TLS 模式
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EmailTlsMode {
+    /// 明文 SMTP（仅推荐可信本地环境）
+    None,
+    /// STARTTLS（默认）
+    Starttls,
+    /// 隐式 TLS（SMTP over TLS，465 端口）
+    Tls,
+}
+
+impl EmailTlsMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            EmailTlsMode::None => "none",
+            EmailTlsMode::Starttls => "starttls",
+            EmailTlsMode::Tls => "tls",
+        }
+    }
+}
+
+impl std::str::FromStr for EmailTlsMode {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.to_lowercase().as_str() {
+            "none" => Ok(EmailTlsMode::None),
+            "starttls" => Ok(EmailTlsMode::Starttls),
+            "tls" => Ok(EmailTlsMode::Tls),
+            _ => Err(format!("Unknown TLS mode: {}", s)),
+        }
+    }
+}
+
+/// Email 推送配置
+#[derive(Debug, Clone)]
+pub struct EmailConfig {
+    pub smtp_host: String,
+    pub smtp_port: u16,
+    pub username: Option<String>,
+    pub password: Option<String>,
+    pub from: String,
+    pub to: Vec<String>,
+    pub tls: EmailTlsMode,
+    pub timeout_secs: u64,
+    pub subject_prefix: String,
+}
+
+impl EmailConfig {
+    /// 从 HashMap 解析配置，兼容 smtp_server 旧 host key
+    pub fn from_config(config: &HashMap<String, String>) -> Result<Self, AdapterError> {
+        let smtp_host = config
+            .get("smtp_host")
+            .or_else(|| config.get("smtp_server"))
+            .ok_or_else(|| AdapterError::non_retryable("MISSING_HOST", "smtp_host is required"))?
+            .clone();
+
+        let tls = config
+            .get("tls")
+            .map(|s| {
+                s.parse::<EmailTlsMode>()
+                    .map_err(|e| AdapterError::non_retryable("INVALID_TLS", &e))
+            })
+            .unwrap_or(Ok(EmailTlsMode::Starttls))?;
+
+        let default_port = if tls == EmailTlsMode::Tls {
+            465
+        } else if tls == EmailTlsMode::None {
+            25
+        } else {
+            587
+        };
+        let smtp_port = config
+            .get("smtp_port")
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(default_port);
+
+        let username = config.get("username").filter(|s| !s.is_empty()).cloned();
+
+        let env_password =
+            crate::utils::env::var_legacy("PODFLOW_SMTP_PASSWORD", "NUTS_SMTP_PASSWORD");
+        let password = resolve_password(
+            config.get("password").map(|s| s.as_str()),
+            env_password.as_deref(),
+        );
+
+        if username.is_some() && password.is_none() {
+            return Err(AdapterError::non_retryable(
+                "MISSING_PASSWORD",
+                "SMTP password is required when username is set",
+            ));
+        }
+
+        let from = config
+            .get("from")
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| AdapterError::non_retryable("MISSING_FROM", "from is required"))?
+            .clone();
+
+        let to: Vec<String> = config
+            .get("to")
+            .map(|s| {
+                s.split(',')
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let subject_prefix = config
+            .get("subject_prefix")
+            .cloned()
+            .unwrap_or_else(|| "[PodFlow] ".to_string());
+
+        let timeout_secs = config
+            .get("timeout_secs")
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(30);
+
+        Ok(EmailConfig {
+            smtp_host,
+            smtp_port,
+            username,
+            password,
+            from,
+            to,
+            tls,
+            timeout_secs,
+            subject_prefix,
+        })
+    }
+}
+
+/// 解析 SMTP 密码优先级：配置 > PODFLOW_SMTP_PASSWORD > NUTS_SMTP_PASSWORD。
+/// 以纯函数形式实现，便于单元测试。
+pub fn resolve_password(
+    config_password: Option<&str>,
+    env_password: Option<&str>,
+) -> Option<String> {
+    if let Some(p) = config_password {
+        if !p.is_empty() {
+            return Some(p.to_string());
+        }
+    }
+    env_password.map(|s| s.to_string())
+}
+
+/// Email 告警适配器
+pub struct EmailAdapter {
+    name: String,
+    config: EmailConfig,
+    transport: AsyncSmtpTransport<Tokio1Executor>,
+}
+
+impl EmailAdapter {
+    /// 从配置创建 Email 适配器
+    pub fn from_config(name: &str, config: &HashMap<String, String>) -> Result<Self, AdapterError> {
+        let email_config = EmailConfig::from_config(config)?;
+        let transport = Self::build_transport(&email_config)?;
+
+        Ok(Self {
+            name: name.to_string(),
+            config: email_config,
+            transport,
+        })
+    }
+
+    /// 构造 SMTP 传输
+    fn build_transport(
+        config: &EmailConfig,
+    ) -> Result<AsyncSmtpTransport<Tokio1Executor>, AdapterError> {
+        let mut builder = match config.tls {
+            EmailTlsMode::None => {
+                AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(&config.smtp_host)
+                    .port(config.smtp_port)
+                    .tls(Tls::None)
+            }
+            EmailTlsMode::Starttls => {
+                AsyncSmtpTransport::<Tokio1Executor>::starttls_relay(&config.smtp_host)
+                    .map_err(|e| AdapterError::non_retryable("SMTP_BUILD_FAILED", &e.to_string()))?
+                    .port(config.smtp_port)
+            }
+            EmailTlsMode::Tls => AsyncSmtpTransport::<Tokio1Executor>::relay(&config.smtp_host)
+                .map_err(|e| AdapterError::non_retryable("SMTP_BUILD_FAILED", &e.to_string()))?
+                .port(config.smtp_port),
+        };
+
+        builder = builder.timeout(Some(Duration::from_secs(config.timeout_secs)));
+
+        if let (Some(username), Some(password)) = (&config.username, &config.password) {
+            builder = builder.credentials(Credentials::new(username.clone(), password.clone()));
+        }
+
+        Ok(builder.build())
+    }
+
+    /// 构建要发送的邮件
+    pub fn build_message(&self, alert: &AlertInstance) -> Result<Message, AdapterError> {
+        let from: Mailbox = self.config.from.parse().map_err(|e| {
+            AdapterError::non_retryable("INVALID_RECIPIENT", &format!("from: {}", e))
+        })?;
+
+        if self.config.to.is_empty() {
+            return Err(AdapterError::non_retryable(
+                "INVALID_RECIPIENT",
+                "No recipients configured",
+            ));
+        }
+
+        let to: Vec<Mailbox> = self
+            .config
+            .to
+            .iter()
+            .map(|addr| {
+                addr.parse::<Mailbox>().map_err(|e| {
+                    AdapterError::non_retryable("INVALID_RECIPIENT", &format!("to: {}", e))
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let subject = format!("{}{}", self.config.subject_prefix, alert.title);
+        let body = format!(
+            "Severity: {}\nStatus: {}\nTitle: {}\nDescription: {}\nRoot Cause: {}\nSuggestion: {}\nTask ID: {}\nDedup Key: {}\n",
+            alert.severity,
+            alert.status,
+            alert.title,
+            alert.description,
+            alert.root_cause,
+            alert.suggestion,
+            alert.task_id,
+            alert.dedup_key
+        );
+
+        let mut builder = Message::builder().from(from).subject(subject);
+        for recipient in to {
+            builder = builder.to(recipient);
+        }
+        builder
+            .body(body)
+            .map_err(|e| AdapterError::non_retryable("BUILD_MESSAGE_FAILED", &e.to_string()))
+    }
+}
+
+#[async_trait]
+impl AlertAdapter for EmailAdapter {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn channel_type(&self) -> AlertChannelType {
+        AlertChannelType::Email
+    }
+
+    fn is_available(&self) -> bool {
+        !self.config.smtp_host.is_empty()
+            && !self.config.from.is_empty()
+            && !self.config.to.is_empty()
+    }
+
+    async fn push(&self, alert: &AlertInstance) -> Result<(), AdapterError> {
+        let message = self.build_message(alert)?;
+
+        info!(
+            "Pushing alert {} to email via {}:{}",
+            alert.alert_id, self.config.smtp_host, self.config.smtp_port
+        );
+
+        match self.transport.send(message).await {
+            Ok(_) => {
+                info!("Alert {} pushed successfully to email", alert.alert_id);
+                Ok(())
+            }
+            Err(e) => {
+                let code = if e.is_timeout() {
+                    "SMTP_TIMEOUT"
+                } else if e.is_permanent() {
+                    "SMTP_PERMANENT"
+                } else {
+                    "SMTP_SEND_FAILED"
+                };
+                let message = e.to_string();
+                let retryable = !e.is_permanent();
+
+                if retryable {
+                    error!(
+                        "Failed to push alert {} to {}: {} - {}",
+                        alert.alert_id, self.config.smtp_host, code, message
+                    );
+                    Err(AdapterError::retryable(code, &message))
+                } else {
+                    error!(
+                        "Failed to push alert {} to {}: {} - {}",
+                        alert.alert_id, self.config.smtp_host, code, message
+                    );
+                    Err(AdapterError::non_retryable(code, &message))
+                }
+            }
+        }
+    }
+
+    async fn health_check(&self) -> Result<(), AdapterError> {
+        if !self.is_available() {
+            return Err(AdapterError::non_retryable(
+                "NOT_AVAILABLE",
+                "Email adapter is not available: missing host, from or recipients",
+            ));
+        }
+
+        match tokio::time::timeout(
+            Duration::from_secs(self.config.timeout_secs),
+            self.transport.test_connection(),
+        )
+        .await
+        {
+            Ok(Ok(true)) => Ok(()),
+            Ok(Ok(false)) => Err(AdapterError::non_retryable(
+                "HEALTH_CHECK_FAILED",
+                "SMTP test connection returned false",
+            )),
+            Ok(Err(e)) => Err(AdapterError::retryable(
+                "HEALTH_CHECK_FAILED",
+                &e.to_string(),
+            )),
+            Err(_) => Err(AdapterError::retryable(
+                "HEALTH_CHECK_TIMEOUT",
+                "SMTP health check timed out",
+            )),
+        }
+    }
+}
+
 /// 根据渠道类型和配置创建适配器
 pub fn create_adapter(
     name: &str,
@@ -776,10 +1113,10 @@ pub fn create_adapter(
             "UNSUPPORTED_CHANNEL",
             "Kafka channel is not supported yet",
         )),
-        AlertChannelType::Email => Err(AdapterError::non_retryable(
-            "UNSUPPORTED_CHANNEL",
-            "Email channel is not supported yet",
-        )),
+        AlertChannelType::Email => {
+            let adapter = EmailAdapter::from_config(name, &config.config)?;
+            Ok(Box::new(adapter))
+        }
         AlertChannelType::Sms => Err(AdapterError::non_retryable(
             "UNSUPPORTED_CHANNEL",
             "SMS channel is not supported yet",
@@ -1509,5 +1846,163 @@ mod tests {
         let err_count = results.iter().filter(|(_, r)| r.is_err()).count();
         assert_eq!(ok_count, 1);
         assert_eq!(err_count, 1);
+    }
+
+    #[test]
+    fn test_email_config_defaults() {
+        let mut config = HashMap::new();
+        config.insert("smtp_host".to_string(), "smtp.example.com".to_string());
+        config.insert("from".to_string(), "from@example.com".to_string());
+        config.insert("to".to_string(), "to@example.com".to_string());
+
+        let email_config = EmailConfig::from_config(&config).unwrap();
+        assert_eq!(email_config.smtp_host, "smtp.example.com");
+        assert_eq!(email_config.smtp_port, 587);
+        assert_eq!(email_config.tls, EmailTlsMode::Starttls);
+        assert_eq!(email_config.timeout_secs, 30);
+        assert_eq!(email_config.subject_prefix, "[PodFlow] ".to_string());
+        assert!(email_config.username.is_none());
+        assert!(email_config.password.is_none());
+    }
+
+    #[test]
+    fn test_email_config_tls_defaults_port() {
+        let mut config = HashMap::new();
+        config.insert("smtp_host".to_string(), "smtp.example.com".to_string());
+        config.insert("from".to_string(), "from@example.com".to_string());
+        config.insert("to".to_string(), "to@example.com".to_string());
+        config.insert("tls".to_string(), "tls".to_string());
+
+        let email_config = EmailConfig::from_config(&config).unwrap();
+        assert_eq!(email_config.smtp_port, 465);
+        assert_eq!(email_config.tls, EmailTlsMode::Tls);
+    }
+
+    #[test]
+    fn test_email_config_missing_from() {
+        let mut config = HashMap::new();
+        config.insert("smtp_host".to_string(), "smtp.example.com".to_string());
+        config.insert("to".to_string(), "to@example.com".to_string());
+
+        let result = EmailConfig::from_config(&config);
+        assert!(result.is_err());
+        assert_eq!(result.unwrap_err().code, "MISSING_FROM");
+    }
+
+    #[test]
+    fn test_email_config_missing_password_with_username() {
+        let mut config = HashMap::new();
+        config.insert("smtp_host".to_string(), "smtp.example.com".to_string());
+        config.insert("from".to_string(), "from@example.com".to_string());
+        config.insert("to".to_string(), "to@example.com".to_string());
+        config.insert("username".to_string(), "user".to_string());
+
+        let result = EmailConfig::from_config(&config);
+        assert!(result.is_err());
+        assert_eq!(result.unwrap_err().code, "MISSING_PASSWORD");
+    }
+
+    #[test]
+    fn test_email_config_smtp_server_fallback() {
+        let mut config = HashMap::new();
+        config.insert("smtp_server".to_string(), "smtp.example.com".to_string());
+        config.insert("from".to_string(), "from@example.com".to_string());
+        config.insert("to".to_string(), "to@example.com".to_string());
+
+        let email_config = EmailConfig::from_config(&config).unwrap();
+        assert_eq!(email_config.smtp_host, "smtp.example.com");
+    }
+
+    #[test]
+    fn test_resolve_password_priority() {
+        // config 优先
+        assert_eq!(
+            resolve_password(Some("cfg"), Some("env")),
+            Some("cfg".to_string())
+        );
+        // 空 config 回退 env
+        assert_eq!(
+            resolve_password(Some(""), Some("env")),
+            Some("env".to_string())
+        );
+        // 两者都缺
+        assert_eq!(resolve_password(None, None), None::<String>);
+        // config None 但 env 有值
+        assert_eq!(resolve_password(None, Some("env")), Some("env".to_string()));
+    }
+
+    #[test]
+    fn test_email_build_message() {
+        let mut config = HashMap::new();
+        config.insert("smtp_host".to_string(), "smtp.example.com".to_string());
+        config.insert("from".to_string(), "PodFlow <from@example.com>".to_string());
+        config.insert("to".to_string(), "Admin <to@example.com>".to_string());
+        config.insert("subject_prefix".to_string(), "[TEST] ".to_string());
+
+        let adapter = EmailAdapter::from_config("test-email", &config).unwrap();
+        let alert = create_test_alert();
+        let message = adapter.build_message(&alert).unwrap();
+
+        let email = message.formatted();
+        let email_str = std::str::from_utf8(&email).unwrap();
+        assert!(email_str.contains("Subject: [TEST] Test Alert"));
+        assert!(email_str.contains("Test Alert"));
+        assert!(email_str.contains("Test description"));
+        assert!(email_str.contains("Test root cause"));
+        assert!(email_str.contains("Test suggestion"));
+        assert!(email_str.contains("task-1"));
+        assert!(email_str.contains("task-1-1000"));
+    }
+
+    #[test]
+    fn test_email_adapter_availability() {
+        let mut config = HashMap::new();
+        config.insert("smtp_host".to_string(), "localhost".to_string());
+        config.insert("smtp_port".to_string(), "2525".to_string());
+        config.insert("from".to_string(), "from@example.com".to_string());
+        config.insert("to".to_string(), "to@example.com".to_string());
+        config.insert("tls".to_string(), "none".to_string());
+
+        let adapter = EmailAdapter::from_config("test-email", &config).unwrap();
+        assert!(adapter.is_available());
+        assert_eq!(adapter.channel_type(), AlertChannelType::Email);
+    }
+
+    #[test]
+    fn test_create_adapter_email_success() {
+        let mut config_map = HashMap::new();
+        config_map.insert("smtp_host".to_string(), "localhost".to_string());
+        config_map.insert("smtp_port".to_string(), "2525".to_string());
+        config_map.insert("from".to_string(), "from@example.com".to_string());
+        config_map.insert("to".to_string(), "to@example.com".to_string());
+        config_map.insert("tls".to_string(), "none".to_string());
+
+        let config = ChannelConfig {
+            name: "email".to_string(),
+            channel_type: AlertChannelType::Email,
+            enabled: true,
+            config: config_map,
+        };
+
+        let adapter = create_adapter("email", &config);
+        assert!(adapter.is_ok());
+        let adapter = adapter.unwrap();
+        assert_eq!(adapter.channel_type(), AlertChannelType::Email);
+        assert!(adapter.is_available());
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a real SMTP server"]
+    async fn test_email_send_real_smtp() {
+        let mut config = HashMap::new();
+        config.insert("smtp_host".to_string(), "smtp.example.com".to_string());
+        config.insert("smtp_port".to_string(), "587".to_string());
+        config.insert("from".to_string(), "from@example.com".to_string());
+        config.insert("to".to_string(), "to@example.com".to_string());
+        config.insert("tls".to_string(), "starttls".to_string());
+
+        let adapter = EmailAdapter::from_config("real-email", &config).unwrap();
+        let alert = create_test_alert();
+        adapter.push(&alert).await.unwrap();
     }
 }

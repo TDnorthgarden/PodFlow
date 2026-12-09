@@ -46,6 +46,18 @@ alert:
   #     msg_type: "text"
   #     timeout_secs: "30"
   #     mentioned_list: "user1,user2"
+  #   - name: "email"
+  #     type: email
+  #     enabled: true
+  #     smtp_host: "smtp.example.com"
+  #     smtp_port: "587"
+  #     username: "alert@example.com"
+  #     # password 建议通过环境变量 PODFLOW_SMTP_PASSWORD（或兼容的 NUTS_SMTP_PASSWORD）注入
+  #     tls: "starttls"
+  #     from: "PodFlow <alert@example.com>"
+  #     to: "ops@example.com,oncall@example.com"
+  #     subject_prefix: "[PodFlow] "
+  #     timeout_secs: "30"
 
 # 条件触发器配置
 condition_triggers: []
