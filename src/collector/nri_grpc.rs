@@ -9,7 +9,6 @@
 //! - 标准化协议，兼容 containerd/CRI-O
 //! - 支持插件注册、配置同步
 //! - 更好的生态兼容性
-#![cfg(feature = "nri-grpc")]
 
 use std::sync::Arc;
 use tokio::sync::mpsc;

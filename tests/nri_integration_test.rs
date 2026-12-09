@@ -308,6 +308,7 @@ mod nri_integration_tests {
 
         // Shutdown first instance
         nri_v3_1.shutdown().await;
+        drop(nri_v3_1);
 
         // Create second instance (should recover from persistence)
         let nri_v3_2 = NriV3::new(config).await.unwrap();

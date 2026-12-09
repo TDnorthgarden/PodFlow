@@ -1328,20 +1328,29 @@ impl RetryingAlertPusher {
             .unwrap_or_else(|| AdapterError::non_retryable("MAX_RETRIES", "Max retries exceeded")))
     }
 
+    /// 对指定渠道逐一推送，未知渠道会报错但不阻断其他渠道。
+    pub async fn push_channels_with_retry(
+        &self,
+        channels: &[String],
+        alert: &AlertInstance,
+    ) -> Vec<(String, Result<(), AdapterError>)> {
+        let mut results = Vec::new();
+
+        for channel in channels {
+            let result = self.push_with_retry(channel, alert).await;
+            results.push((channel.clone(), result));
+        }
+
+        results
+    }
+
     /// 对所有已注册渠道逐一推送，失败不阻断其他渠道
     pub async fn push_all_with_retry(
         &self,
         alert: &AlertInstance,
     ) -> Vec<(String, Result<(), AdapterError>)> {
         let channels = self.router.channel_names();
-        let mut results = Vec::new();
-
-        for channel in channels {
-            let result = self.push_with_retry(&channel, alert).await;
-            results.push((channel, result));
-        }
-
-        results
+        self.push_channels_with_retry(&channels, alert).await
     }
 }
 
@@ -1359,7 +1368,7 @@ pub fn create_default_router(webhook_url: &str) -> Result<AlertRouter, AdapterEr
         retry_interval_ms: 1000,
     };
 
-    let webhook = WebhookAdapter::new("default-webhook", config)?;
+    let webhook = WebhookAdapter::new("webhook", config)?;
     router.register("webhook", Box::new(webhook));
     router
         .set_default("webhook")
@@ -1394,6 +1403,7 @@ mod tests {
             labels: HashMap::new(),
             evidence_refs: vec!["e1".to_string()],
             dedup_key: "task-1-1000".to_string(),
+            channels: vec![],
         }
     }
 
@@ -1605,6 +1615,18 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("Test Alert"));
+    }
+
+    #[test]
+    fn test_dingtalk_sign_fixed_vector() {
+        // 固定 secret/timestamp 向量，防止 base64/HMAC 算法回归。
+        // 计算方式：base64(hmac_sha256("{timestamp}\n{secret}", secret))
+        // 再对 base64 结果做钉钉风格的 URL 编码。
+        let sign = DingTalkAdapter::sign("SECabc", "1712345678901").unwrap();
+        assert_eq!(
+            sign, "o%2FszADMHNz7WxVg3PS4pZYj4uOYhwZ2W01ODFQ7HwbU%3D",
+            "DingTalk sign fixed vector mismatch"
+        );
     }
 
     #[tokio::test]

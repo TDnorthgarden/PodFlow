@@ -24,6 +24,7 @@ use podflow::api::trigger::router as trigger_router;
 use podflow::api::trigger::TriggerState;
 use podflow::collector::nri_mapping_v2::NriMappingTableV2;
 use podflow::collector::nri_mapping_v2::{NriContainerInfo, NriEvent, NriPodEvent};
+use podflow::collector::runtime::CollectorRuntime;
 use podflow::diagnosis::rule_manager::RuleManager;
 use podflow::publisher::ResultPublisher;
 use podflow::types::diagnosis::AiStatus;
@@ -70,6 +71,7 @@ fn create_trigger_state(nri_table: Arc<NriMappingTableV2>) -> TriggerState {
         ai_queue: None,
         ai_adapter: None,
         publisher: Arc::new(ResultPublisher::new(temp_dir.to_str().unwrap())),
+        collector: Arc::new(CollectorRuntime::new_in_process()),
     }
 }
 
@@ -185,6 +187,7 @@ async fn test_e2e_ai_enhanced_pipeline() {
         poll_interval_ms: 1000,
         cleanup_interval_secs: 300,
         retry_limit: 2,
+        queue_capacity: 100,
     };
 
     let (queue, store, _rx) = start_ai_system(worker_config.clone());
@@ -277,6 +280,7 @@ async fn test_e2e_ai_enhanced_pipeline() {
         ai_queue: Some(Arc::new(queue)),
         ai_adapter: Some(ai_adapter),
         publisher: Arc::new(ResultPublisher::new(&output_dir)),
+        collector: Arc::new(CollectorRuntime::new_in_process()),
     };
     let app = trigger_router(trigger_state);
 

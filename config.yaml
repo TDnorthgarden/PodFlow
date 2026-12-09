@@ -8,6 +8,20 @@ server:
 # 日志级别
 log_level: "info"
 
+# 输出目录（默认 /var/log/podflow，用于存放诊断结果与证据文件）
+# output_dir: "/var/log/podflow"
+
+# 采集器运行时配置
+collector:
+  # 工作模式：in_process、daemon、auto
+  mode: "in_process"
+  # daemon 模式使用的 Unix Socket 路径
+  socket_path: "/run/podflow/collector.sock"
+  # 是否允许开发模式（sudo）
+  allow_dev_mode: false
+  # auto 模式下 daemon 不可用时是否回退到 in_process：none、in_process
+  fallback: "in_process"
+
 # AI配置
 ai:
   enabled: false
@@ -26,7 +40,7 @@ alert:
   max_retries: 3
   retry_interval_ms: 1000
   # channels:
-  #   - name: "default-webhook"
+  #   - name: "webhook"
   #     type: webhook
   #     enabled: true
   #     url: "http://localhost:8080/api/v1/alerts"
@@ -58,6 +72,40 @@ alert:
   #     to: "ops@example.com,oncall@example.com"
   #     subject_prefix: "[PodFlow] "
   #     timeout_secs: "30"
+
+  # 告警规则配置（可选）：可内联 rules，或通过 rules_file 指向独立 YAML。
+  # 省略 channels 时默认路由到 webhook；若部署未注册 webhook 渠道，请显式指定 channels。
+  # rules_file: "/etc/podflow/alert_rules.yaml"
+  # rules:
+  #   - rule_id: "cpu-contention-p0"
+  #     name: "CPU资源争抢严重"
+  #     description: "容器CPU使用率超过95%，触发资源争抢告警"
+  #     enabled: true
+  #     condition:
+  #       type: "conclusion_match"
+  #       conclusion_pattern: "CPU*"
+  #       min_confidence: 0.8
+  #     severity: "critical"
+  #     channels: ["webhook", "email"]
+  #     suppress_window_secs: 300
+  #     labels:
+  #       category: "resource"
+  #       team: "platform"
+  #     annotations:
+  #       runbook: "https://wiki.example.com/runbooks/cpu-contention"
+  #   - rule_id: "memory-leak-p1"
+  #     name: "内存泄漏检测"
+  #     enabled: true
+  #     condition:
+  #       type: "metric_threshold"
+  #       evidence_type: "memory"
+  #       metric_name: "growth_rate"
+  #       operator: "greater_than"
+  #       threshold: 10.0
+  #       duration_secs: 60
+  #     severity: "high"
+  #     channels: ["webhook"]
+  #     suppress_window_secs: 600
 
 # 条件触发器配置
 condition_triggers: []

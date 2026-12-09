@@ -1,5 +1,6 @@
 use crate::collector::nri_mapping_v2::AttributionSource;
 use crate::collector::nri_mapping_v2::NriMappingTableV2;
+use crate::collector::CollectorRawOutput;
 use crate::types::error::PodflowError;
 use crate::types::evidence::*;
 use serde_json::json;
@@ -7,7 +8,7 @@ use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader};
 use std::process::{Command, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 pub struct NetworkCollectorConfig {
@@ -59,98 +60,36 @@ struct BpftraceNetworkEvent {
     extra: HashMap<String, serde_json::Value>,
 }
 
-/// 运行真实的 bpftrace network 采集（第 1 周 PoC）
-pub fn run_network_collect_poc(cfg: NetworkCollectorConfig) -> Result<Evidence, PodflowError> {
-    let scope_key = make_scope_key(
-        cfg.pod.as_ref().and_then(|p| p.uid.as_deref()),
-        cfg.cgroup_id.as_deref(),
-    );
-
-    let collection_id = uuid::Uuid::new_v4().to_string();
-    let probe_id = "net_tcp_connect.bt";
-
-    // 计算采集持续时间
+/// 运行 network 采集的 raw 阶段：spawn sudo bpftrace、读输出、finalize。
+pub fn run_network_collect_raw(
+    cfg: &NetworkCollectorConfig,
+) -> Result<CollectorRawOutput, PodflowError> {
     let duration_ms = cfg.time_window.end_time_ms - cfg.time_window.start_time_ms;
-    let duration_sec = (duration_ms / 1000).clamp(1, 60) as u64; // 限制 1-60 秒
+    let duration_sec = (duration_ms / 1000).clamp(1, 60) as u64;
 
     let script_path = crate::collector::bpftrace_adapter::resolve_script_path(
         "scripts/bpftrace/network/tcp_connect.bt",
     );
 
-    // 存储采集结果
-    let latencies = Arc::new(Mutex::new(Vec::<u64>::new()));
-    let events = Arc::new(Mutex::new(Vec::<BpftraceNetworkEvent>::new()));
-    let errors = Arc::new(Mutex::new(Vec::<CollectionError>::new()));
-
-    let latencies_clone = latencies.clone();
-    let events_clone = events.clone();
-
-    // 构建 bpftrace 命令
     let mut cmd = Command::new("sudo");
     cmd.arg("bpftrace").arg(&script_path);
 
-    // 添加目标 PID 过滤（如果指定了）
-    // bpftrace 支持 -p PID 参数进行进程过滤
     if let Some(ref pids) = cfg.target_pids {
         for pid in pids {
             cmd.arg("-p").arg(pid.to_string());
         }
     }
 
-    // 启动 bpftrace 采集
     let mut child = match cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn() {
         Ok(c) => c,
         Err(e) => {
-            let mut errors_guard = errors
-                .lock()
-                .map_err(|_| PodflowError::lock_error("Failed to acquire lock"))?;
-            errors_guard.push(CollectionError {
-                code: "BPFTRACE_SCRIPT_LOAD_FAILED".into(),
-                message: format!("Failed to start bpftrace: {}", e),
-                retryable: Some(false),
-                detail: None,
+            return Ok(CollectorRawOutput {
+                stdout: Vec::new(),
+                stderr: format!("Failed to start bpftrace: {}", e).into_bytes(),
+                status: "BPFTRACE_SCRIPT_LOAD_FAILED".to_string(),
+                duration_ms: 0,
+                timed_out: false,
             });
-            drop(errors_guard);
-            return Ok(build_evidence(
-                cfg,
-                scope_key,
-                collection_id,
-                probe_id,
-                match Arc::try_unwrap(latencies) {
-                    Ok(mutex) => match mutex.into_inner() {
-                        Ok(value) => value,
-                        Err(_) => {
-                            return Err(PodflowError::lock_error(
-                                "Failed to get inner value from mutex",
-                            ))
-                        }
-                    },
-                    Err(_) => return Err(PodflowError::internal("Failed to unwrap Arc")),
-                },
-                match Arc::try_unwrap(events) {
-                    Ok(mutex) => match mutex.into_inner() {
-                        Ok(value) => value,
-                        Err(_) => {
-                            return Err(PodflowError::lock_error(
-                                "Failed to get inner value from mutex",
-                            ))
-                        }
-                    },
-                    Err(_) => return Err(PodflowError::internal("Failed to unwrap Arc")),
-                },
-                match Arc::try_unwrap(errors) {
-                    Ok(mutex) => match mutex.into_inner() {
-                        Ok(value) => value,
-                        Err(_) => {
-                            return Err(PodflowError::lock_error(
-                                "Failed to get inner value from mutex",
-                            ))
-                        }
-                    },
-                    Err(_) => return Err(PodflowError::internal("Failed to unwrap Arc")),
-                },
-                "failed",
-            ));
         }
     };
 
@@ -159,52 +98,99 @@ pub fn run_network_collect_poc(cfg: NetworkCollectorConfig) -> Result<Evidence, 
         None => {
             return Err(PodflowError::internal(
                 "Failed to capture stdout from bpftrace process",
-            ))
+            ));
         }
     };
     let reader = BufReader::new(stdout);
 
-    // 采集超时控制
     let start_time = Instant::now();
     let timeout = Duration::from_secs(duration_sec);
 
-    // 解析 bpftrace 输出
+    let mut lines = Vec::new();
     let mut saw_control_line = false;
     let mut timed_out = false;
+
     for line in reader.lines() {
         if start_time.elapsed() > timeout {
             timed_out = true;
             break;
         }
-
-        let line_str = match line {
-            Ok(l) => l,
+        match line {
+            Ok(l) => {
+                if let Ok(event) = serde_json::from_str::<BpftraceNetworkEvent>(&l) {
+                    if crate::collector::bpftrace_adapter::is_control_event_type(&event.event_type)
+                    {
+                        saw_control_line = true;
+                    }
+                }
+                lines.push(l);
+            }
             Err(_) => continue,
-        };
+        }
+    }
 
-        // 解析 JSON 输出
-        if let Ok(event) = serde_json::from_str::<BpftraceNetworkEvent>(&line_str) {
+    let stdout = lines.join("\n").into_bytes();
+    let parsed_count = lines.len();
+
+    let finalize_result = crate::collector::bpftrace_adapter::finalize_bpftrace_child(
+        child,
+        parsed_count,
+        saw_control_line,
+        timed_out,
+    );
+
+    let duration_ms = start_time.elapsed().as_millis() as u64;
+
+    match finalize_result {
+        Ok(stderr_lines) => Ok(CollectorRawOutput {
+            stdout,
+            stderr: stderr_lines.join("\n").into_bytes(),
+            status: "success".to_string(),
+            duration_ms,
+            timed_out,
+        }),
+        Err(e) => Ok(CollectorRawOutput {
+            stdout,
+            stderr: e.message.clone().into_bytes(),
+            status: e.code.clone(),
+            duration_ms,
+            timed_out,
+        }),
+    }
+}
+
+/// 解析 network 采集输出并构造 Evidence（纯函数）。
+pub fn parse_network_collect_output(
+    cfg: NetworkCollectorConfig,
+    raw: CollectorRawOutput,
+) -> Result<Evidence, PodflowError> {
+    let scope_key = make_scope_key(
+        cfg.pod.as_ref().and_then(|p| p.uid.as_deref()),
+        cfg.cgroup_id.as_deref(),
+    );
+    let collection_id = uuid::Uuid::new_v4().to_string();
+    let probe_id = "net_tcp_connect.bt";
+
+    let mut latencies: Vec<u64> = Vec::new();
+    let mut events: Vec<BpftraceNetworkEvent> = Vec::new();
+    let mut errors: Vec<CollectionError> = Vec::new();
+
+    for line in String::from_utf8_lossy(&raw.stdout).lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        if let Ok(event) = serde_json::from_str::<BpftraceNetworkEvent>(line) {
             if crate::collector::bpftrace_adapter::is_control_event_type(&event.event_type) {
-                saw_control_line = true;
                 continue;
             }
             match event.event_type.as_str() {
                 "tcp_connect" => {
                     if let Some(latency) = event.latency_us {
-                        let mut latencies = latencies_clone
-                            .lock()
-                            .map_err(|_| PodflowError::lock_error("Failed to acquire lock"))?;
                         latencies.push(latency);
                     }
-                    let mut events = events_clone
-                        .lock()
-                        .map_err(|_| PodflowError::lock_error("Failed to acquire lock"))?;
                     events.push(event);
                 }
                 "tcp_reset" | "tcp_fail" => {
-                    let mut events = events_clone
-                        .lock()
-                        .map_err(|_| PodflowError::lock_error("Failed to acquire lock"))?;
                     events.push(event);
                 }
                 _ => {}
@@ -212,39 +198,33 @@ pub fn run_network_collect_poc(cfg: NetworkCollectorConfig) -> Result<Evidence, 
         }
     }
 
-    // 停止 bpftrace 并校验退出状态（仅因到达窗口 deadline 而 break 时视为预期停止）
-    let parsed_count = events
-        .lock()
-        .map_err(|_| PodflowError::lock_error("Failed to acquire lock"))?
-        .len();
-    if let Err(e) = crate::collector::bpftrace_adapter::finalize_bpftrace_child(
-        child,
-        parsed_count,
-        saw_control_line,
-        timed_out,
-    ) {
-        let mut errors_guard = errors
-            .lock()
-            .map_err(|_| PodflowError::lock_error("Failed to acquire lock"))?;
-        errors_guard.push(e);
-        drop(errors_guard);
+    if raw.timed_out {
+        errors.push(CollectionError {
+            code: "COLLECTION_TIMEOUT".into(),
+            message: "Collection timed out".into(),
+            retryable: Some(false),
+            detail: None,
+        });
     }
 
-    // 收集结果（使用 lock 获取数据，避免 Arc::try_unwrap 因引用计数失败）
-    let latencies: Vec<u64> = Arc::try_unwrap(latencies)
-        .map(|m| m.into_inner().unwrap_or_default())
-        .unwrap_or_else(|arc| arc.lock().map(|m| m.clone()).unwrap_or_default());
-    let events: Vec<BpftraceNetworkEvent> = Arc::try_unwrap(events)
-        .map(|m| m.into_inner().unwrap_or_default())
-        .unwrap_or_else(|arc| arc.lock().map(|m| m.clone()).unwrap_or_default());
-    let errors: Vec<CollectionError> = Arc::try_unwrap(errors)
-        .map(|m| m.into_inner().unwrap_or_default())
-        .unwrap_or_else(|arc| arc.lock().map(|m| m.clone()).unwrap_or_default());
+    if raw.status != "success" {
+        errors.push(CollectionError {
+            code: raw.status.clone(),
+            message: String::from_utf8_lossy(&raw.stderr).to_string(),
+            retryable: Some(false),
+            detail: None,
+        });
+    }
 
     let has_bpftrace_error = errors.iter().any(|e| {
         matches!(
             e.code.as_str(),
-            "BPFTRACE_EXIT_NONZERO" | "BPFTRACE_NO_OUTPUT" | "BPFTRACE_WAIT_FAILED"
+            "BPFTRACE_EXIT_NONZERO"
+                | "BPFTRACE_NO_OUTPUT"
+                | "BPFTRACE_WAIT_FAILED"
+                | "BPFTRACE_SCRIPT_LOAD_FAILED"
+                | "DAEMON_ERROR"
+                | "DAEMON_CANCELLED"
         )
     });
     let collection_status = if errors.is_empty() {
@@ -265,6 +245,12 @@ pub fn run_network_collect_poc(cfg: NetworkCollectorConfig) -> Result<Evidence, 
         errors,
         collection_status,
     ))
+}
+
+/// 运行真实的 bpftrace network 采集（第 1 周 PoC）
+pub fn run_network_collect_poc(cfg: NetworkCollectorConfig) -> Result<Evidence, PodflowError> {
+    let raw = run_network_collect_raw(&cfg)?;
+    parse_network_collect_output(cfg, raw)
 }
 
 // Internal helper for building Evidence from network metrics; grouping would add
@@ -488,5 +474,128 @@ fn build_evidence(
         events_topology,
         top_calls: None,
         attribution,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::collector::CollectorRawOutput;
+
+    fn make_test_cfg() -> NetworkCollectorConfig {
+        NetworkCollectorConfig {
+            task_id: "test-task".to_string(),
+            time_window: TimeWindow {
+                start_time_ms: 0,
+                end_time_ms: 1000,
+                collection_interval_ms: None,
+            },
+            pod: None,
+            container_id: None,
+            cgroup_id: None,
+            network_target: None,
+            requested_metrics: vec![],
+            requested_events: vec![],
+            nri_table: None,
+            target_pids: None,
+        }
+    }
+
+    #[test]
+    fn test_parse_network_success() {
+        let stdout = r#"
+{"type":"start"}
+{"type":"tcp_connect","pid":1,"comm":"app","latency_us":1200,"ts_ms":1700000001}
+{"type":"tcp_connect","pid":1,"comm":"app","latency_us":800,"ts_ms":1700000002}
+"#
+        .to_string();
+        let raw = CollectorRawOutput {
+            stdout: stdout.into_bytes(),
+            stderr: Vec::new(),
+            status: "success".to_string(),
+            duration_ms: 100,
+            timed_out: false,
+        };
+        let evidence = parse_network_collect_output(make_test_cfg(), raw).unwrap();
+        assert_eq!(evidence.evidence_type, "network");
+        assert!(evidence.metric_summary.contains_key("latency_p99_ms"));
+        assert!(evidence
+            .metric_summary
+            .contains_key("connectivity_success_rate"));
+    }
+
+    #[test]
+    fn test_parse_network_error_status() {
+        let raw = CollectorRawOutput {
+            stdout: Vec::new(),
+            stderr: "bpftrace failed".to_string().into_bytes(),
+            status: "BPFTRACE_EXIT_NONZERO".to_string(),
+            duration_ms: 100,
+            timed_out: false,
+        };
+        let evidence = parse_network_collect_output(make_test_cfg(), raw).unwrap();
+        assert_eq!(evidence.collection.collection_status, "failed");
+        assert!(evidence
+            .collection
+            .errors
+            .iter()
+            .any(|e| e.code == "BPFTRACE_EXIT_NONZERO"));
+    }
+
+    #[test]
+    fn test_parse_network_timeout() {
+        let raw = CollectorRawOutput {
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+            status: "success".to_string(),
+            duration_ms: 100,
+            timed_out: true,
+        };
+        let evidence = parse_network_collect_output(make_test_cfg(), raw).unwrap();
+        assert_eq!(evidence.collection.collection_status, "partial");
+        assert!(evidence
+            .collection
+            .errors
+            .iter()
+            .any(|e| e.code == "COLLECTION_TIMEOUT"));
+    }
+
+    #[test]
+    fn test_parse_network_healthy_window_zero_events() {
+        // 控制行存在但无数据事件，应视为成功
+        let raw = CollectorRawOutput {
+            stdout: r#"{"type":"start"}
+{"type":"stats"}
+{"type":"end"}"#
+                .to_string()
+                .into_bytes(),
+            stderr: Vec::new(),
+            status: "success".to_string(),
+            duration_ms: 100,
+            timed_out: false,
+        };
+        let evidence = parse_network_collect_output(make_test_cfg(), raw).unwrap();
+        assert_eq!(evidence.collection.collection_status, "success");
+        assert!(evidence.metric_summary.is_empty());
+    }
+
+    #[test]
+    fn test_parse_network_no_output_status_is_failed() {
+        // daemon 返回 BPFTRACE_NO_OUTPUT 时应记 errors 且 collection_status 为 failed
+        let raw = CollectorRawOutput {
+            stdout: Vec::new(),
+            stderr: "no output".to_string().into_bytes(),
+            status: "BPFTRACE_NO_OUTPUT".to_string(),
+            duration_ms: 100,
+            timed_out: false,
+        };
+        let evidence = parse_network_collect_output(make_test_cfg(), raw).unwrap();
+        assert_eq!(evidence.collection.collection_status, "failed");
+        assert!(!evidence.collection.errors.is_empty());
+        assert!(evidence
+            .collection
+            .errors
+            .iter()
+            .any(|e| e.code == "BPFTRACE_NO_OUTPUT"));
     }
 }

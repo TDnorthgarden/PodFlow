@@ -42,6 +42,9 @@ jobs:
       - name: cargo check (k8s-integration feature)
         run: cargo check --locked --all-targets --features k8s-integration
 
+      - name: cargo check (collector-client feature)
+        run: cargo check --locked --all-targets --features collector-client
+
   fmt:
     name: Format
     runs-on: ubuntu-latest
@@ -78,8 +81,17 @@ jobs:
           cache-targets: true
 
       # Existing clippy warnings have been cleaned up; treat any new warning as an error.
-      - name: cargo clippy
+      - name: cargo clippy (default)
         run: cargo clippy --locked --all-targets --no-deps -- -D warnings
+
+      - name: cargo clippy (nri-grpc)
+        run: cargo clippy --locked --all-targets --no-deps --features nri-grpc -- -D warnings
+
+      - name: cargo clippy (k8s-integration)
+        run: cargo clippy --locked --all-targets --no-deps --features k8s-integration -- -D warnings
+
+      - name: cargo clippy (collector-client)
+        run: cargo clippy --locked --all-targets --no-deps --features collector-client -- -D warnings
 
   test:
     name: Test
@@ -116,3 +128,6 @@ jobs:
             --test python_adapters_test \
             --test uid_validation_test \
             --test containerd_nri_integration_example
+
+      - name: cargo test collector runtime tests
+        run: cargo test --locked --features collector-client --test collector_runtime_test

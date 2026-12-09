@@ -23,6 +23,8 @@
 
 use std::sync::Arc;
 
+use tokio::sync::Mutex;
+
 use super::nri_batch::{BatchProcessorConfig, NriBatchProcessor};
 use super::nri_mapping_v2::NriEvent;
 use super::nri_mapping_v2::{NriMappingStats, NriMappingTableV2};
@@ -90,7 +92,7 @@ pub struct NriV3 {
     /// 持久化存储（可选）
     persist_store: Option<Arc<NriPersistStore>>,
     /// 后台任务句柄
-    handles: Vec<tokio::task::JoinHandle<()>>,
+    handles: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>>,
 }
 
 impl NriV3 {
@@ -136,7 +138,7 @@ impl NriV3 {
         );
 
         // 6. 启动后台任务
-        let mut handles = batch_handles;
+        let handles = Arc::new(Mutex::new(batch_handles));
 
         // 启动快照任务
         if let Some(store) = &persist_store {
@@ -171,7 +173,7 @@ impl NriV3 {
                     }
                 }
             });
-            handles.push(snapshot_handle);
+            handles.lock().await.push(snapshot_handle);
         }
 
         // 启动指标更新任务
@@ -192,7 +194,7 @@ impl NriV3 {
                 );
             }
         });
-        handles.push(metrics_handle);
+        handles.lock().await.push(metrics_handle);
 
         // 启动对账任务：定期清理过期 Pod 条目
         let table_clone = Arc::clone(&table);
@@ -245,7 +247,7 @@ impl NriV3 {
                 }
             }
         });
-        handles.push(reconciliation_handle);
+        handles.lock().await.push(reconciliation_handle);
 
         tracing::info!("[NriV3] Initialization completed successfully");
 
@@ -406,32 +408,30 @@ impl NriV3 {
     }
 
     /// 优雅关闭
-    pub async fn shutdown(self) {
+    pub async fn shutdown(&self) {
         tracing::info!("[NriV3] Shutting down...");
 
-        // 先获取需要的数据，避免部分移动问题
-        let batch_processor = self.batch_processor;
-        let persist_store = self.persist_store;
-        let handles = self.handles;
-        let table = self.table;
+        // 1. 先刷新批量处理器，确保队列事件被处理
+        self.batch_processor.flush().await;
 
-        // 执行最终快照
-        if let Some(store) = persist_store {
+        // 2. 执行最终快照（flush 后的状态）
+        if let Some(store) = &self.persist_store {
             match store.snapshot_table(
-                &table.pod_map,
-                &table.container_map,
-                &table.cgroup_map,
-                &table.pid_map,
+                &self.table.pod_map,
+                &self.table.container_map,
+                &self.table.cgroup_map,
+                &self.table.pid_map,
             ) {
                 Ok(info) => tracing::info!("[NriV3] Final snapshot: {} pods", info.pod_count),
                 Err(e) => tracing::warn!("[NriV3] Final snapshot failed: {}", e),
             }
         }
 
-        // 刷新批量处理器
-        batch_processor.flush().await;
-
-        // 取消后台任务并等待其释放资源（忽略取消导致的 JoinError）
+        // 3. 取消后台任务并等待其释放资源（忽略取消导致的 JoinError）
+        let handles = {
+            let mut guard = self.handles.lock().await;
+            std::mem::take(&mut *guard)
+        };
         for handle in &handles {
             handle.abort();
         }
@@ -565,5 +565,55 @@ mod tests {
 
             nri.shutdown().await;
         });
+    }
+
+    /// 验证 shutdown 顺序：flush -> 最终快照，未处理事件不丢失
+    #[tokio::test]
+    async fn test_shutdown_flushes_before_snapshot() {
+        use tempfile::TempDir;
+
+        let temp_dir = TempDir::new().unwrap();
+        let db_path = temp_dir.path().join("shutdown_test.db");
+
+        let config = NriV3Config {
+            persistence: PersistConfig {
+                db_path: db_path.to_string_lossy().to_string(),
+                snapshot_interval_secs: 60,
+                flush_async: true,
+                cache_capacity_mb: 128,
+            },
+            batch: BatchProcessorConfig {
+                batch_size: 100,
+                max_buffer_ms: 1000,
+                max_queue_depth: 100,
+                worker_threads: 1,
+                enable_priority: false,
+                delete_priority_boost: 0,
+            },
+            enable_persistence: true,
+            enable_metrics: false,
+            capacity: CapacityConfig::default(),
+        };
+
+        let nri = NriV3::new(config.clone()).await.unwrap();
+
+        // 提交事件但不显式 flush，依赖 shutdown 顺序保证入快照
+        let event = NriEvent::AddOrUpdate(NriPodEvent {
+            pod_uid: "shutdown-test-pod".to_string(),
+            pod_name: "shutdown-test".to_string(),
+            namespace: "default".to_string(),
+            containers: vec![],
+        });
+        nri.submit_event(event).await.unwrap();
+
+        // shutdown 会先 flush 再快照
+        nri.shutdown().await;
+        // 关闭后释放 sled 锁，确保新实例可以重新打开同一数据库
+        drop(nri);
+
+        // 新实例从持久化恢复，应包含该事件
+        let nri2 = NriV3::new(config).await.unwrap();
+        assert_eq!(nri2.table().pod_count(), 1);
+        nri2.shutdown().await;
     }
 }

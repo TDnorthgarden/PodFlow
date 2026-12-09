@@ -351,7 +351,11 @@ impl BpftraceAdapter {
         // 确定状态
         let has_bpftrace_fatal = result.errors.iter().any(|e| {
             matches!(e, BpftraceAdapterError::ProcessError { message, .. }
-                if message.starts_with("BPFTRACE_EXIT_NONZERO") || message.starts_with("BPFTRACE_NO_OUTPUT") || message.starts_with("BPFTRACE_WAIT_FAILED"))
+                if message.starts_with("BPFTRACE_EXIT_NONZERO")
+                    || message.starts_with("BPFTRACE_NO_OUTPUT")
+                    || message.starts_with("BPFTRACE_WAIT_FAILED")
+                    || message.starts_with("DAEMON_ERROR")
+                    || message.starts_with("DAEMON_CANCELLED"))
         });
         result.status = if result.errors.is_empty() {
             CollectionStatus::Success
@@ -603,9 +607,14 @@ impl BpftraceAdapter {
 ///
 /// 按优先级搜索：源码相对路径（开发模式） → 系统路径 `/usr/share/podflow/bpftrace/`
 /// 确保部署环境下优先使用系统安装的脚本，开发环境回退到源码目录。
+/// 返回的脚本路径为绝对路径，避免拼接时产生双前缀。
 pub fn resolve_script_path(relative_path: &str) -> String {
     // 开发模式：直接使用源码相对路径
-    if std::path::Path::new(relative_path).exists() {
+    let relative = std::path::Path::new(relative_path);
+    if relative.exists() {
+        if let Ok(absolute) = relative.canonicalize() {
+            return absolute.to_string_lossy().to_string();
+        }
         return relative_path.to_string();
     }
 
@@ -614,7 +623,11 @@ pub fn resolve_script_path(relative_path: &str) -> String {
 
     // 回退到系统路径（部署模式）
     let system_path = format!("/usr/share/podflow/bpftrace/{}", trimmed);
-    if std::path::Path::new(&system_path).exists() {
+    let system = std::path::Path::new(&system_path);
+    if system.exists() {
+        if let Ok(absolute) = system.canonicalize() {
+            return absolute.to_string_lossy().to_string();
+        }
         return system_path;
     }
 
@@ -1189,6 +1202,8 @@ mod tests {
         // 开发模式下源码相对路径存在则直接返回
         let path = resolve_script_path("scripts/bpftrace/templates/syscall_latency.bt");
         assert!(path.ends_with("scripts/bpftrace/templates/syscall_latency.bt"));
+        // 返回的脚本路径应为绝对路径
+        assert!(std::path::Path::new(&path).is_absolute());
     }
 
     #[test]

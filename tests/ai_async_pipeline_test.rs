@@ -237,6 +237,7 @@ async fn test_queue_worker_store_notification_e2e() {
         retry_limit: 0,
         poll_interval_ms: 50,
         cleanup_interval_secs: 3600,
+        queue_capacity: 100,
     };
 
     let (notif_tx, mut notif_rx) = mpsc::channel::<AiCompletionNotification>(100);
@@ -293,6 +294,7 @@ async fn test_queue_worker_notifies_failed_path_on_http_500() {
         retry_limit: 0,
         poll_interval_ms: 50,
         cleanup_interval_secs: 3600,
+        queue_capacity: 100,
     };
 
     let (notif_tx, mut notif_rx) = mpsc::channel::<AiCompletionNotification>(100);
@@ -347,6 +349,7 @@ async fn test_start_ai_system_new_signature_smoke() {
         retry_limit: 0,
         poll_interval_ms: 50,
         cleanup_interval_secs: 3600,
+        queue_capacity: 100,
     };
 
     let (queue, _store, mut rx) = start_ai_system(config);

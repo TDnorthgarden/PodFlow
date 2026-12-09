@@ -1,5 +1,6 @@
 use crate::collector::nri_mapping_v2::AttributionSource;
 use crate::collector::nri_mapping_v2::NriMappingTableV2;
+use crate::collector::CollectorRawOutput;
 use crate::types::error::PodflowError;
 use crate::types::evidence::*;
 use crate::types::evidence::{TopCall, TopCalls};
@@ -9,7 +10,7 @@ use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader};
 use std::process::{Command, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 pub struct FsStallCollectorConfig {
@@ -64,20 +65,10 @@ fn make_evidence_id(
     format!("{:x}", hasher.finalize())
 }
 
-/// 运行 bpftrace 文件系统卡顿采集探针
-///
-/// 最小实现方案：监控文件系统相关系统调用（read/write/open/sync等）的延迟
-/// 与 block_io 证据联动分析，可形成"文件系统卡顿与I/O"的关联结论
-pub fn run_fs_stall_collect_poc(cfg: FsStallCollectorConfig) -> Result<Evidence, PodflowError> {
-    let scope_key = make_scope_key(
-        cfg.pod.as_ref().and_then(|p| p.uid.as_deref()),
-        cfg.cgroup_id.as_deref(),
-    );
-
-    let collection_id = uuid::Uuid::new_v4().to_string();
-    let probe_id = "fs_stall.bt";
-
-    // 计算采集持续时间
+/// 运行 fs_stall 采集的 raw 阶段：spawn sudo bpftrace、读输出、finalize。
+pub fn run_fs_stall_collect_raw(
+    cfg: &FsStallCollectorConfig,
+) -> Result<CollectorRawOutput, PodflowError> {
     let duration_ms = cfg.time_window.end_time_ms - cfg.time_window.start_time_ms;
     let duration_sec = (duration_ms / 1000).clamp(1, 60) as u64;
 
@@ -85,15 +76,6 @@ pub fn run_fs_stall_collect_poc(cfg: FsStallCollectorConfig) -> Result<Evidence,
         "scripts/bpftrace/templates/fs_stall.bt",
     );
 
-    // 存储采集结果
-    let fs_latencies: Arc<Mutex<Vec<u64>>> = Arc::new(Mutex::new(Vec::new()));
-    let fs_ops: Arc<Mutex<HashMap<String, Vec<u64>>>> = Arc::new(Mutex::new(HashMap::new()));
-    let errors = Arc::new(Mutex::new(Vec::<CollectionError>::new()));
-
-    let latencies_clone = fs_latencies.clone();
-    let ops_clone = fs_ops.clone();
-
-    // 启动 bpftrace 采集
     let mut child = match Command::new("sudo")
         .args(["bpftrace", &script_path])
         .stdout(Stdio::piped())
@@ -102,36 +84,13 @@ pub fn run_fs_stall_collect_poc(cfg: FsStallCollectorConfig) -> Result<Evidence,
     {
         Ok(c) => c,
         Err(e) => {
-            let mut errors_guard = errors
-                .lock()
-                .map_err(|_| PodflowError::lock_error("Failed to acquire lock"))?;
-            errors_guard.push(CollectionError {
-                code: "BPFTRACE_SCRIPT_LOAD_FAILED".into(),
-                message: format!("Failed to start bpftrace: {}", e),
-                retryable: Some(false),
-                detail: None,
+            return Ok(CollectorRawOutput {
+                stdout: Vec::new(),
+                stderr: format!("Failed to start bpftrace: {}", e).into_bytes(),
+                status: "BPFTRACE_SCRIPT_LOAD_FAILED".to_string(),
+                duration_ms: 0,
+                timed_out: false,
             });
-            drop(errors_guard);
-            // 错误路径：安全获取数据
-            let latencies: Vec<u64> = Arc::try_unwrap(latencies_clone)
-                .map(|m| m.into_inner().unwrap_or_default())
-                .unwrap_or_else(|arc| arc.lock().map(|m| m.clone()).unwrap_or_default());
-            let ops: std::collections::HashMap<String, Vec<u64>> = Arc::try_unwrap(ops_clone)
-                .map(|m| m.into_inner().unwrap_or_default())
-                .unwrap_or_else(|arc| arc.lock().map(|m| m.clone()).unwrap_or_default());
-            let errors: Vec<CollectionError> = Arc::try_unwrap(errors)
-                .map(|m| m.into_inner().unwrap_or_default())
-                .unwrap_or_else(|arc| arc.lock().map(|m| m.clone()).unwrap_or_default());
-            return Ok(build_evidence(
-                cfg,
-                scope_key,
-                collection_id,
-                probe_id,
-                latencies,
-                ops,
-                errors,
-                "failed",
-            ));
         }
     };
 
@@ -141,51 +100,96 @@ pub fn run_fs_stall_collect_poc(cfg: FsStallCollectorConfig) -> Result<Evidence,
         .ok_or_else(|| PodflowError::internal("Failed to capture stdout"))?;
     let reader = BufReader::new(stdout);
 
-    // 采集超时控制
     let start_time = Instant::now();
     let timeout = Duration::from_secs(duration_sec);
 
-    // 解析 bpftrace 输出
+    let mut lines = Vec::new();
     let mut saw_control_line = false;
     let mut timed_out = false;
+
     for line in reader.lines() {
         if start_time.elapsed() > timeout {
             timed_out = true;
             break;
         }
-
-        let line_str = match line {
-            Ok(l) => l,
+        match line {
+            Ok(l) => {
+                if let Ok(event) = serde_json::from_str::<BpftraceFsEvent>(&l) {
+                    if crate::collector::bpftrace_adapter::is_control_event_type(&event.event_type)
+                    {
+                        saw_control_line = true;
+                    }
+                }
+                lines.push(l);
+            }
             Err(_) => continue,
-        };
+        }
+    }
 
-        // 解析 JSON 输出
-        if let Ok(event) = serde_json::from_str::<BpftraceFsEvent>(&line_str) {
+    let stdout = lines.join("\n").into_bytes();
+    let parsed_count = lines.len();
+
+    let finalize_result = crate::collector::bpftrace_adapter::finalize_bpftrace_child(
+        child,
+        parsed_count,
+        saw_control_line,
+        timed_out,
+    );
+
+    let duration_ms = start_time.elapsed().as_millis() as u64;
+
+    match finalize_result {
+        Ok(stderr_lines) => Ok(CollectorRawOutput {
+            stdout,
+            stderr: stderr_lines.join("\n").into_bytes(),
+            status: "success".to_string(),
+            duration_ms,
+            timed_out,
+        }),
+        Err(e) => Ok(CollectorRawOutput {
+            stdout,
+            stderr: e.message.clone().into_bytes(),
+            status: e.code.clone(),
+            duration_ms,
+            timed_out,
+        }),
+    }
+}
+
+/// 解析 fs_stall 采集输出并构造 Evidence（纯函数）。
+pub fn parse_fs_stall_collect_output(
+    cfg: FsStallCollectorConfig,
+    raw: CollectorRawOutput,
+) -> Result<Evidence, PodflowError> {
+    let scope_key = make_scope_key(
+        cfg.pod.as_ref().and_then(|p| p.uid.as_deref()),
+        cfg.cgroup_id.as_deref(),
+    );
+    let collection_id = uuid::Uuid::new_v4().to_string();
+    let probe_id = "fs_stall.bt";
+
+    let mut fs_latencies: Vec<u64> = Vec::new();
+    let mut fs_ops: HashMap<String, Vec<u64>> = HashMap::new();
+    let mut errors: Vec<CollectionError> = Vec::new();
+
+    for line in String::from_utf8_lossy(&raw.stdout).lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        if let Ok(event) = serde_json::from_str::<BpftraceFsEvent>(line) {
             if crate::collector::bpftrace_adapter::is_control_event_type(&event.event_type) {
-                saw_control_line = true;
                 continue;
             }
-            // 脚本 fs_stall.bt 实际输出的事件类型：fs_stall / io_stall / lock_stall / cache_stall
-            // 这些事件都携带 latency_us 与 fs_op，统一作为文件系统卡顿数据处理。
             match event.event_type.as_str() {
                 "fs_stall" | "io_stall" | "lock_stall" | "cache_stall" => {
                     if let Some(latency) = event.latency_us {
-                        let mut latencies = latencies_clone
-                            .lock()
-                            .map_err(|_| PodflowError::lock_error("Failed to acquire lock"))?;
-                        latencies.push(latency);
-
-                        // 按操作类型分类统计
+                        fs_latencies.push(latency);
                         let op_type = event
                             .fs_op
                             .clone()
                             .or_else(|| event.syscall_name.clone())
                             .unwrap_or_else(|| "unknown".to_string());
-
-                        let mut ops = ops_clone
-                            .lock()
-                            .map_err(|_| PodflowError::lock_error("Failed to acquire lock"))?;
-                        ops.entry(op_type).or_insert_with(Vec::new).push(latency);
+                        fs_ops.entry(op_type).or_default().push(latency);
                     }
                 }
                 _ => {}
@@ -193,39 +197,33 @@ pub fn run_fs_stall_collect_poc(cfg: FsStallCollectorConfig) -> Result<Evidence,
         }
     }
 
-    // 停止 bpftrace 并校验退出状态（仅因到达窗口 deadline 而 break 时视为预期停止）
-    let parsed_count = fs_latencies
-        .lock()
-        .map_err(|_| PodflowError::lock_error("Failed to acquire lock"))?
-        .len();
-    if let Err(e) = crate::collector::bpftrace_adapter::finalize_bpftrace_child(
-        child,
-        parsed_count,
-        saw_control_line,
-        timed_out,
-    ) {
-        let mut errors_guard = errors
-            .lock()
-            .map_err(|_| PodflowError::lock_error("Failed to acquire lock"))?;
-        errors_guard.push(e);
-        drop(errors_guard);
+    if raw.timed_out {
+        errors.push(CollectionError {
+            code: "COLLECTION_TIMEOUT".into(),
+            message: "Collection timed out".into(),
+            retryable: Some(false),
+            detail: None,
+        });
     }
 
-    // 收集结果（使用 lock 获取数据，避免 Arc::try_unwrap 因引用计数失败）
-    let fs_latencies: Vec<u64> = Arc::try_unwrap(fs_latencies)
-        .map(|m| m.into_inner().unwrap_or_default())
-        .unwrap_or_else(|arc| arc.lock().map(|m| m.clone()).unwrap_or_default());
-    let fs_ops: std::collections::HashMap<String, Vec<u64>> = Arc::try_unwrap(fs_ops)
-        .map(|m| m.into_inner().unwrap_or_default())
-        .unwrap_or_else(|arc| arc.lock().map(|m| m.clone()).unwrap_or_default());
-    let errors: Vec<CollectionError> = Arc::try_unwrap(errors)
-        .map(|m| m.into_inner().unwrap_or_default())
-        .unwrap_or_else(|arc| arc.lock().map(|m| m.clone()).unwrap_or_default());
+    if raw.status != "success" {
+        errors.push(CollectionError {
+            code: raw.status.clone(),
+            message: String::from_utf8_lossy(&raw.stderr).to_string(),
+            retryable: Some(false),
+            detail: None,
+        });
+    }
 
     let has_bpftrace_error = errors.iter().any(|e| {
         matches!(
             e.code.as_str(),
-            "BPFTRACE_EXIT_NONZERO" | "BPFTRACE_NO_OUTPUT" | "BPFTRACE_WAIT_FAILED"
+            "BPFTRACE_EXIT_NONZERO"
+                | "BPFTRACE_NO_OUTPUT"
+                | "BPFTRACE_WAIT_FAILED"
+                | "BPFTRACE_SCRIPT_LOAD_FAILED"
+                | "DAEMON_ERROR"
+                | "DAEMON_CANCELLED"
         )
     });
     let collection_status = if errors.is_empty() {
@@ -246,6 +244,15 @@ pub fn run_fs_stall_collect_poc(cfg: FsStallCollectorConfig) -> Result<Evidence,
         errors,
         collection_status,
     ))
+}
+
+/// 运行 bpftrace 文件系统卡顿采集探针
+///
+/// 最小实现方案：监控文件系统相关系统调用（read/write/open/sync等）的延迟
+/// 与 block_io 证据联动分析，可形成"文件系统卡顿与I/O"的关联结论
+pub fn run_fs_stall_collect_poc(cfg: FsStallCollectorConfig) -> Result<Evidence, PodflowError> {
+    let raw = run_fs_stall_collect_raw(&cfg)?;
+    parse_fs_stall_collect_output(cfg, raw)
 }
 
 // Internal helper used once to assemble Evidence; a dedicated struct would be
@@ -465,6 +472,7 @@ fn build_evidence(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::collector::CollectorRawOutput;
 
     fn make_test_cfg() -> FsStallCollectorConfig {
         FsStallCollectorConfig {
@@ -562,5 +570,73 @@ mod tests {
             "success",
         );
         assert!(evidence.top_calls.is_some());
+    }
+
+    #[test]
+    fn test_parse_fs_stall_success() {
+        let stdout = r#"
+{"type":"start"}
+{"type":"fs_stall","pid":1,"comm":"bash","fs_op":"read","syscall_name":"vfs_read","duration_us":1200,"ts_ms":1700000000000}
+{"type":"io_stall","pid":2,"comm":"kworker","fs_op":"io","duration_us":6000,"ts_ms":1700000000001}
+"#;
+        let raw = CollectorRawOutput {
+            stdout: stdout.to_string().into_bytes(),
+            stderr: Vec::new(),
+            status: "success".to_string(),
+            duration_ms: 100,
+            timed_out: false,
+        };
+        let evidence = parse_fs_stall_collect_output(make_test_cfg(), raw).unwrap();
+        assert_eq!(evidence.evidence_type, "fs_stall");
+        assert!(evidence.metric_summary.contains_key("fs_stall_p99_ms"));
+    }
+
+    #[test]
+    fn test_parse_fs_stall_error_status() {
+        let raw = CollectorRawOutput {
+            stdout: Vec::new(),
+            stderr: "bpftrace failed".to_string().into_bytes(),
+            status: "BPFTRACE_EXIT_NONZERO".to_string(),
+            duration_ms: 100,
+            timed_out: false,
+        };
+        let evidence = parse_fs_stall_collect_output(make_test_cfg(), raw).unwrap();
+        assert_eq!(evidence.collection.collection_status, "failed");
+    }
+
+    #[test]
+    fn test_parse_fs_stall_healthy_window_zero_events() {
+        let raw = CollectorRawOutput {
+            stdout: r#"{"type":"start"}
+{"type":"stats"}
+{"type":"end"}"#
+                .to_string()
+                .into_bytes(),
+            stderr: Vec::new(),
+            status: "success".to_string(),
+            duration_ms: 100,
+            timed_out: false,
+        };
+        let evidence = parse_fs_stall_collect_output(make_test_cfg(), raw).unwrap();
+        assert_eq!(evidence.collection.collection_status, "success");
+    }
+
+    #[test]
+    fn test_parse_fs_stall_no_output_status_is_failed() {
+        let raw = CollectorRawOutput {
+            stdout: Vec::new(),
+            stderr: "no output".to_string().into_bytes(),
+            status: "BPFTRACE_NO_OUTPUT".to_string(),
+            duration_ms: 100,
+            timed_out: false,
+        };
+        let evidence = parse_fs_stall_collect_output(make_test_cfg(), raw).unwrap();
+        assert_eq!(evidence.collection.collection_status, "failed");
+        assert!(!evidence.collection.errors.is_empty());
+        assert!(evidence
+            .collection
+            .errors
+            .iter()
+            .any(|e| e.code == "BPFTRACE_NO_OUTPUT"));
     }
 }

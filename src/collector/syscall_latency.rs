@@ -1,5 +1,6 @@
 use crate::collector::nri_mapping_v2::AttributionSource;
 use crate::collector::nri_mapping_v2::NriMappingTableV2;
+use crate::collector::CollectorRawOutput;
 use crate::types::error::PodflowError;
 use crate::types::evidence::*;
 use crate::types::evidence::{TopCall, TopCalls};
@@ -9,7 +10,7 @@ use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader};
 use std::process::{Command, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 pub struct SyscallCollectorConfig {
@@ -66,17 +67,10 @@ fn make_evidence_id(
     format!("{:x}", hasher.finalize())
 }
 
-/// 运行 bpftrace syscall 采集探针
-pub fn run_syscall_collect_poc(cfg: SyscallCollectorConfig) -> Result<Evidence, PodflowError> {
-    let scope_key = make_scope_key(
-        cfg.pod.as_ref().and_then(|p| p.uid.as_deref()),
-        cfg.cgroup_id.as_deref(),
-    );
-
-    let collection_id = uuid::Uuid::new_v4().to_string();
-    let probe_id = "syscall_latency.bt";
-
-    // 计算采集持续时间
+/// 运行 syscall_latency 采集的 raw 阶段：spawn sudo bpftrace、读输出、finalize。
+pub fn run_syscall_collect_raw(
+    cfg: &SyscallCollectorConfig,
+) -> Result<CollectorRawOutput, PodflowError> {
     let duration_ms = cfg.time_window.end_time_ms - cfg.time_window.start_time_ms;
     let duration_sec = (duration_ms / 1000).clamp(1, 60) as u64;
 
@@ -84,13 +78,6 @@ pub fn run_syscall_collect_poc(cfg: SyscallCollectorConfig) -> Result<Evidence, 
         "scripts/bpftrace/templates/syscall_latency.bt",
     );
 
-    // 存储采集结果
-    let syscall_stats: Arc<Mutex<HashMap<String, Vec<u64>>>> = Arc::new(Mutex::new(HashMap::new()));
-    let errors = Arc::new(Mutex::new(Vec::<CollectionError>::new()));
-
-    let stats_clone = syscall_stats.clone();
-
-    // 启动 bpftrace 采集
     let mut child = match Command::new("sudo")
         .args(["bpftrace", &script_path])
         .stdout(Stdio::piped())
@@ -99,32 +86,13 @@ pub fn run_syscall_collect_poc(cfg: SyscallCollectorConfig) -> Result<Evidence, 
     {
         Ok(c) => c,
         Err(e) => {
-            let mut errors_guard = errors
-                .lock()
-                .map_err(|_| PodflowError::lock_error("Failed to acquire lock"))?;
-            errors_guard.push(CollectionError {
-                code: "BPFTRACE_SCRIPT_LOAD_FAILED".into(),
-                message: format!("Failed to start bpftrace: {}", e),
-                retryable: Some(false),
-                detail: None,
+            return Ok(CollectorRawOutput {
+                stdout: Vec::new(),
+                stderr: format!("Failed to start bpftrace: {}", e).into_bytes(),
+                status: "BPFTRACE_SCRIPT_LOAD_FAILED".to_string(),
+                duration_ms: 0,
+                timed_out: false,
             });
-            drop(errors_guard);
-            // 错误路径：安全获取数据
-            let stats: std::collections::HashMap<String, Vec<u64>> = Arc::try_unwrap(stats_clone)
-                .map(|m| m.into_inner().unwrap_or_default())
-                .unwrap_or_else(|arc| arc.lock().map(|m| m.clone()).unwrap_or_default());
-            let errors: Vec<CollectionError> = Arc::try_unwrap(errors)
-                .map(|m| m.into_inner().unwrap_or_default())
-                .unwrap_or_else(|arc| arc.lock().map(|m| m.clone()).unwrap_or_default());
-            return Ok(build_evidence(
-                cfg,
-                scope_key,
-                collection_id,
-                probe_id,
-                stats,
-                errors,
-                "failed",
-            ));
         }
     };
 
@@ -134,28 +102,83 @@ pub fn run_syscall_collect_poc(cfg: SyscallCollectorConfig) -> Result<Evidence, 
         .ok_or_else(|| PodflowError::internal("Failed to capture stdout"))?;
     let reader = BufReader::new(stdout);
 
-    // 采集超时控制
     let start_time = Instant::now();
     let timeout = Duration::from_secs(duration_sec);
 
-    // 解析 bpftrace 输出
+    let mut lines = Vec::new();
     let mut saw_control_line = false;
     let mut timed_out = false;
+
     for line in reader.lines() {
         if start_time.elapsed() > timeout {
             timed_out = true;
             break;
         }
-
-        let line_str = match line {
-            Ok(l) => l,
+        match line {
+            Ok(l) => {
+                if let Ok(event) = serde_json::from_str::<BpftraceSyscallEvent>(&l) {
+                    if crate::collector::bpftrace_adapter::is_control_event_type(&event.event_type)
+                    {
+                        saw_control_line = true;
+                    }
+                }
+                lines.push(l);
+            }
             Err(_) => continue,
-        };
+        }
+    }
 
-        // 解析 JSON 输出
-        if let Ok(event) = serde_json::from_str::<BpftraceSyscallEvent>(&line_str) {
+    let stdout = lines.join("\n").into_bytes();
+    let parsed_count = lines.len();
+
+    let finalize_result = crate::collector::bpftrace_adapter::finalize_bpftrace_child(
+        child,
+        parsed_count,
+        saw_control_line,
+        timed_out,
+    );
+
+    let duration_ms = start_time.elapsed().as_millis() as u64;
+
+    match finalize_result {
+        Ok(stderr_lines) => Ok(CollectorRawOutput {
+            stdout,
+            stderr: stderr_lines.join("\n").into_bytes(),
+            status: "success".to_string(),
+            duration_ms,
+            timed_out,
+        }),
+        Err(e) => Ok(CollectorRawOutput {
+            stdout,
+            stderr: e.message.clone().into_bytes(),
+            status: e.code.clone(),
+            duration_ms,
+            timed_out,
+        }),
+    }
+}
+
+/// 解析 syscall_latency 采集输出并构造 Evidence（纯函数）。
+pub fn parse_syscall_collect_output(
+    cfg: SyscallCollectorConfig,
+    raw: CollectorRawOutput,
+) -> Result<Evidence, PodflowError> {
+    let scope_key = make_scope_key(
+        cfg.pod.as_ref().and_then(|p| p.uid.as_deref()),
+        cfg.cgroup_id.as_deref(),
+    );
+    let collection_id = uuid::Uuid::new_v4().to_string();
+    let probe_id = "syscall_latency.bt";
+
+    let mut syscall_stats: HashMap<String, Vec<u64>> = HashMap::new();
+    let mut errors: Vec<CollectionError> = Vec::new();
+
+    for line in String::from_utf8_lossy(&raw.stdout).lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        if let Ok(event) = serde_json::from_str::<BpftraceSyscallEvent>(line) {
             if crate::collector::bpftrace_adapter::is_control_event_type(&event.event_type) {
-                saw_control_line = true;
                 continue;
             }
             if event.event_type.as_str() == "syscall_exit" {
@@ -164,50 +187,39 @@ pub fn run_syscall_collect_poc(cfg: SyscallCollectorConfig) -> Result<Evidence, 
                         .syscall_name
                         .or_else(|| event.syscall_id.map(|id| format!("syscall_{id}")))
                         .unwrap_or_else(|| "unknown".to_string());
-                    let mut stats = stats_clone
-                        .lock()
-                        .map_err(|_| PodflowError::lock_error("Failed to acquire lock"))?;
-                    stats
-                        .entry(call_name)
-                        .or_insert_with(Vec::new)
-                        .push(latency);
+                    syscall_stats.entry(call_name).or_default().push(latency);
                 }
             }
         }
     }
 
-    // 停止 bpftrace 并校验退出状态（仅因到达窗口 deadline 而 break 时视为预期停止）
-    let parsed_count: usize = syscall_stats
-        .lock()
-        .map_err(|_| PodflowError::lock_error("Failed to acquire lock"))?
-        .values()
-        .map(|v| v.len())
-        .sum();
-    if let Err(e) = crate::collector::bpftrace_adapter::finalize_bpftrace_child(
-        child,
-        parsed_count,
-        saw_control_line,
-        timed_out,
-    ) {
-        let mut errors_guard = errors
-            .lock()
-            .map_err(|_| PodflowError::lock_error("Failed to acquire lock"))?;
-        errors_guard.push(e);
-        drop(errors_guard);
+    if raw.timed_out {
+        errors.push(CollectionError {
+            code: "COLLECTION_TIMEOUT".into(),
+            message: "Collection timed out".into(),
+            retryable: Some(false),
+            detail: None,
+        });
     }
 
-    // 收集结果（使用 lock 获取数据，避免 Arc::try_unwrap 因引用计数失败）
-    let syscall_stats: std::collections::HashMap<String, Vec<u64>> = Arc::try_unwrap(syscall_stats)
-        .map(|m| m.into_inner().unwrap_or_default())
-        .unwrap_or_else(|arc| arc.lock().map(|m| m.clone()).unwrap_or_default());
-    let errors: Vec<CollectionError> = Arc::try_unwrap(errors)
-        .map(|m| m.into_inner().unwrap_or_default())
-        .unwrap_or_else(|arc| arc.lock().map(|m| m.clone()).unwrap_or_default());
+    if raw.status != "success" {
+        errors.push(CollectionError {
+            code: raw.status.clone(),
+            message: String::from_utf8_lossy(&raw.stderr).to_string(),
+            retryable: Some(false),
+            detail: None,
+        });
+    }
 
     let has_bpftrace_error = errors.iter().any(|e| {
         matches!(
             e.code.as_str(),
-            "BPFTRACE_EXIT_NONZERO" | "BPFTRACE_NO_OUTPUT" | "BPFTRACE_WAIT_FAILED"
+            "BPFTRACE_EXIT_NONZERO"
+                | "BPFTRACE_NO_OUTPUT"
+                | "BPFTRACE_WAIT_FAILED"
+                | "BPFTRACE_SCRIPT_LOAD_FAILED"
+                | "DAEMON_ERROR"
+                | "DAEMON_CANCELLED"
         )
     });
     let collection_status = if errors.is_empty() {
@@ -227,6 +239,12 @@ pub fn run_syscall_collect_poc(cfg: SyscallCollectorConfig) -> Result<Evidence, 
         errors,
         collection_status,
     ))
+}
+
+/// 运行 bpftrace syscall 采集探针
+pub fn run_syscall_collect_poc(cfg: SyscallCollectorConfig) -> Result<Evidence, PodflowError> {
+    let raw = run_syscall_collect_raw(&cfg)?;
+    parse_syscall_collect_output(cfg, raw)
 }
 
 fn build_evidence(
@@ -426,11 +444,10 @@ fn build_evidence(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::collector::CollectorRawOutput;
 
     #[test]
     fn test_syscall_exit_with_id_only() {
-        // Real output from scripts/bpftrace/templates/syscall_latency.bt syscall_exit probe.
-        // Contains syscall_id but no syscall_name.
         let line = r#"{"type":"syscall_exit","pid":1234,"comm":"app","syscall_id":7,"duration_us":250,"ret":0,"ts_ms":1700000001}"#;
         let event: BpftraceSyscallEvent =
             serde_json::from_str(line).expect("deserialize syscall_exit with id");
@@ -448,7 +465,6 @@ mod tests {
 
     #[test]
     fn test_legacy_syscall_exit_with_name() {
-        // Backward-compatible output that already includes syscall_name.
         let line = r#"{"type":"syscall_exit","pid":1234,"comm":"app","syscall_name":"read","syscall_id":0,"duration_us":150,"ret":0,"ts_ms":1700000002}"#;
         let event: BpftraceSyscallEvent =
             serde_json::from_str(line).expect("deserialize syscall_exit with name");
@@ -464,7 +480,6 @@ mod tests {
 
     #[test]
     fn test_non_syscall_event_ignored() {
-        // Stats output line should deserialize without panic and not be treated as syscall_exit.
         let line = r#"{"type":"stats","ts_ms":1700000003}"#;
         let event: BpftraceSyscallEvent =
             serde_json::from_str(line).expect("deserialize stats event");
@@ -525,12 +540,81 @@ mod tests {
             vec![],
             "success",
         );
-        // Global p99 index = (50 * 99 / 100).min(49) = 49 -> 5000 us = 5.0 ms
         assert_eq!(
             evidence.metric_summary.get("syscall_latency_p99_ms"),
             Some(&5.0)
         );
         let top = evidence.top_calls.unwrap();
         assert_eq!(top.by_call[0].p99_latency_ms, Some(5.0));
+    }
+
+    #[test]
+    fn test_parse_syscall_success() {
+        let stdout = r#"
+{"type":"start"}
+{"type":"syscall_exit","pid":1,"comm":"app","syscall_name":"read","duration_us":2500,"ts_ms":1700000001}
+{"type":"syscall_exit","pid":1,"comm":"app","syscall_name":"read","duration_us":1500,"ts_ms":1700000002}
+"#;
+        let raw = CollectorRawOutput {
+            stdout: stdout.to_string().into_bytes(),
+            stderr: Vec::new(),
+            status: "success".to_string(),
+            duration_ms: 100,
+            timed_out: false,
+        };
+        let evidence = parse_syscall_collect_output(make_test_config(), raw).unwrap();
+        assert_eq!(evidence.evidence_type, "syscall_latency");
+        assert!(evidence
+            .metric_summary
+            .contains_key("syscall_latency_p99_ms"));
+    }
+
+    #[test]
+    fn test_parse_syscall_error_status() {
+        let raw = CollectorRawOutput {
+            stdout: Vec::new(),
+            stderr: "bpftrace failed".to_string().into_bytes(),
+            status: "BPFTRACE_EXIT_NONZERO".to_string(),
+            duration_ms: 100,
+            timed_out: false,
+        };
+        let evidence = parse_syscall_collect_output(make_test_config(), raw).unwrap();
+        assert_eq!(evidence.collection.collection_status, "failed");
+    }
+
+    #[test]
+    fn test_parse_syscall_healthy_window_zero_events() {
+        let raw = CollectorRawOutput {
+            stdout: r#"{"type":"start"}
+{"type":"stats"}
+{"type":"end"}"#
+                .to_string()
+                .into_bytes(),
+            stderr: Vec::new(),
+            status: "success".to_string(),
+            duration_ms: 100,
+            timed_out: false,
+        };
+        let evidence = parse_syscall_collect_output(make_test_config(), raw).unwrap();
+        assert_eq!(evidence.collection.collection_status, "success");
+    }
+
+    #[test]
+    fn test_parse_syscall_no_output_status_is_failed() {
+        let raw = CollectorRawOutput {
+            stdout: Vec::new(),
+            stderr: "no output".to_string().into_bytes(),
+            status: "BPFTRACE_NO_OUTPUT".to_string(),
+            duration_ms: 100,
+            timed_out: false,
+        };
+        let evidence = parse_syscall_collect_output(make_test_config(), raw).unwrap();
+        assert_eq!(evidence.collection.collection_status, "failed");
+        assert!(!evidence.collection.errors.is_empty());
+        assert!(evidence
+            .collection
+            .errors
+            .iter()
+            .any(|e| e.code == "BPFTRACE_NO_OUTPUT"));
     }
 }

@@ -30,6 +30,7 @@ use podflow::collector::nri_mapping_v2::{
     NriContainerInfo, NriEvent, NriMappingTableV2, NriPodEvent,
 };
 use podflow::collector::nri_v3::{NriV3, NriV3Config};
+use podflow::collector::runtime::CollectorRuntime;
 use podflow::diagnosis::rule_manager::RuleManager;
 use podflow::publisher::ResultPublisher;
 
@@ -43,6 +44,7 @@ fn create_trigger_state(nri_table: Arc<NriMappingTableV2>) -> TriggerState {
         ai_queue: None,
         ai_adapter: None,
         publisher: Arc::new(ResultPublisher::new(temp_dir.to_str().unwrap())),
+        collector: Arc::new(CollectorRuntime::new_in_process()),
     }
 }
 

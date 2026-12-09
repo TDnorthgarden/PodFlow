@@ -12,10 +12,73 @@ use std::sync::{Arc, RwLock};
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 
+/// 判断 scope 是否为空（节点级 / 无 pod/cgroup 维度）。
+///
+/// 当所有证据的 `scope.pod.uid` 与 `scope.cgroup_id` 均为 None 时，
+/// 认为没有可用于精确去重的容器维度，需要避免塌缩到同一个 dedup_key。
+fn is_empty_scope(evidences: &[Evidence]) -> bool {
+    if evidences.is_empty() {
+        return false;
+    }
+    evidences.iter().all(|e| {
+        let pod_uid_empty = e.scope.pod.as_ref().and_then(|p| p.uid.as_ref()).is_none();
+        let cgroup_empty = e.scope.cgroup_id.as_ref().is_none();
+        pod_uid_empty && cgroup_empty
+    })
+}
+
+/// 解析诊断结果与证据中的 scope 维度，用于生成稳定的去重键。
+///
+/// 优先顺序：
+/// 1. `diagnosis.evidence_refs` 中 `role == "primary"` 的 `scope_key`；
+/// 2. `evidences` 中第一条非空 `scope.scope_key`；
+/// 3. 如果 scope 维度为空（pod_uid/cgroup_id 全 None），回退到 `diagnosis.task_id`
+///    并记录 warn，返回 None 表示不进行抑制（节点级语义）。
+/// 4. 否则回退到 `diagnosis.task_id` 并返回 Some。
+fn resolve_scope_key(diagnosis: &DiagnosisResult, evidences: &[Evidence]) -> Option<String> {
+    // 1. 空 scope：节点级诊断，不抑制
+    if is_empty_scope(evidences) {
+        warn!(
+            "Empty scope for diagnosis {}, falling back to task_id without suppression",
+            diagnosis.task_id
+        );
+        return None;
+    }
+
+    // 2. 优先使用 primary 证据的 scope_key
+    if let Some(primary_key) = diagnosis
+        .evidence_refs
+        .iter()
+        .find(|e| e.role.as_deref() == Some("primary"))
+        .and_then(|e| e.scope_key.as_ref())
+        .filter(|s| !s.is_empty())
+    {
+        return Some(primary_key.clone());
+    }
+
+    // 3. 否则取 evidences 中第一条非空 scope_key
+    if let Some(scope_key) = evidences
+        .iter()
+        .map(|e| &e.scope.scope_key)
+        .find(|s| !s.is_empty())
+    {
+        return Some(scope_key.clone());
+    }
+
+    // 4. 回退到 task_id
+    warn!(
+        "No primary scope_key found for diagnosis {}, falling back to task_id for dedup",
+        diagnosis.task_id
+    );
+    Some(diagnosis.task_id.clone())
+}
+
 /// 告警规则引擎
 pub struct AlertRuleEngine {
     /// 规则配置
     rules: Vec<AlertRule>,
+    /// 是否显式配置了规则（用于区分默认空状态与显式空规则文件）
+    configured: bool,
     /// 活跃告警缓存（用于去重和抑制）
     active_alerts: Arc<RwLock<HashMap<String, AlertInstance>>>,
     /// 告警历史（用于恢复检测）
@@ -29,6 +92,18 @@ impl AlertRuleEngine {
     pub fn new(rules: Vec<AlertRule>) -> Self {
         Self {
             rules,
+            configured: false,
+            active_alerts: Arc::new(RwLock::new(HashMap::new())),
+            alert_history: Arc::new(RwLock::new(Vec::new())),
+            max_history_size: 1000,
+        }
+    }
+
+    /// 创建带显式配置标志的规则引擎
+    pub fn new_with_configured(rules: Vec<AlertRule>, configured: bool) -> Self {
+        Self {
+            rules,
+            configured,
             active_alerts: Arc::new(RwLock::new(HashMap::new())),
             alert_history: Arc::new(RwLock::new(Vec::new())),
             max_history_size: 1000,
@@ -40,10 +115,35 @@ impl AlertRuleEngine {
         Self::new(config.rules)
     }
 
+    /// 从配置创建引擎，并保留是否显式配置的标志
+    pub fn from_config_with_configured(config: AlertRuleConfig, configured: bool) -> Self {
+        Self::new_with_configured(config.rules, configured)
+    }
+
+    /// 返回规则引擎是否配置了可评估的规则。
+    ///
+    /// 规则非空，或者构造时显式标记为已配置（如空规则文件），均视为已配置。
+    pub fn rules_configured(&self) -> bool {
+        self.configured || !self.rules.is_empty()
+    }
+
     /// 更新规则（热更新支持）
     pub fn update_rules(&mut self, rules: Vec<AlertRule>) {
         self.rules = rules;
         info!("Alert rules updated: {} rules", self.rules.len());
+    }
+
+    /// 更新规则并同步更新 configured 标志。
+    ///
+    /// 用于 SIGHUP 热重载，避免显式空规则文件热更后 `configured` 被丢弃。
+    pub fn update_rules_with_configured(&mut self, rules: Vec<AlertRule>, configured: bool) {
+        self.rules = rules;
+        self.configured = configured;
+        info!(
+            "Alert rules updated: {} rules, configured={}",
+            self.rules.len(),
+            self.configured
+        );
     }
 
     /// 评估诊断结果，生成告警
@@ -103,11 +203,21 @@ impl AlertRuleEngine {
             return Ok(AlertEvaluationResult::NotFiring);
         }
 
-        // 生成去重键
-        let dedup_key = AlertInstance::generate_dedup_key(&rule.rule_id, &diagnosis.task_id);
+        // 生成基于 scope 的去重键
+        let scope_key = resolve_scope_key(diagnosis, evidences);
+        let (dedup_key, suppressible) = match scope_key {
+            Some(ref key) => (
+                AlertInstance::generate_scoped_dedup_key(&rule.rule_id, key),
+                true,
+            ),
+            None => (
+                AlertInstance::generate_scoped_dedup_key(&rule.rule_id, &diagnosis.task_id),
+                false,
+            ),
+        };
 
-        // 检查是否已有活跃告警（抑制）
-        {
+        // 检查是否已有活跃告警（抑制）。空 scope 不抑制。
+        if suppressible {
             let active = read_rwlock(self.active_alerts.read(), "Failed to read active alerts")?;
             if let Some(existing) = active.get(&dedup_key) {
                 if existing.is_in_suppress_window(rule.suppress_window_secs) {
@@ -119,8 +229,8 @@ impl AlertRuleEngine {
         // 生成告警实例
         let alert = self.create_alert_instance(rule, diagnosis, evidences, &dedup_key);
 
-        // 添加到活跃告警缓存
-        {
+        // 添加到活跃告警缓存（仅在有明确 scope 时抑制）
+        if suppressible {
             let mut active =
                 write_rwlock(self.active_alerts.write(), "Failed to write active alerts")?;
             active.insert(dedup_key.clone(), alert.clone());
@@ -302,6 +412,7 @@ impl AlertRuleEngine {
             labels,
             evidence_refs,
             dedup_key: dedup_key.to_string(),
+            channels: rule.channels.clone(),
         }
     }
 
@@ -439,6 +550,19 @@ impl AlertRuleEngine {
         }
     }
 
+    /// 释放指定 dedup_key 的抑制窗口。
+    ///
+    /// 当所有推送渠道都失败时调用，避免全渠道失败仍占用抑制窗口导致告警丢失。
+    pub fn release_suppression(&self, dedup_key: &str) -> Result<bool> {
+        let mut active = write_rwlock(self.active_alerts.write(), "Failed to write active alerts")?;
+        if active.remove(dedup_key).is_some() {
+            info!("Released suppression for {}", dedup_key);
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
     /// 清理过期告警
     pub fn cleanup_expired_alerts(&self, max_age_secs: u64) -> Result<usize> {
         let now = chrono::Utc::now().timestamp();
@@ -458,7 +582,7 @@ impl AlertRuleEngine {
     }
 }
 
-/// 默认规则配置
+/// 解析诊断结果与证据中的 scope 维度，用于生成稳定的去重键。
 pub fn default_alert_rules() -> AlertRuleConfig {
     let mut config = AlertRuleConfig::new();
 
@@ -820,5 +944,284 @@ mod tests {
         assert!(results
             .iter()
             .any(|r| matches!(r, AlertEvaluationResult::Firing(_))));
+    }
+
+    fn scope_diagnosis(task_id: &str, scope_key: Option<&str>) -> DiagnosisResult {
+        DiagnosisResult {
+            schema_version: "diagnosis.v0.2".to_string(),
+            task_id: task_id.to_string(),
+            status: DiagnosisStatus::Done,
+            runtime: None,
+            trigger: crate::types::diagnosis::TriggerInfo {
+                trigger_type: "manual".to_string(),
+                trigger_reason: "test".to_string(),
+                trigger_time_ms: 1000,
+                matched_condition: None,
+                event_type: None,
+            },
+            evidence_refs: vec![crate::types::diagnosis::EvidenceRef {
+                evidence_id: "e1".to_string(),
+                evidence_type: Some("cpu".to_string()),
+                scope_key: scope_key.map(|s| s.to_string()),
+                role: Some("primary".to_string()),
+            }],
+            conclusions: vec![Conclusion {
+                conclusion_id: "c1".to_string(),
+                title: "CPU资源争抢严重".to_string(),
+                confidence: 0.92,
+                evidence_strength: crate::types::diagnosis::EvidenceStrength::High,
+                severity: Some(9),
+                details: None,
+            }],
+            recommendations: vec![],
+            traceability: crate::types::diagnosis::Traceability {
+                references: vec![],
+                engine_version: None,
+            },
+            ai: None,
+        }
+    }
+
+    #[test]
+    fn test_same_scope_suppresses_second_alert() {
+        let rule = AlertRule::new(
+            "cpu-rule",
+            "CPU Alert",
+            AlertCondition::ConclusionMatch {
+                conclusion_pattern: "CPU*".to_string(),
+                min_confidence: 0.8,
+            },
+            AlertSeverity::Critical,
+        )
+        .with_channels(vec!["webhook".to_string()]);
+        let engine = AlertRuleEngine::new(vec![rule]);
+
+        let diagnosis1 = scope_diagnosis("task-1", Some("scope-a"));
+        let diagnosis2 = scope_diagnosis("task-2", Some("scope-a"));
+
+        let r1 = engine.evaluate(&diagnosis1, &[]).unwrap();
+        assert!(r1
+            .iter()
+            .any(|r| matches!(r, AlertEvaluationResult::Firing(_))));
+
+        let r2 = engine.evaluate(&diagnosis2, &[]).unwrap();
+        assert!(r2
+            .iter()
+            .any(|r| matches!(r, AlertEvaluationResult::Suppressed(_))));
+    }
+
+    #[test]
+    fn test_window_expires_then_firing_again() {
+        // 使用 0 秒抑制窗口模拟窗口外再次触发
+        let mut zero_rule = AlertRule::new(
+            "cpu-rule",
+            "CPU Alert",
+            AlertCondition::ConclusionMatch {
+                conclusion_pattern: "CPU*".to_string(),
+                min_confidence: 0.8,
+            },
+            AlertSeverity::Critical,
+        )
+        .with_channels(vec!["webhook".to_string()]);
+        zero_rule.suppress_window_secs = 0;
+        let mut engine = AlertRuleEngine::new(vec![]);
+        engine.update_rules(vec![zero_rule]);
+
+        let diagnosis = scope_diagnosis("task-1", Some("scope-a"));
+        let r1 = engine.evaluate(&diagnosis, &[]).unwrap();
+        assert!(r1
+            .iter()
+            .any(|r| matches!(r, AlertEvaluationResult::Firing(_))));
+
+        let r2 = engine.evaluate(&diagnosis, &[]).unwrap();
+        assert!(r2
+            .iter()
+            .any(|r| matches!(r, AlertEvaluationResult::Firing(_))));
+    }
+
+    #[test]
+    fn test_different_scope_no_suppress() {
+        let rule = AlertRule::new(
+            "cpu-rule",
+            "CPU Alert",
+            AlertCondition::ConclusionMatch {
+                conclusion_pattern: "CPU*".to_string(),
+                min_confidence: 0.8,
+            },
+            AlertSeverity::Critical,
+        )
+        .with_channels(vec!["webhook".to_string()]);
+        let engine = AlertRuleEngine::new(vec![rule]);
+
+        let diagnosis1 = scope_diagnosis("task-1", Some("scope-a"));
+        let diagnosis2 = scope_diagnosis("task-2", Some("scope-b"));
+
+        let r1 = engine.evaluate(&diagnosis1, &[]).unwrap();
+        assert!(r1
+            .iter()
+            .any(|r| matches!(r, AlertEvaluationResult::Firing(_))));
+
+        let r2 = engine.evaluate(&diagnosis2, &[]).unwrap();
+        assert!(r2
+            .iter()
+            .any(|r| matches!(r, AlertEvaluationResult::Firing(_))));
+    }
+
+    #[test]
+    fn test_no_scope_fallback_to_task_id() {
+        let rule = AlertRule::new(
+            "cpu-rule",
+            "CPU Alert",
+            AlertCondition::ConclusionMatch {
+                conclusion_pattern: "CPU*".to_string(),
+                min_confidence: 0.8,
+            },
+            AlertSeverity::Critical,
+        )
+        .with_channels(vec!["webhook".to_string()]);
+        let engine = AlertRuleEngine::new(vec![rule]);
+
+        let diagnosis1 = scope_diagnosis("task-1", None);
+        let diagnosis2 = scope_diagnosis("task-2", None);
+
+        let r1 = engine.evaluate(&diagnosis1, &[]).unwrap();
+        assert!(r1
+            .iter()
+            .any(|r| matches!(r, AlertEvaluationResult::Firing(_))));
+
+        // 无 scope 时回退 task_id，不同 task 不应抑制
+        let r2 = engine.evaluate(&diagnosis2, &[]).unwrap();
+        assert!(r2
+            .iter()
+            .any(|r| matches!(r, AlertEvaluationResult::Firing(_))));
+    }
+
+    use crate::types::evidence::{Attribution, CollectionMeta, Evidence, Scope, TimeWindow};
+
+    /// 真实形态的空 scope 证据：scope_key 为 sha256("|") 常量，但 pod/cgroup 维度为空。
+    fn real_empty_scope_evidence(task_id: &str) -> Evidence {
+        Evidence {
+            schema_version: "evidence.v0.2".to_string(),
+            task_id: task_id.to_string(),
+            evidence_id: "e1".to_string(),
+            evidence_type: "cpu".to_string(),
+            collection: CollectionMeta {
+                collection_id: "c1".to_string(),
+                collection_status: "done".to_string(),
+                probe_id: String::new(),
+                errors: vec![],
+            },
+            time_window: TimeWindow {
+                start_time_ms: 0,
+                end_time_ms: 1000,
+                collection_interval_ms: None,
+            },
+            scope: Scope {
+                pod: None,
+                container_id: None,
+                cgroup_id: None,
+                pid_scope: None,
+                scope_key: "cbe5cfdf7c2118a9c3d78ef1d684f3afa089201352886449a06a6511cfef74a7"
+                    .to_string(),
+                network_target: None,
+            },
+            selection: None,
+            metric_summary: std::collections::HashMap::new(),
+            events_topology: vec![],
+            top_calls: None,
+            attribution: Attribution {
+                status: "done".to_string(),
+                confidence: None,
+                source: None,
+                mapping_version: None,
+            },
+        }
+    }
+
+    #[test]
+    fn test_empty_scope_no_suppression() {
+        let rule = AlertRule::new(
+            "cpu-rule",
+            "CPU Alert",
+            AlertCondition::ConclusionMatch {
+                conclusion_pattern: "CPU*".to_string(),
+                min_confidence: 0.8,
+            },
+            AlertSeverity::Critical,
+        )
+        .with_channels(vec!["webhook".to_string()]);
+        let engine = AlertRuleEngine::new(vec![rule]);
+
+        // 真实形态的空 scope 证据：pod/cgroup 全 None，但 scope_key 为 sha256("|")
+        let diagnosis = scope_diagnosis(
+            "task-1",
+            Some("cbe5cfdf7c2118a9c3d78ef1d684f3afa089201352886449a06a6511cfef74a7"),
+        );
+        let evidences = vec![real_empty_scope_evidence("task-1")];
+
+        let r1 = engine.evaluate(&diagnosis, &evidences).unwrap();
+        assert!(r1
+            .iter()
+            .any(|r| matches!(r, AlertEvaluationResult::Firing(_))));
+
+        // 同一 task 的空 scope 诊断不应被抑制
+        let r2 = engine.evaluate(&diagnosis, &evidences).unwrap();
+        assert!(r2
+            .iter()
+            .any(|r| matches!(r, AlertEvaluationResult::Firing(_))));
+    }
+
+    #[test]
+    fn test_release_suppression_allows_refire() {
+        let mut rule = AlertRule::new(
+            "cpu-rule",
+            "CPU Alert",
+            AlertCondition::ConclusionMatch {
+                conclusion_pattern: "CPU*".to_string(),
+                min_confidence: 0.8,
+            },
+            AlertSeverity::Critical,
+        )
+        .with_channels(vec!["webhook".to_string()]);
+        rule.suppress_window_secs = 3600;
+        let engine = AlertRuleEngine::new(vec![rule]);
+
+        let diagnosis = scope_diagnosis("task-1", Some("scope-a"));
+        let r1 = engine.evaluate(&diagnosis, &[]).unwrap();
+        assert!(r1
+            .iter()
+            .any(|r| matches!(r, AlertEvaluationResult::Firing(_))));
+
+        let r2 = engine.evaluate(&diagnosis, &[]).unwrap();
+        assert!(r2
+            .iter()
+            .any(|r| matches!(r, AlertEvaluationResult::Suppressed(_))));
+
+        let dedup_key = format!("cpu-rule-{}", "scope-a");
+        assert!(engine.release_suppression(&dedup_key).unwrap());
+
+        let r3 = engine.evaluate(&diagnosis, &[]).unwrap();
+        assert!(r3
+            .iter()
+            .any(|r| matches!(r, AlertEvaluationResult::Firing(_))));
+    }
+
+    #[test]
+    fn test_update_rules_with_configured_preserves_flag() {
+        let mut engine = AlertRuleEngine::new_with_configured(vec![], false);
+        assert!(!engine.rules_configured());
+        engine.update_rules_with_configured(vec![], true);
+        assert!(engine.rules_configured());
+    }
+
+    #[test]
+    fn test_configured_empty_engine_fails_closed() {
+        let engine = AlertRuleEngine::new_with_configured(vec![], true);
+        assert!(engine.rules_configured());
+        let diagnosis = scope_diagnosis("task-1", Some("scope-a"));
+        let results = engine.evaluate(&diagnosis, &[]).unwrap();
+        assert!(results
+            .iter()
+            .all(|r| matches!(r, AlertEvaluationResult::NotFiring)));
     }
 }

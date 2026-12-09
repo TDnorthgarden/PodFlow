@@ -1,10 +1,11 @@
 use crate::api::blocking::spawn_blocking_collect;
-use crate::collector::block_io::{run_block_io_collect_poc, BlockIoCollectorConfig};
+use crate::collector::block_io::BlockIoCollectorConfig;
 use crate::collector::cgroup_contention::{collect_from_base_path, CgroupContentionConfig};
-use crate::collector::fs_stall::{run_fs_stall_collect_poc, FsStallCollectorConfig};
-use crate::collector::network::{run_network_collect_poc, NetworkCollectorConfig};
+use crate::collector::fs_stall::FsStallCollectorConfig;
+use crate::collector::network::NetworkCollectorConfig;
 use crate::collector::nri_mapping_v2::NriMappingTableV2;
-use crate::collector::syscall_latency::{run_syscall_collect_poc, SyscallCollectorConfig};
+use crate::collector::runtime::CollectorRuntime;
+use crate::collector::syscall_latency::SyscallCollectorConfig;
 use crate::diagnosis::rule_manager::RuleManager;
 use crate::publisher::ResultPublisher;
 use crate::types::error::PodflowError;
@@ -104,6 +105,8 @@ pub struct ConditionTrigger {
     triggered_records: Arc<Mutex<HashMap<String, i64>>>,
     /// 冷却期（毫秒）- 同一条件在冷却期内不重复触发
     cooldown_ms: i64,
+    /// 采集器运行时
+    collector: Arc<CollectorRuntime>,
 }
 
 impl ConditionTrigger {
@@ -113,6 +116,7 @@ impl ConditionTrigger {
         nri_table: Option<Arc<NriMappingTableV2>>,
         rule_manager: Arc<RuleManager>,
         publisher: Arc<ResultPublisher>,
+        collector: Arc<CollectorRuntime>,
     ) -> Self {
         Self {
             config,
@@ -121,6 +125,7 @@ impl ConditionTrigger {
             publisher,
             triggered_records: Arc::new(Mutex::new(HashMap::new())),
             cooldown_ms: 60000, // 默认 60 秒冷却期
+            collector,
         }
     }
 
@@ -192,9 +197,7 @@ impl ConditionTrigger {
                         nri_table: self.nri_table.clone(),
                         target_pids: None,
                     };
-                    let evidence =
-                        spawn_blocking_collect(move || Ok(run_network_collect_poc(network_cfg)?))
-                            .await?;
+                    let evidence = self.collector.collect_network(network_cfg).await?;
                     evidences.push(evidence);
                 }
                 "block_io" => {
@@ -213,9 +216,7 @@ impl ConditionTrigger {
                         nri_table: self.nri_table.clone(),
                         target_pids: None,
                     };
-                    let evidence =
-                        spawn_blocking_collect(move || Ok(run_block_io_collect_poc(block_io_cfg)?))
-                            .await?;
+                    let evidence = self.collector.collect_block_io(block_io_cfg).await?;
                     evidences.push(evidence);
                 }
                 "syscall_latency" => {
@@ -229,9 +230,7 @@ impl ConditionTrigger {
                         requested_events: vec!["syscall_latency_spike".into()],
                         nri_table: self.nri_table.clone(),
                     };
-                    let evidence =
-                        spawn_blocking_collect(move || Ok(run_syscall_collect_poc(syscall_cfg)?))
-                            .await?;
+                    let evidence = self.collector.collect_syscall_latency(syscall_cfg).await?;
                     evidences.push(evidence);
                 }
                 "fs_stall" => {
@@ -245,9 +244,7 @@ impl ConditionTrigger {
                         requested_events: vec!["fs_stall_spike".into()],
                         nri_table: self.nri_table.clone(),
                     };
-                    let evidence =
-                        spawn_blocking_collect(move || Ok(run_fs_stall_collect_poc(fs_stall_cfg)?))
-                            .await?;
+                    let evidence = self.collector.collect_fs_stall(fs_stall_cfg).await?;
                     evidences.push(evidence);
                 }
                 "cgroup_contention" => {
@@ -341,8 +338,12 @@ impl ConditionTrigger {
                 // 发布告警（异步，仅推送告警，本地文件已在 spawn_blocking 中写入）
                 let publisher = Arc::clone(&self.publisher);
                 let diagnosis_for_alert = diagnosis.clone();
+                let evidences_for_alert = evidences.clone();
                 tokio::spawn(async move {
-                    if let Err(e) = publisher.push_alerts_only(&diagnosis_for_alert).await {
+                    if let Err(e) = publisher
+                        .push_alerts_only(&diagnosis_for_alert, &evidences_for_alert)
+                        .await
+                    {
                         tracing::warn!("Failed to publish alert: {:?}", e);
                     }
                 });

@@ -255,6 +255,7 @@ pub struct AiWorkerConfig {
     pub retry_limit: u32,           // 单个任务最大重试次数
     pub poll_interval_ms: u64,      // 队列轮询间隔
     pub cleanup_interval_secs: u64, // 清理任务间隔
+    pub queue_capacity: usize,      // AI 任务队列容量
 }
 
 impl Default for AiWorkerConfig {
@@ -266,6 +267,7 @@ impl Default for AiWorkerConfig {
             retry_limit: 3,
             poll_interval_ms: 100,      // 100ms轮询
             cleanup_interval_secs: 300, // 5分钟清理一次
+            queue_capacity: 1000,       // 默认队列容量1000
         }
     }
 }
@@ -614,9 +616,9 @@ impl AiWorker {
 ///
 /// 返回：任务队列、结果存储、任务接收器
 pub fn start_ai_system(
-    _config: AiWorkerConfig,
+    config: AiWorkerConfig,
 ) -> (AiTaskQueue, Arc<AiResultStore>, mpsc::Receiver<AiTask>) {
-    let (queue, rx) = AiTaskQueue::new(1000); // 队列容量1000
+    let (queue, rx) = AiTaskQueue::new(config.queue_capacity);
     let store = Arc::new(AiResultStore::new());
 
     (queue, store, rx)
@@ -689,5 +691,39 @@ mod tests {
         let retrieved = store.get("test-001").await;
         assert!(retrieved.is_some());
         assert_eq!(retrieved.unwrap().original.task_id, "test-task-001");
+    }
+
+    #[test]
+    fn test_start_ai_system_uses_queue_capacity() {
+        let config = AiWorkerConfig {
+            queue_capacity: 1,
+            ..Default::default()
+        };
+
+        let (queue, _store, _rx) = start_ai_system(config);
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let diagnosis = create_test_diagnosis();
+            let task1 = AiTask::new(
+                "task-1".to_string(),
+                diagnosis.clone(),
+                vec![],
+                AiTaskPriority::Normal,
+            );
+            let task2 = AiTask::new(
+                "task-2".to_string(),
+                diagnosis.clone(),
+                vec![],
+                AiTaskPriority::Normal,
+            );
+
+            assert!(queue.submit(task1).await.is_ok());
+            // 容量为 1 时第二个任务应被拒绝
+            assert!(matches!(
+                queue.submit(task2).await,
+                Err(AiQueueError::QueueFull)
+            ));
+        });
     }
 }

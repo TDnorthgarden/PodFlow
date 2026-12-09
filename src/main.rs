@@ -16,6 +16,9 @@ use podflow::api::trigger::router as trigger_router;
 use podflow::api::trigger::TriggerState;
 use podflow::collector::nri_v3::create_nri_v3;
 use podflow::collector::oom_events::{OomEventListener, OomListenerConfig};
+use podflow::collector::runtime::{
+    CollectorFallback, CollectorMode, CollectorRuntime, CollectorRuntimeConfig,
+};
 use podflow::diagnosis::case_library::CaseLibrary;
 use podflow::diagnosis::rule_manager::RuleManager;
 
@@ -27,10 +30,12 @@ use podflow::collector::nri_containerd::ContainerdNriConfig;
 #[cfg(feature = "nri-grpc")]
 use podflow::collector::nri_mapping_v2::NriEvent;
 use podflow::config::Config;
+use podflow::diagnosis::alert_engine::AlertRuleEngine;
 use podflow::publisher::alert_adapter::{create_adapter, AlertRouter, RetryingAlertPusher};
 use podflow::publisher::ResultPublisher;
 use podflow::types::error::{PodflowError, Result};
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::net::TcpListener;
 use tokio::signal::unix::{signal, SignalKind};
 use tokio::sync::mpsc;
@@ -185,6 +190,26 @@ async fn run_server() {
 
     // 初始化共享 RuleManager（条件触发器与规则 API 共用）
     let rule_manager = Arc::new(RuleManager::new());
+
+    // 构造 CollectorRuntime
+    let collector_mode = config_read
+        .collector
+        .mode
+        .parse::<CollectorMode>()
+        .unwrap_or(CollectorMode::InProcess);
+    let collector_fallback = config_read
+        .collector
+        .fallback
+        .parse::<CollectorFallback>()
+        .unwrap_or(CollectorFallback::InProcess);
+    let collector_config = CollectorRuntimeConfig {
+        mode: collector_mode,
+        socket_path: config_read.collector.socket_path.clone(),
+        allow_dev_mode: config_read.collector.allow_dev_mode,
+        fallback: collector_fallback,
+    };
+    let collector_runtime = Arc::new(CollectorRuntime::new(collector_config).await);
+    let collector_mode_str = collector_runtime.config.mode.as_str().to_string();
     if let Some(ref persist_path) = config_read.rules.persist_path {
         rule_manager.set_persist_path(persist_path.clone()).await;
         if std::path::Path::new(persist_path).exists() {
@@ -244,18 +269,72 @@ async fn run_server() {
         None
     };
 
-    // 共享结果发布器：触发器与条件触发器共用 /tmp/podflow
+    // 解析并创建告警规则引擎
+    let alert_engine: Option<Arc<tokio::sync::RwLock<AlertRuleEngine>>> =
+        match config_read.alert.resolved_alert_rules() {
+            Ok((rules, configured)) => {
+                tracing::info!(
+                    "Alert rules configured: {} rules, configured flag={}",
+                    rules.len(),
+                    configured
+                );
+                let engine = AlertRuleEngine::new_with_configured(rules, configured);
+                Some(Arc::new(tokio::sync::RwLock::new(engine)))
+            }
+            Err(e) => {
+                // 解析失败时构造 configured=true 的空规则引擎，fail-closed：
+                // 不推送任何告警，同时保留 SIGHUP 恢复能力。
+                tracing::error!(
+                "Failed to resolve alert rules: {}. Initializing fail-closed empty rule engine.",
+                e
+            );
+                let engine = AlertRuleEngine::new_with_configured(vec![], true);
+                Some(Arc::new(tokio::sync::RwLock::new(engine)))
+            }
+        };
+
+    // 共享结果发布器：触发器与条件触发器共用 output_dir
     let trigger_publisher = {
-        let mut publisher = ResultPublisher::new("/tmp/podflow");
+        let mut publisher = ResultPublisher::new(&config_read.output_dir.clone());
         if let Some(pusher) = alert_pusher.clone() {
             publisher.with_alert_router(pusher);
+        }
+        if let Some(engine) = alert_engine.clone() {
+            publisher.with_alert_rule_engine(engine);
         }
         Arc::new(publisher)
     };
 
+    // 启动 active_alerts 过期清理任务（每 300s 清理超过 3600s 的活跃告警）
+    if let Some(cleanup_engine) = alert_engine.clone() {
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(300));
+            loop {
+                interval.tick().await;
+                match cleanup_engine
+                    .try_write()
+                    .map_err(|e| podflow::types::error::PodflowError::internal(&e.to_string()))
+                {
+                    Ok(engine) => {
+                        if let Err(e) = engine.cleanup_expired_alerts(3600) {
+                            tracing::warn!(
+                                "[AlertCleanup] Failed to cleanup expired alerts: {}",
+                                e
+                            );
+                        }
+                    }
+                    Err(e) => {
+                        tracing::warn!("[AlertCleanup] Could not acquire engine lock: {}", e);
+                    }
+                }
+            }
+        });
+    }
+
     // 启动条件触发服务（从配置读取）
     let condition_triggers: Vec<_> = config_read.condition_triggers.clone();
     for trigger_config in condition_triggers {
+        let collector_runtime_clone = Arc::clone(&collector_runtime);
         let nri_table_clone = Arc::clone(&nri_table);
         let rule_manager_clone = Arc::clone(&rule_manager);
         let publisher_clone = Arc::clone(&trigger_publisher);
@@ -267,6 +346,7 @@ async fn run_server() {
                 Some(nri_table_clone),
                 rule_manager_clone,
                 publisher_clone,
+                collector_runtime_clone,
             )
             .with_cooldown(cooldown_ms);
             trigger.start().await;
@@ -312,6 +392,7 @@ async fn run_server() {
             retry_limit: 3,
             poll_interval_ms: 100,
             cleanup_interval_secs: 300,
+            queue_capacity: config_read.ai.queue_capacity,
         };
         let (queue, store, rx) = start_ai_system(worker_config.clone());
 
@@ -331,9 +412,12 @@ async fn run_server() {
         });
 
         // 启动Publisher通知接收任务（增量触发）
-        let mut publisher = ResultPublisher::new("/var/log/podflow");
+        let mut publisher = ResultPublisher::new(&config_read.output_dir.clone());
         if let Some(pusher) = alert_pusher.clone() {
             publisher.with_alert_router(pusher);
+        }
+        if let Some(engine) = alert_engine.clone() {
+            publisher.with_alert_rule_engine(engine);
         }
         let publisher = publisher;
         let store_for_notif = Arc::clone(&store);
@@ -400,7 +484,10 @@ async fn run_server() {
         tracing::info!("AI async enhancement system started with incremental publisher notifications (enabled=true)");
 
         // 创建应用状态
-        let app_state = Arc::new(AppState::new(Arc::clone(&nri_table)));
+        let app_state = Arc::new(AppState::new(
+            Arc::clone(&nri_table),
+            collector_mode_str.clone(),
+        ));
         let nri_v3_api_state = Arc::new(NriV3ApiState::new(Arc::clone(&nri_v3)));
 
         // 创建 AI 适配器（带证据充分性检查配置）
@@ -418,6 +505,7 @@ async fn run_server() {
             ai_queue: Some(queue_for_router),
             ai_adapter: Some(ai_adapter),
             publisher: Arc::clone(&trigger_publisher),
+            collector: Arc::clone(&collector_runtime),
         };
         let mut app = Router::new()
             .merge(trigger_router(trigger_state))
@@ -444,7 +532,10 @@ async fn run_server() {
         let store = Arc::new(AiResultStore::new());
 
         // 创建应用状态
-        let app_state = Arc::new(AppState::new(Arc::clone(&nri_table)));
+        let app_state = Arc::new(AppState::new(
+            Arc::clone(&nri_table),
+            collector_mode_str.clone(),
+        ));
         let nri_v3_api_state = Arc::new(NriV3ApiState::new(Arc::clone(&nri_v3)));
 
         // 构建基础路由（含诊断查询，但 AI 未启用时返回空）
@@ -454,6 +545,7 @@ async fn run_server() {
             ai_queue: None,
             ai_adapter: None,
             publisher: Arc::clone(&trigger_publisher),
+            collector: Arc::clone(&collector_runtime),
         };
         let mut app = Router::new()
             .merge(trigger_router(trigger_state))
@@ -491,8 +583,12 @@ async fn run_server() {
     let addr = std::net::SocketAddr::from((parse_bind_address(&bind_address), port));
     tracing::info!("podflow listening on {addr}");
 
+    // 准备优雅停机：保留 NRI V3 引用以便 server 退出后关闭
+    let nri_v3_shutdown = Arc::clone(&nri_v3);
+
     // 启动 SIGHUP 信号监听器（配置热重载）
     let config_for_reload = Arc::clone(&config);
+    let engine_for_reload = alert_engine.clone();
     tokio::spawn(async move {
         match signal(SignalKind::hangup()) {
             Ok(mut sig) => {
@@ -510,6 +606,30 @@ async fn run_server() {
                         Ok(_) => {
                             tracing::info!("[Hot Reload] Configuration reloaded successfully!");
                             tracing::info!("[Hot Reload] New config: {}", config.reload_summary());
+
+                            // 热更新告警规则
+                            match config.alert.resolved_alert_rules() {
+                                Ok((rules, configured)) => {
+                                    if let Some(engine) = engine_for_reload.as_ref() {
+                                        engine
+                                            .write()
+                                            .await
+                                            .update_rules_with_configured(rules, configured);
+                                        tracing::info!(
+                                            "[Hot Reload] Alert rules updated successfully"
+                                        );
+                                    }
+                                }
+                                Err(e) => {
+                                    tracing::error!(
+                                        "[Hot Reload] Failed to resolve alert rules: {}. Old rules kept.",
+                                        e
+                                    );
+                                }
+                            }
+
+                            // 注意：channels/enabled 等推送配置变化需要重启才能生效
+                            tracing::info!("[Hot Reload] Alert channel/enabled changes require a restart to take effect");
                             // 注意：日志级别变化需要重启才能生效
                             // 端口、绑定地址等关键配置变化也需要重启
                         }
@@ -536,8 +656,35 @@ async fn run_server() {
         "[Server] Starting HTTP server on {}. Send SIGHUP to reload config.",
         addr
     );
-    if let Err(e) = axum::serve(listener, app).await {
+    if let Err(e) = axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown_signal())
+        .await
+    {
         tracing::error!("Server failed: {}", e);
+    }
+
+    // 服务器退出后优雅关闭 NRI V3
+    nri_v3_shutdown.shutdown().await;
+}
+
+/// 优雅停机信号：等待 SIGTERM（Unix）或 Ctrl+C
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        tokio::signal::ctrl_c().await.ok();
+    };
+
+    #[cfg(unix)]
+    let terminate = async {
+        let mut sig = signal(SignalKind::terminate()).expect("SIGTERM signal handler");
+        sig.recv().await;
+    };
+
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => tracing::info!("Received Ctrl+C, starting graceful shutdown"),
+        _ = terminate => tracing::info!("Received SIGTERM, starting graceful shutdown"),
     }
 }
 

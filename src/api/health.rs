@@ -18,14 +18,17 @@ pub struct AppState {
     pub nri_table: Arc<NriMappingTableV2>,
     /// 版本信息
     pub version: String,
+    /// 采集器模式字符串
+    pub collector_mode: String,
 }
 
 impl AppState {
-    pub fn new(nri_table: Arc<NriMappingTableV2>) -> Self {
+    pub fn new(nri_table: Arc<NriMappingTableV2>, collector_mode: String) -> Self {
         Self {
             start_time: SystemTime::now(),
             nri_table,
             version: env!("CARGO_PKG_VERSION").to_string(),
+            collector_mode,
         }
     }
 }
@@ -52,8 +55,8 @@ pub struct ComponentStatus {
     pub nri_mapping: String,
     /// OOM 监听器（通过配置检测）
     pub oom_listener: String,
-    /// 权限控制状态
-    pub permission_control: String,
+    /// 采集器模式
+    pub collector_mode: String,
 }
 
 /// 就绪检查响应
@@ -112,13 +115,7 @@ async fn health_handler(State(state): State<Arc<AppState>>) -> Json<HealthRespon
         "initialized (no pods)".to_string()
     };
 
-    // 检查权限控制状态
-    let permission_status = if let Some(ctrl) = crate::collector::permission::global_controller() {
-        let report = ctrl.status_report().await;
-        format!("{:?}", report.mode)
-    } else {
-        "not_initialized".to_string()
-    };
+    let collector_mode = state.collector_mode.clone();
 
     Json(HealthResponse {
         status: "healthy".to_string(),
@@ -128,7 +125,7 @@ async fn health_handler(State(state): State<Arc<AppState>>) -> Json<HealthRespon
             api: "healthy".to_string(),
             nri_mapping: nri_mapping_status,
             oom_listener: "enabled".to_string(),
-            permission_control: permission_status,
+            collector_mode,
         },
     })
 }
@@ -178,7 +175,10 @@ mod tests {
     use tower::ServiceExt;
 
     fn create_test_state() -> Arc<AppState> {
-        Arc::new(AppState::new(Arc::new(NriMappingTableV2::new())))
+        Arc::new(AppState::new(
+            Arc::new(NriMappingTableV2::new()),
+            "in_process".to_string(),
+        ))
     }
 
     #[tokio::test]

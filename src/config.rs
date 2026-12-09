@@ -299,9 +299,9 @@ pub struct Config {
     /// 日志级别
     #[serde(default = "default_log_level")]
     pub log_level: String,
-    /// 权限控制配置
+    /// 采集器运行时配置
     #[serde(default)]
-    pub permission: PermissionConfig,
+    pub collector: CollectorConfig,
     /// NRI 配置
     #[serde(default)]
     pub nri: NriConfig,
@@ -311,7 +311,7 @@ pub struct Config {
 }
 
 fn default_output_dir() -> String {
-    "/tmp/podflow".to_string()
+    "/var/log/podflow".to_string()
 }
 
 fn default_log_level() -> String {
@@ -327,7 +327,7 @@ impl Default for Config {
             condition_triggers: vec![],
             output_dir: default_output_dir(),
             log_level: default_log_level(),
-            permission: PermissionConfig::default(),
+            collector: CollectorConfig::default(),
             nri: NriConfig::default(),
             rules: RulesConfig::default(),
         }
@@ -394,6 +394,13 @@ pub struct AiConfig {
     /// 降级模式
     #[serde(default)]
     pub fallback_mode: String,
+    /// AI 异步任务队列容量
+    #[serde(default = "default_ai_queue_capacity")]
+    pub queue_capacity: usize,
+}
+
+fn default_ai_queue_capacity() -> usize {
+    1000
 }
 
 fn default_ai_endpoint() -> String {
@@ -417,6 +424,7 @@ impl Default for AiConfig {
             model: default_ai_model(),
             timeout_secs: default_ai_timeout(),
             fallback_mode: "keep_original".to_string(),
+            queue_capacity: default_ai_queue_capacity(),
         }
     }
 }
@@ -462,6 +470,12 @@ pub struct AlertConfig {
     /// 多渠道配置
     #[serde(default)]
     pub channels: Vec<ChannelConfig>,
+    /// 内联告警规则（与 rules_file 互斥，rules_file 优先）
+    #[serde(default)]
+    pub rules: Vec<crate::types::alert::AlertRule>,
+    /// 外部告警规则文件路径（优先于内联 rules）
+    #[serde(default)]
+    pub rules_file: Option<String>,
 }
 
 fn default_alert_endpoint() -> String {
@@ -480,41 +494,46 @@ fn default_alert_retry_interval() -> u64 {
     1000
 }
 
-/// 权限控制配置
+/// 采集器运行时配置
 #[derive(Debug, Clone, Deserialize, Serialize)]
-pub struct PermissionConfig {
-    /// 权限运行模式
-    #[serde(default = "default_permission_mode")]
+pub struct CollectorConfig {
+    /// 采集器模式：in_process、daemon、auto
+    #[serde(default = "default_collector_mode")]
     pub mode: String,
-    /// 特权代理路径
-    pub privileged_proxy: Option<String>,
-    /// 是否检查 capabilities
-    #[serde(default = "default_check_capabilities")]
-    pub check_capabilities: bool,
+    /// Unix socket 路径
+    #[serde(default = "default_collector_socket_path")]
+    pub socket_path: String,
     /// 是否允许开发模式（sudo）
     #[serde(default = "default_allow_dev_mode")]
     pub allow_dev_mode: bool,
+    /// Daemon 不可用时回退策略：none、in_process
+    #[serde(default = "default_collector_fallback")]
+    pub fallback: String,
 }
 
-fn default_permission_mode() -> String {
-    "auto".to_string()
+fn default_collector_mode() -> String {
+    "in_process".to_string()
 }
 
-fn default_check_capabilities() -> bool {
-    true
+fn default_collector_socket_path() -> String {
+    "/run/podflow/collector.sock".to_string()
 }
 
 fn default_allow_dev_mode() -> bool {
     cfg!(debug_assertions) // 仅在debug模式默认允许
 }
 
-impl Default for PermissionConfig {
+fn default_collector_fallback() -> String {
+    "in_process".to_string()
+}
+
+impl Default for CollectorConfig {
     fn default() -> Self {
         Self {
-            mode: default_permission_mode(),
-            privileged_proxy: None,
-            check_capabilities: default_check_capabilities(),
+            mode: default_collector_mode(),
+            socket_path: default_collector_socket_path(),
             allow_dev_mode: default_allow_dev_mode(),
+            fallback: default_collector_fallback(),
         }
     }
 }
@@ -529,6 +548,8 @@ impl Default for AlertConfig {
             max_retries: default_alert_retries(),
             retry_interval_ms: default_alert_retry_interval(),
             channels: Vec::new(),
+            rules: Vec::new(),
+            rules_file: None,
         }
     }
 }
@@ -555,11 +576,30 @@ impl AlertConfig {
         );
 
         Some(ChannelConfig {
-            name: "default-webhook".to_string(),
+            name: "webhook".to_string(),
             channel_type: crate::publisher::alert_adapter::AlertChannelType::Webhook,
             enabled: true,
             config,
         })
+    }
+
+    /// 解析最终生效的告警规则。
+    ///
+    /// 返回值为 `(rules, configured)`：
+    /// - 如果配置了 `rules_file`，从文件加载并返回 `configured=true`；
+    /// - 否则使用内联 `rules`，仅当 `rules_file` 存在或内联规则非空时 `configured=true`；
+    /// - 解析失败返回 `Err`。
+    pub fn resolved_alert_rules(
+        &self,
+    ) -> Result<(Vec<crate::types::alert::AlertRule>, bool), ConfigError> {
+        if let Some(ref path) = self.rules_file {
+            let content = std::fs::read_to_string(path)?;
+            let rule_config = crate::types::alert::AlertRuleConfig::from_yaml(&content)?;
+            return Ok((rule_config.rules, true));
+        }
+
+        let configured = !self.rules.is_empty();
+        Ok((self.rules.clone(), configured))
     }
 }
 
@@ -707,6 +747,7 @@ impl Config {
                 model: "podflow-ai-diagnosis".to_string(),
                 timeout_secs: 60,
                 fallback_mode: "keep_original".to_string(),
+                queue_capacity: default_ai_queue_capacity(),
             },
             alert: AlertConfig {
                 enabled: true,
@@ -716,6 +757,8 @@ impl Config {
                 max_retries: 3,
                 retry_interval_ms: 1000,
                 channels: vec![],
+                rules: Vec::new(),
+                rules_file: None,
             },
             condition_triggers: vec![ConditionTriggerConfigDef {
                 trigger_id: "io-latency-trigger".to_string(),
@@ -737,9 +780,9 @@ impl Config {
                 idempotency_prefix: "condition".to_string(),
                 cooldown_ms: 60000,
             }],
-            output_dir: "/tmp/podflow".to_string(),
+            output_dir: default_output_dir(),
             log_level: "info".to_string(),
-            permission: PermissionConfig::default(),
+            collector: CollectorConfig::default(),
             nri: NriConfig::default(),
             rules: RulesConfig::default(),
         }
@@ -863,7 +906,7 @@ mod tests {
             enabled: true,
             channels: vec![
                 crate::publisher::alert_adapter::ChannelConfig {
-                    name: "default-webhook".to_string(),
+                    name: "webhook".to_string(),
                     channel_type: AlertChannelType::Webhook,
                     enabled: true,
                     config: [(
@@ -918,7 +961,7 @@ mod tests {
             .alert
             .channels
             .iter()
-            .any(|c| c.name == "default-webhook" && c.channel_type == AlertChannelType::Webhook));
+            .any(|c| c.name == "webhook" && c.channel_type == AlertChannelType::Webhook));
         assert!(parsed
             .alert
             .channels
@@ -1001,5 +1044,145 @@ alert:
             .unwrap();
         assert_eq!(channel.config.get("timeout_secs"), Some(&"30".to_string()));
         assert_eq!(channel.config.get("retry_count"), Some(&"3".to_string()));
+    }
+
+    #[test]
+    fn test_alert_rules_docs13_yaml_parsing() {
+        use crate::types::alert::{AlertCondition, AlertSeverity};
+
+        let yaml = r#"
+alert:
+  enabled: true
+  rules:
+    - rule_id: "cpu-contention-p0"
+      name: "CPU资源争抢严重"
+      enabled: true
+      condition:
+        type: "conclusion_match"
+        conclusion_pattern: "CPU*"
+        min_confidence: 0.8
+      severity: "critical"
+      channels: ["webhook", "email"]
+      suppress_window_secs: 300
+"#;
+        let config = Config::from_str(yaml).unwrap();
+        let (rules, configured) = config.alert.resolved_alert_rules().unwrap();
+        assert!(configured);
+        assert_eq!(rules.len(), 1);
+        assert_eq!(rules[0].rule_id, "cpu-contention-p0");
+        assert_eq!(rules[0].severity, AlertSeverity::Critical);
+        assert!(matches!(
+            rules[0].condition,
+            AlertCondition::ConclusionMatch { .. }
+        ));
+        assert_eq!(rules[0].channels, vec!["webhook", "email"]);
+    }
+
+    #[test]
+    fn test_alert_rule_metric_threshold_serde() {
+        use crate::types::alert::{AlertCondition, ThresholdOperator};
+
+        let yaml = r#"
+alert:
+  rules:
+    - rule_id: "memory-leak-p1"
+      name: "内存泄漏检测"
+      enabled: true
+      condition:
+        type: "metric_threshold"
+        evidence_type: "memory"
+        metric_name: "growth_rate"
+        operator: "greater_than"
+        threshold: 10.0
+        duration_secs: 60
+      severity: "high"
+      channels: ["webhook"]
+"#;
+        let config = Config::from_str(yaml).unwrap();
+        let (rules, _) = config.alert.resolved_alert_rules().unwrap();
+        assert_eq!(rules.len(), 1);
+        match &rules[0].condition {
+            AlertCondition::MetricThreshold { operator, .. } => {
+                assert_eq!(*operator, ThresholdOperator::GreaterThan);
+            }
+            _ => panic!("expected metric threshold condition"),
+        }
+    }
+
+    #[test]
+    fn test_resolved_alert_rules_file_priority() {
+        use std::io::Write;
+        use tempfile::NamedTempFile;
+
+        let mut file = NamedTempFile::new().unwrap();
+        writeln!(
+            file,
+            r#"rules:
+  - rule_id: "file-rule"
+    name: "From File"
+    enabled: true
+    condition:
+      type: "conclusion_match"
+      conclusion_pattern: "CPU*"
+      min_confidence: 0.8
+    severity: "critical"
+    channels: ["webhook"]
+"#
+        )
+        .unwrap();
+
+        let yaml = format!(
+            r#"
+alert:
+  rules_file: "{}"
+  rules:
+    - rule_id: "inline-rule"
+      name: "Inline"
+      enabled: true
+      condition:
+        type: "conclusion_match"
+        conclusion_pattern: "CPU*"
+        min_confidence: 0.8
+      severity: "critical"
+      channels: ["webhook"]
+"#,
+            file.path().display()
+        );
+
+        let config = Config::from_str(&yaml).unwrap();
+        let (rules, configured) = config.alert.resolved_alert_rules().unwrap();
+        assert!(configured);
+        assert_eq!(rules.len(), 1);
+        assert_eq!(rules[0].rule_id, "file-rule");
+    }
+
+    #[test]
+    fn test_resolved_alert_rules_broken_file_returns_err() {
+        use std::io::Write;
+        use tempfile::NamedTempFile;
+
+        let mut file = NamedTempFile::new().unwrap();
+        write!(file, "not valid yaml: [").unwrap();
+
+        let yaml = format!(
+            r#"alert:
+  rules_file: "{}"
+"#,
+            file.path().display()
+        );
+
+        let config = Config::from_str(&yaml).unwrap();
+        assert!(config.alert.resolved_alert_rules().is_err());
+    }
+
+    #[test]
+    fn test_fallback_webhook_channel_name_is_webhook() {
+        let config = AlertConfig {
+            enabled: true,
+            endpoint: "http://example.com/alerts".to_string(),
+            ..Default::default()
+        };
+        let fallback = config.fallback_webhook_channel().unwrap();
+        assert_eq!(fallback.name, "webhook");
     }
 }

@@ -10,12 +10,13 @@ use crate::ai::async_bridge::{AiTask, AiTaskPriority, AiTaskQueue};
 use crate::ai::{AiAdapter, EvidenceSufficiency};
 use crate::api::blocking::spawn_blocking_collect;
 use crate::api::condition::TriggerError;
-use crate::collector::block_io::{run_block_io_collect_poc, BlockIoCollectorConfig};
+use crate::collector::block_io::BlockIoCollectorConfig;
 use crate::collector::cgroup_contention::{collect_from_base_path, CgroupContentionConfig};
-use crate::collector::fs_stall::{run_fs_stall_collect_poc, FsStallCollectorConfig};
-use crate::collector::network::{run_network_collect_poc, NetworkCollectorConfig};
+use crate::collector::fs_stall::FsStallCollectorConfig;
+use crate::collector::network::NetworkCollectorConfig;
 use crate::collector::nri_mapping_v2::NriMappingTableV2;
-use crate::collector::syscall_latency::{run_syscall_collect_poc, SyscallCollectorConfig};
+use crate::collector::runtime::CollectorRuntime;
+use crate::collector::syscall_latency::SyscallCollectorConfig;
 use crate::diagnosis::rule_manager::RuleManager;
 use crate::publisher::ResultPublisher;
 use crate::types::evidence::{Evidence, NetworkTarget, PodInfo, TimeWindow};
@@ -63,6 +64,7 @@ pub struct TriggerState {
     pub ai_queue: Option<Arc<AiTaskQueue>>,
     pub ai_adapter: Option<Arc<AiAdapter>>,
     pub publisher: Arc<ResultPublisher>,
+    pub collector: Arc<CollectorRuntime>,
 }
 
 /// 创建触发器路由
@@ -128,8 +130,7 @@ async fn trigger_handler(
                 .and_then(|o| o.target_pids.clone()),
         };
 
-        let evidence =
-            spawn_blocking_collect(move || Ok(run_network_collect_poc(network_cfg)?)).await?;
+        let evidence = state.collector.collect_network(network_cfg).await?;
         evidences.push(evidence);
     }
 
@@ -166,8 +167,7 @@ async fn trigger_handler(
                 .and_then(|o| o.target_pids.clone()),
         };
 
-        let evidence =
-            spawn_blocking_collect(move || Ok(run_block_io_collect_poc(block_io_cfg)?)).await?;
+        let evidence = state.collector.collect_block_io(block_io_cfg).await?;
         evidences.push(evidence);
     }
 
@@ -200,8 +200,7 @@ async fn trigger_handler(
             nri_table: nri_table.clone(),
         };
 
-        let evidence =
-            spawn_blocking_collect(move || Ok(run_syscall_collect_poc(syscall_cfg)?)).await?;
+        let evidence = state.collector.collect_syscall_latency(syscall_cfg).await?;
         evidences.push(evidence);
     }
 
@@ -234,8 +233,7 @@ async fn trigger_handler(
             nri_table: nri_table.clone(),
         };
 
-        let evidence =
-            spawn_blocking_collect(move || Ok(run_fs_stall_collect_poc(fs_stall_cfg)?)).await?;
+        let evidence = state.collector.collect_fs_stall(fs_stall_cfg).await?;
         evidences.push(evidence);
     }
 
@@ -306,8 +304,12 @@ async fn trigger_handler(
     // 发布告警（异步，仅推送告警，本地文件已在 spawn_blocking 中写入）
     let publisher = Arc::clone(&state.publisher);
     let diagnosis_for_alert = diagnosis.clone();
+    let evidences_for_alert = evidences.clone();
     tokio::spawn(async move {
-        if let Err(e) = publisher.push_alerts_only(&diagnosis_for_alert).await {
+        if let Err(e) = publisher
+            .push_alerts_only(&diagnosis_for_alert, &evidences_for_alert)
+            .await
+        {
             tracing::warn!("Failed to publish alert: {:?}", e);
         }
     });

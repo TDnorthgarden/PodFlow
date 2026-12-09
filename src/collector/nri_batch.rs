@@ -134,6 +134,10 @@ impl NriBatchProcessor {
         let backpressure = Arc::new(Semaphore::new(config.max_queue_depth));
         let sequence = std::sync::atomic::AtomicU64::new(0);
         let backpressure_stats = Arc::new(BackpressureStats::default());
+        backpressure_stats.max_queue_depth.store(
+            config.max_queue_depth as u64,
+            std::sync::atomic::Ordering::Relaxed,
+        );
         let flush_notify = Arc::new(Notify::new());
 
         // 启动工作线程
@@ -142,6 +146,8 @@ impl NriBatchProcessor {
         // 启动监控任务，使用 Weak 引用，当 NriBatchProcessor 被 drop 后自动退出
         let monitor_handle = start_backpressure_monitor(
             Arc::clone(&backpressure_stats),
+            Arc::clone(&backpressure),
+            config.max_queue_depth,
             Arc::downgrade(&flush_notify),
         );
         handles.push(monitor_handle);
@@ -192,6 +198,13 @@ impl NriBatchProcessor {
 
     /// 提交事件（异步，可能阻塞直到队列有空间）
     pub async fn submit(&self, event: NriEvent) -> Result<(), BatchError> {
+        // 背压触发统计：队列已满时需要等待
+        if self.backpressure.available_permits() == 0 {
+            self.backpressure_stats
+                .backpressure_triggers
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+
         // 背压控制：获取许可，许可随事件入队，处理完成后释放
         let permit = Arc::clone(&self.backpressure)
             .acquire_owned()
@@ -218,6 +231,11 @@ impl NriBatchProcessor {
             .await
             .map_err(|_| BatchError::ChannelClosed)?;
 
+        self.backpressure_stats.current_queue_depth.store(
+            self.queue_depth() as u64,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+
         tracing::debug!("[NriBatch] Event submitted, seq={}", seq);
         Ok(())
     }
@@ -225,11 +243,12 @@ impl NriBatchProcessor {
     /// 提交事件（非阻塞，可能丢弃）
     pub fn try_submit(&self, event: NriEvent) -> Result<(), BatchError> {
         // 尝试获取许可（非阻塞），许可随事件入队并在处理完成后释放
-        let permit = self
-            .backpressure
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| BatchError::Backpressure("Queue full".to_string()))?;
+        let permit = self.backpressure.clone().try_acquire_owned().map_err(|_| {
+            self.backpressure_stats
+                .dropped_events
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            BatchError::Backpressure("Queue full".to_string())
+        })?;
 
         let priority = if self.config.enable_priority {
             calculate_priority(&event, self.config.delete_priority_boost)
@@ -255,6 +274,11 @@ impl NriBatchProcessor {
             mpsc::error::TrySendError::Full(_) => BatchError::ChannelFull,
             mpsc::error::TrySendError::Closed(_) => BatchError::ChannelClosed,
         })?;
+
+        self.backpressure_stats.current_queue_depth.store(
+            self.queue_depth() as u64,
+            std::sync::atomic::Ordering::Relaxed,
+        );
 
         Ok(())
     }
@@ -352,6 +376,8 @@ fn start_worker(
 /// 启动背压监控
 fn start_backpressure_monitor(
     backpressure_stats: Arc<BackpressureStats>,
+    backpressure: Arc<Semaphore>,
+    max_queue_depth: usize,
     flush_notify: std::sync::Weak<Notify>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
@@ -360,10 +386,13 @@ fn start_backpressure_monitor(
         while let Some(flush_notify) = flush_notify.upgrade() {
             tokio::select! {
                 _ = interval.tick() => {
-                    let current_depth = backpressure_stats.current_queue_depth.load(std::sync::atomic::Ordering::Relaxed);
+                    let current_depth = max_queue_depth.saturating_sub(backpressure.available_permits());
+                    backpressure_stats
+                        .current_queue_depth
+                        .store(current_depth as u64, std::sync::atomic::Ordering::Relaxed);
                     let max_depth = backpressure_stats.max_queue_depth.load(std::sync::atomic::Ordering::Relaxed);
 
-                    if current_depth > (max_depth * 80 / 100) {
+                    if current_depth as u64 > (max_depth * 80 / 100) {
                         tracing::warn!("[NriBatch] High queue depth: {}/{}", current_depth, max_depth);
                     }
                 }
@@ -804,5 +833,77 @@ mod tests {
             .flush_with_timeout(tokio::time::Duration::from_nanos(1))
             .await;
         assert!(matches!(result, Err(BatchError::Timeout(_))));
+    }
+
+    #[tokio::test]
+    async fn test_backpressure_stats_filled_queue() {
+        let config = BatchProcessorConfig {
+            batch_size: 1000,
+            max_buffer_ms: 60000,
+            max_queue_depth: 2,
+            worker_threads: 1,
+            enable_priority: false,
+            delete_priority_boost: 0,
+        };
+
+        let table = Arc::new(NriMappingTableV2::new());
+        let vm = Arc::new(EventVersionManager::new());
+        let (processor, _handles) = NriBatchProcessor::new(config, table, vm);
+
+        let stats = processor.backpressure_stats();
+        assert_eq!(
+            stats
+                .max_queue_depth
+                .load(std::sync::atomic::Ordering::Relaxed),
+            2
+        );
+        assert_eq!(
+            stats
+                .current_queue_depth
+                .load(std::sync::atomic::Ordering::Relaxed),
+            0
+        );
+        assert_eq!(
+            stats
+                .dropped_events
+                .load(std::sync::atomic::Ordering::Relaxed),
+            0
+        );
+
+        // 填充队列
+        for i in 0..2 {
+            let event = NriEvent::AddOrUpdate(NriPodEvent {
+                pod_uid: format!("pod-{}", i),
+                pod_name: format!("test-{}", i),
+                namespace: "default".to_string(),
+                containers: vec![],
+            });
+            processor.try_submit(event).unwrap();
+        }
+
+        // 第三个事件应触发丢弃
+        let event = NriEvent::AddOrUpdate(NriPodEvent {
+            pod_uid: "pod-2".to_string(),
+            pod_name: "test-2".to_string(),
+            namespace: "default".to_string(),
+            containers: vec![],
+        });
+        assert!(matches!(
+            processor.try_submit(event),
+            Err(BatchError::Backpressure(_))
+        ));
+
+        assert_eq!(
+            stats
+                .dropped_events
+                .load(std::sync::atomic::Ordering::Relaxed),
+            1
+        );
+        assert_eq!(
+            stats
+                .current_queue_depth
+                .load(std::sync::atomic::Ordering::Relaxed),
+            2
+        );
     }
 }

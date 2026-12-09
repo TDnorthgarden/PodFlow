@@ -7,6 +7,7 @@ use std::collections::HashMap;
 
 /// 告警级别
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum AlertSeverity {
     /// P0: 立即处理，影响核心业务
     Critical = 1,
@@ -93,6 +94,7 @@ impl std::fmt::Display for AlertStatus {
 
 /// 阈值操作符
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ThresholdOperator {
     GreaterThan,
     LessThan,
@@ -170,7 +172,7 @@ pub struct AlertRule {
     /// 告警级别
     pub severity: AlertSeverity,
     /// 通知渠道列表
-    #[serde(default)]
+    #[serde(default = "default_rule_channels")]
     pub channels: Vec<String>,
     /// 抑制窗口（秒）
     #[serde(default = "default_suppress_window")]
@@ -189,6 +191,10 @@ fn default_true() -> bool {
 
 fn default_suppress_window() -> u64 {
     300 // 5分钟默认抑制窗口
+}
+
+fn default_rule_channels() -> Vec<String> {
+    vec!["webhook".to_string()]
 }
 
 impl AlertRule {
@@ -272,12 +278,22 @@ pub struct AlertInstance {
     pub evidence_refs: Vec<String>,
     /// 去重键
     pub dedup_key: String,
+    /// 通知渠道列表（规则引擎生成时写入，用于路由）
+    #[serde(default)]
+    pub channels: Vec<String>,
 }
 
 impl AlertInstance {
-    /// 生成去重键
+    /// 生成去重键（已废弃：task_id 维度无法抑制同一 scope 的重复告警）
+    ///
+    /// 保留仅用于兼容旧调用点；新代码应使用 [`generate_scoped_dedup_key`]。
     pub fn generate_dedup_key(rule_id: &str, task_id: &str) -> String {
         format!("{}-{}", rule_id, task_id)
+    }
+
+    /// 生成基于 scope 的去重键，用于同 rule + scope 的告警抑制。
+    pub fn generate_scoped_dedup_key(rule_id: &str, scope_key: &str) -> String {
+        format!("{}-{}", rule_id, scope_key)
     }
 
     /// 标记为已恢复
@@ -307,6 +323,7 @@ pub struct AlertRuleConfig {
     #[serde(default = "default_version")]
     pub version: String,
     /// 规则列表
+    #[serde(default)]
     pub rules: Vec<AlertRule>,
 }
 
@@ -423,5 +440,29 @@ mod tests {
         assert_eq!(rule.rule_id, "test-rule");
         assert_eq!(rule.labels.get("category"), Some(&"test".to_string()));
         assert!(rule.enabled);
+    }
+
+    #[test]
+    fn test_alert_rule_channels_default_from_yaml() {
+        // YAML 中省略 channels 时，默认应为 ["webhook"]
+        let yaml = r#"
+rule_id: yaml-rule
+name: YAML Rule
+condition:
+  type: conclusion_match
+  conclusion_pattern: "CPU*"
+  min_confidence: 0.8
+severity: high
+"#;
+        let rule: AlertRule = serde_yaml::from_str(yaml).expect("should parse rule yaml");
+        assert_eq!(rule.channels, vec!["webhook".to_string()]);
+    }
+
+    #[test]
+    fn test_alert_rule_config_rules_default() {
+        // 仅包含 version 的规则文件不应解析失败
+        let yaml = "version: 2.0\n";
+        let config: AlertRuleConfig = serde_yaml::from_str(yaml).expect("should parse config yaml");
+        assert!(config.rules.is_empty());
     }
 }

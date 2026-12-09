@@ -1,5 +1,6 @@
 use crate::collector::nri_mapping_v2::AttributionSource;
 use crate::collector::nri_mapping_v2::NriMappingTableV2;
+use crate::collector::CollectorRawOutput;
 use crate::types::error::PodflowError;
 use crate::types::evidence::*;
 use serde_json::json;
@@ -7,7 +8,7 @@ use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader};
 use std::process::{Command, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 pub struct BlockIoCollectorConfig {
@@ -22,22 +23,6 @@ pub struct BlockIoCollectorConfig {
     pub nri_table: Option<Arc<NriMappingTableV2>>,
     /// 目标 PID 列表（BPFtrace 采集时进行 PID 过滤）
     pub target_pids: Option<Vec<u32>>,
-}
-
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-#[allow(dead_code)]
-struct BpftraceBlockIoEvent {
-    #[serde(rename = "type")]
-    event_type: String,
-    pid: Option<u32>,
-    comm: Option<String>,
-    dev: Option<String>,
-    bytes: Option<u64>,
-    rw: Option<String>,
-    latency_us: Option<u64>,
-    ts_ms: Option<u64>,
-    #[serde(flatten)]
-    extra: HashMap<String, serde_json::Value>,
 }
 
 fn make_scope_key(pod_uid: Option<&str>, cgroup_id: Option<&str>) -> String {
@@ -61,17 +46,26 @@ fn make_evidence_id(
     format!("{:x}", hasher.finalize())
 }
 
-/// 运行真实的 bpftrace block_io 采集（第 1 周 PoC）
-pub fn run_block_io_collect_poc(cfg: BlockIoCollectorConfig) -> Result<Evidence, PodflowError> {
-    let scope_key = make_scope_key(
-        cfg.pod.as_ref().and_then(|p| p.uid.as_deref()),
-        cfg.cgroup_id.as_deref(),
-    );
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[allow(dead_code)]
+struct BpftraceBlockIoEvent {
+    #[serde(rename = "type")]
+    event_type: String,
+    pid: Option<u32>,
+    comm: Option<String>,
+    dev: Option<String>,
+    bytes: Option<u64>,
+    rw: Option<String>,
+    latency_us: Option<u64>,
+    ts_ms: Option<u64>,
+    #[serde(flatten)]
+    extra: HashMap<String, serde_json::Value>,
+}
 
-    let collection_id = uuid::Uuid::new_v4().to_string();
-    let probe_id = "block_io_latency.bt";
-
-    // 计算采集持续时间
+/// 运行 block_io 采集的 raw 阶段：spawn sudo bpftrace、读输出、finalize。
+pub fn run_block_io_collect_raw(
+    cfg: &BlockIoCollectorConfig,
+) -> Result<CollectorRawOutput, PodflowError> {
     let duration_ms = cfg.time_window.end_time_ms - cfg.time_window.start_time_ms;
     let duration_sec = (duration_ms / 1000).clamp(1, 60) as u64;
 
@@ -79,92 +73,25 @@ pub fn run_block_io_collect_poc(cfg: BlockIoCollectorConfig) -> Result<Evidence,
         "scripts/bpftrace/block_io/io_latency.bt",
     );
 
-    // 存储采集结果
-    let latencies = Arc::new(Mutex::new(Vec::<u64>::new()));
-    let bytes_total = Arc::new(Mutex::new(0u64));
-    let io_count = Arc::new(Mutex::new(0u64));
-    let timeout_count = Arc::new(Mutex::new(0u64));
-    let events = Arc::new(Mutex::new(Vec::<BpftraceBlockIoEvent>::new()));
-    let errors = Arc::new(Mutex::new(Vec::<CollectionError>::new()));
-
-    let latencies_clone = latencies.clone();
-    let events_clone = events.clone();
-
-    // 构建 bpftrace 命令
     let mut cmd = Command::new("sudo");
     cmd.arg("bpftrace").arg(&script_path);
 
-    // 添加目标 PID 过滤（如果指定了）
-    // bpftrace 支持 -p PID 参数进行进程过滤
     if let Some(ref pids) = cfg.target_pids {
         for pid in pids {
             cmd.arg("-p").arg(pid.to_string());
         }
     }
 
-    // 启动 bpftrace 采集
     let mut child = match cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn() {
         Ok(c) => c,
         Err(e) => {
-            let mut errors_guard = errors
-                .lock()
-                .map_err(|_| PodflowError::lock_error("Failed to acquire lock"))?;
-            errors_guard.push(CollectionError {
-                code: "BPFTRACE_SCRIPT_LOAD_FAILED".into(),
-                message: format!("Failed to start bpftrace: {}", e),
-                retryable: Some(false),
-                detail: None,
+            return Ok(CollectorRawOutput {
+                stdout: Vec::new(),
+                stderr: format!("Failed to start bpftrace: {}", e).into_bytes(),
+                status: "BPFTRACE_SCRIPT_LOAD_FAILED".to_string(),
+                duration_ms: 0,
+                timed_out: false,
             });
-            drop(errors_guard);
-            return Ok(build_evidence(
-                cfg,
-                scope_key,
-                collection_id,
-                probe_id,
-                match Arc::try_unwrap(latencies) {
-                    Ok(mutex) => match mutex.into_inner() {
-                        Ok(value) => value,
-                        Err(_) => {
-                            return Err(PodflowError::lock_error(
-                                "Failed to get inner value from mutex",
-                            ))
-                        }
-                    },
-                    Err(_) => return Err(PodflowError::internal("Failed to unwrap Arc")),
-                },
-                *bytes_total
-                    .lock()
-                    .map_err(|_| PodflowError::lock_error("Failed to acquire lock"))?,
-                *io_count
-                    .lock()
-                    .map_err(|_| PodflowError::lock_error("Failed to acquire lock"))?,
-                *timeout_count
-                    .lock()
-                    .map_err(|_| PodflowError::lock_error("Failed to acquire lock"))?,
-                match Arc::try_unwrap(events) {
-                    Ok(mutex) => match mutex.into_inner() {
-                        Ok(value) => value,
-                        Err(_) => {
-                            return Err(PodflowError::lock_error(
-                                "Failed to get inner value from mutex",
-                            ))
-                        }
-                    },
-                    Err(_) => return Err(PodflowError::internal("Failed to unwrap Arc")),
-                },
-                match Arc::try_unwrap(errors) {
-                    Ok(mutex) => match mutex.into_inner() {
-                        Ok(value) => value,
-                        Err(_) => {
-                            return Err(PodflowError::lock_error(
-                                "Failed to get inner value from mutex",
-                            ))
-                        }
-                    },
-                    Err(_) => return Err(PodflowError::internal("Failed to unwrap Arc")),
-                },
-                "failed",
-            ));
         }
     };
 
@@ -173,68 +100,107 @@ pub fn run_block_io_collect_poc(cfg: BlockIoCollectorConfig) -> Result<Evidence,
         None => {
             return Err(PodflowError::internal(
                 "Failed to capture stdout from bpftrace process",
-            ))
+            ));
         }
     };
     let reader = BufReader::new(stdout);
 
-    // 采集超时控制
     let start_time = Instant::now();
     let timeout = Duration::from_secs(duration_sec);
 
-    // 解析 bpftrace 输出
+    let mut lines = Vec::new();
     let mut saw_control_line = false;
     let mut timed_out = false;
+
     for line in reader.lines() {
         if start_time.elapsed() > timeout {
             timed_out = true;
             break;
         }
-
-        let line_str = match line {
-            Ok(l) => l,
+        match line {
+            Ok(l) => {
+                if let Ok(event) = serde_json::from_str::<BpftraceBlockIoEvent>(&l) {
+                    if crate::collector::bpftrace_adapter::is_control_event_type(&event.event_type)
+                    {
+                        saw_control_line = true;
+                    }
+                }
+                lines.push(l);
+            }
             Err(_) => continue,
-        };
+        }
+    }
 
-        // 解析 JSON 输出
-        if let Ok(event) = serde_json::from_str::<BpftraceBlockIoEvent>(&line_str) {
+    let stdout = lines.join("\n").into_bytes();
+    let parsed_count = lines.len();
+
+    let finalize_result = crate::collector::bpftrace_adapter::finalize_bpftrace_child(
+        child,
+        parsed_count,
+        saw_control_line,
+        timed_out,
+    );
+
+    let duration_ms = start_time.elapsed().as_millis() as u64;
+
+    match finalize_result {
+        Ok(stderr_lines) => Ok(CollectorRawOutput {
+            stdout,
+            stderr: stderr_lines.join("\n").into_bytes(),
+            status: "success".to_string(),
+            duration_ms,
+            timed_out,
+        }),
+        Err(e) => Ok(CollectorRawOutput {
+            stdout,
+            stderr: e.message.clone().into_bytes(),
+            status: e.code.clone(),
+            duration_ms,
+            timed_out,
+        }),
+    }
+}
+
+/// 解析 block_io 采集输出并构造 Evidence（纯函数）。
+pub fn parse_block_io_collect_output(
+    cfg: BlockIoCollectorConfig,
+    raw: CollectorRawOutput,
+) -> Result<Evidence, PodflowError> {
+    let scope_key = make_scope_key(
+        cfg.pod.as_ref().and_then(|p| p.uid.as_deref()),
+        cfg.cgroup_id.as_deref(),
+    );
+    let collection_id = uuid::Uuid::new_v4().to_string();
+    let probe_id = "block_io_latency.bt";
+
+    let mut latencies: Vec<u64> = Vec::new();
+    let mut bytes_total: u64 = 0;
+    let mut io_count: u64 = 0;
+    let mut timeout_count: u64 = 0;
+    let mut events: Vec<BpftraceBlockIoEvent> = Vec::new();
+    let mut errors: Vec<CollectionError> = Vec::new();
+
+    for line in String::from_utf8_lossy(&raw.stdout).lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        if let Ok(event) = serde_json::from_str::<BpftraceBlockIoEvent>(line) {
             if crate::collector::bpftrace_adapter::is_control_event_type(&event.event_type) {
-                saw_control_line = true;
                 continue;
             }
             match event.event_type.as_str() {
                 "io_complete" => {
                     if let Some(latency) = event.latency_us {
-                        let mut latencies = latencies_clone
-                            .lock()
-                            .map_err(|_| PodflowError::lock_error("Failed to acquire lock"))?;
                         latencies.push(latency);
                     }
                     if let Some(b) = event.bytes {
-                        let mut bytes_total = bytes_total
-                            .lock()
-                            .map_err(|_| PodflowError::lock_error("Failed to acquire lock"))?;
-                        *bytes_total += b;
+                        bytes_total += b;
                     }
-                    {
-                        let mut io_count = io_count
-                            .lock()
-                            .map_err(|_| PodflowError::lock_error("Failed to acquire lock"))?;
-                        *io_count += 1;
-                    }
-                    let mut events = events_clone
-                        .lock()
-                        .map_err(|_| PodflowError::lock_error("Failed to acquire lock"))?;
+                    io_count += 1;
                     events.push(event);
                 }
                 "io_timeout" => {
-                    let mut timeout_count = timeout_count
-                        .lock()
-                        .map_err(|_| PodflowError::lock_error("Failed to acquire lock"))?;
-                    *timeout_count += 1;
-                    let mut events = events_clone
-                        .lock()
-                        .map_err(|_| PodflowError::lock_error("Failed to acquire lock"))?;
+                    timeout_count += 1;
                     events.push(event);
                 }
                 _ => {}
@@ -242,48 +208,33 @@ pub fn run_block_io_collect_poc(cfg: BlockIoCollectorConfig) -> Result<Evidence,
         }
     }
 
-    // 停止 bpftrace 并校验退出状态（仅因到达窗口 deadline 而 break 时视为预期停止）
-    let parsed_count = events
-        .lock()
-        .map_err(|_| PodflowError::lock_error("Failed to acquire lock"))?
-        .len();
-    if let Err(e) = crate::collector::bpftrace_adapter::finalize_bpftrace_child(
-        child,
-        parsed_count,
-        saw_control_line,
-        timed_out,
-    ) {
-        let mut errors_guard = errors
-            .lock()
-            .map_err(|_| PodflowError::lock_error("Failed to acquire lock"))?;
-        errors_guard.push(e);
-        drop(errors_guard);
+    if raw.timed_out {
+        errors.push(CollectionError {
+            code: "COLLECTION_TIMEOUT".into(),
+            message: "Collection timed out".into(),
+            retryable: Some(false),
+            detail: None,
+        });
     }
 
-    // 收集结果（使用 lock 获取数据，避免 Arc::try_unwrap 因引用计数失败）
-    let latencies: Vec<u64> = Arc::try_unwrap(latencies)
-        .map(|m| m.into_inner().unwrap_or_default())
-        .unwrap_or_else(|arc| arc.lock().map(|m| m.clone()).unwrap_or_default());
-    let bytes_total: u64 = Arc::try_unwrap(bytes_total)
-        .map(|m| m.into_inner().unwrap_or(0))
-        .unwrap_or_else(|arc| arc.lock().map(|g| *g).unwrap_or(0));
-    let io_count: u64 = Arc::try_unwrap(io_count)
-        .map(|m| m.into_inner().unwrap_or(0))
-        .unwrap_or_else(|arc| arc.lock().map(|g| *g).unwrap_or(0));
-    let timeout_count: u64 = Arc::try_unwrap(timeout_count)
-        .map(|m| m.into_inner().unwrap_or(0))
-        .unwrap_or_else(|arc| arc.lock().map(|g| *g).unwrap_or(0));
-    let events: Vec<BpftraceBlockIoEvent> = Arc::try_unwrap(events)
-        .map(|m| m.into_inner().unwrap_or_default())
-        .unwrap_or_else(|arc| arc.lock().map(|m| m.clone()).unwrap_or_default());
-    let errors: Vec<CollectionError> = Arc::try_unwrap(errors)
-        .map(|m| m.into_inner().unwrap_or_default())
-        .unwrap_or_else(|arc| arc.lock().map(|m| m.clone()).unwrap_or_default());
+    if raw.status != "success" {
+        errors.push(CollectionError {
+            code: raw.status.clone(),
+            message: String::from_utf8_lossy(&raw.stderr).to_string(),
+            retryable: Some(false),
+            detail: None,
+        });
+    }
 
     let has_bpftrace_error = errors.iter().any(|e| {
         matches!(
             e.code.as_str(),
-            "BPFTRACE_EXIT_NONZERO" | "BPFTRACE_NO_OUTPUT" | "BPFTRACE_WAIT_FAILED"
+            "BPFTRACE_EXIT_NONZERO"
+                | "BPFTRACE_NO_OUTPUT"
+                | "BPFTRACE_WAIT_FAILED"
+                | "BPFTRACE_SCRIPT_LOAD_FAILED"
+                | "DAEMON_ERROR"
+                | "DAEMON_CANCELLED"
         )
     });
     let collection_status = if errors.is_empty() {
@@ -307,6 +258,12 @@ pub fn run_block_io_collect_poc(cfg: BlockIoCollectorConfig) -> Result<Evidence,
         errors,
         collection_status,
     ))
+}
+
+/// 运行真实的 bpftrace block_io 采集（第 1 周 PoC）
+pub fn run_block_io_collect_poc(cfg: BlockIoCollectorConfig) -> Result<Evidence, PodflowError> {
+    let raw = run_block_io_collect_raw(&cfg)?;
+    parse_block_io_collect_output(cfg, raw)
 }
 
 // Internal helper used only once; extracting a struct for these temporary counters
@@ -532,5 +489,116 @@ fn build_evidence(
         events_topology,
         top_calls: None,
         attribution,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::collector::CollectorRawOutput;
+
+    fn make_test_cfg() -> BlockIoCollectorConfig {
+        BlockIoCollectorConfig {
+            task_id: "test-task".to_string(),
+            time_window: TimeWindow {
+                start_time_ms: 0,
+                end_time_ms: 1000,
+                collection_interval_ms: None,
+            },
+            pod: None,
+            container_id: None,
+            cgroup_id: None,
+            requested_metrics: vec![],
+            requested_events: vec![],
+            nri_table: None,
+            target_pids: None,
+        }
+    }
+
+    #[test]
+    fn test_parse_block_io_success() {
+        let stdout = r#"
+{"type":"start"}
+{"type":"io_complete","pid":1,"comm":"app","latency_us":1200,"bytes":4096}
+{"type":"io_complete","pid":1,"comm":"app","latency_us":800,"bytes":2048}
+"#
+        .to_string();
+        let raw = CollectorRawOutput {
+            stdout: stdout.into_bytes(),
+            stderr: Vec::new(),
+            status: "success".to_string(),
+            duration_ms: 100,
+            timed_out: false,
+        };
+        let evidence = parse_block_io_collect_output(make_test_cfg(), raw).unwrap();
+        assert_eq!(evidence.evidence_type, "block_io");
+        assert!(evidence.metric_summary.contains_key("io_latency_p99_ms"));
+    }
+
+    #[test]
+    fn test_parse_block_io_error_status() {
+        let raw = CollectorRawOutput {
+            stdout: Vec::new(),
+            stderr: "bpftrace failed".to_string().into_bytes(),
+            status: "BPFTRACE_EXIT_NONZERO".to_string(),
+            duration_ms: 100,
+            timed_out: false,
+        };
+        let evidence = parse_block_io_collect_output(make_test_cfg(), raw).unwrap();
+        assert_eq!(evidence.collection.collection_status, "failed");
+    }
+
+    #[test]
+    fn test_parse_block_io_timeout() {
+        let raw = CollectorRawOutput {
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+            status: "success".to_string(),
+            duration_ms: 100,
+            timed_out: true,
+        };
+        let evidence = parse_block_io_collect_output(make_test_cfg(), raw).unwrap();
+        assert_eq!(evidence.collection.collection_status, "partial");
+        assert!(evidence
+            .collection
+            .errors
+            .iter()
+            .any(|e| e.code == "COLLECTION_TIMEOUT"));
+    }
+
+    #[test]
+    fn test_parse_block_io_healthy_window_zero_events() {
+        let raw = CollectorRawOutput {
+            stdout: r#"{"type":"start"}
+{"type":"stats"}
+{"type":"end"}"#
+                .to_string()
+                .into_bytes(),
+            stderr: Vec::new(),
+            status: "success".to_string(),
+            duration_ms: 100,
+            timed_out: false,
+        };
+        let evidence = parse_block_io_collect_output(make_test_cfg(), raw).unwrap();
+        assert_eq!(evidence.collection.collection_status, "success");
+    }
+
+    #[test]
+    fn test_parse_block_io_no_output_status_is_failed() {
+        let raw = CollectorRawOutput {
+            stdout: Vec::new(),
+            stderr: "no output".to_string().into_bytes(),
+            status: "BPFTRACE_NO_OUTPUT".to_string(),
+            duration_ms: 100,
+            timed_out: false,
+        };
+        let evidence = parse_block_io_collect_output(make_test_cfg(), raw).unwrap();
+        assert_eq!(evidence.collection.collection_status, "failed");
+        assert!(!evidence.collection.errors.is_empty());
+        assert!(evidence
+            .collection
+            .errors
+            .iter()
+            .any(|e| e.code == "BPFTRACE_NO_OUTPUT"));
     }
 }

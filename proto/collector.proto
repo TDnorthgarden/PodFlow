@@ -7,10 +7,11 @@ message CollectRequest {
     string script_path = 2;          // bpftrace脚本路径
     string script_content = 3;       // 脚本内容（可选，优先于script_path）
     uint64 duration_secs = 4;        // 采集时长
-    optional uint32 scope_pid = 5;   // 目标进程PID（可选）
+    optional uint32 scope_pid = 5;   // 目标进程PID（可选，兼容旧字段）
     optional string cgroup_id = 6;   // 目标cgroup（可选）
     string evidence_type = 7;        // 证据类型
     map<string, string> params = 8;  // 额外参数
+    repeated uint32 scope_pids = 9;  // 目标进程PID列表（优先于 scope_pid）
 }
 
 // 采集响应
