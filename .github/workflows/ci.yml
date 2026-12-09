@@ -1,0 +1,116 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    name: Check
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install protoc
+        uses: arduino/setup-protoc@v3
+        with:
+          version: "21.12"
+
+      # rust-toolchain.toml 固定了 channel 与 components，
+      # 不重复指定 toolchain，避免 CI 与本地版本漂移及重复下载。
+      - uses: dtolnay/rust-toolchain@master
+
+      - name: Cache cargo/target
+        uses: Swatinem/rust-cache@v2
+        with:
+          cache-targets: true
+
+      - name: cargo check (default)
+        run: cargo check --locked --all-targets
+
+      - name: cargo check (api feature)
+        run: cargo check --locked --all-targets --features api
+
+      - name: cargo check (nri-grpc feature)
+        run: cargo check --locked --all-targets --features nri-grpc
+
+      - name: cargo check (k8s-integration feature)
+        run: cargo check --locked --all-targets --features k8s-integration
+
+  fmt:
+    name: Format
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      # rust-toolchain.toml 固定了 channel 与 components，
+      # 不重复指定 toolchain，避免 CI 与本地版本漂移及重复下载。
+      - uses: dtolnay/rust-toolchain@master
+
+      - name: cargo fmt --check
+        run: cargo fmt --all -- --check
+
+  clippy:
+    name: Clippy
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install protoc
+        uses: arduino/setup-protoc@v3
+        with:
+          version: "21.12"
+
+      # rust-toolchain.toml 固定了 channel 与 components，
+      # 不重复指定 toolchain，避免 CI 与本地版本漂移及重复下载。
+      - uses: dtolnay/rust-toolchain@master
+
+      - name: Cache cargo/target
+        uses: Swatinem/rust-cache@v2
+        with:
+          cache-targets: true
+
+      # Existing clippy warnings have been cleaned up; treat any new warning as an error.
+      - name: cargo clippy
+        run: cargo clippy --locked --all-targets --no-deps -- -D warnings
+
+  test:
+    name: Test
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install protoc
+        uses: arduino/setup-protoc@v3
+        with:
+          version: "21.12"
+
+      # rust-toolchain.toml 固定了 channel 与 components，
+      # 不重复指定 toolchain，避免 CI 与本地版本漂移及重复下载。
+      - uses: dtolnay/rust-toolchain@master
+
+      - name: Cache cargo/target
+        uses: Swatinem/rust-cache@v2
+        with:
+          cache-targets: true
+
+      - name: cargo test --lib
+        run: cargo test --locked --lib
+
+      - name: cargo test integration tests
+        run: |
+          cargo test --locked \
+            --test nri_integration_test \
+            --test api_integration_test \
+            --test fault_injection_test \
+            --test python_adapters_test \
+            --test uid_validation_test \
+            --test containerd_nri_integration_example
