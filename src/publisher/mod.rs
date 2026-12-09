@@ -1,6 +1,6 @@
 use crate::publisher::alert_adapter::RetryingAlertPusher;
 use crate::types::alert::{AlertInstance, AlertSeverity, AlertStatus};
-use crate::types::diagnosis::DiagnosisResult;
+use crate::types::diagnosis::{AiStatus, DiagnosisResult};
 use crate::types::evidence::Evidence;
 use serde_json;
 use std::collections::HashMap;
@@ -25,6 +25,15 @@ pub struct AlertPlatformConfig {
     pub max_retries: u32,
     /// 重试间隔（毫秒）
     pub retry_interval_ms: u64,
+}
+
+/// 根据 AI 处理状态决定是否应该推送远程告警。
+///
+/// 仅当 AI 增强成功返回 `AiStatus::Ok` 时才允许推送告警，
+/// 其他状态（失败/超时/不可用/证据不足）只进行本地落盘，
+/// 避免重复或错误告警。
+pub fn should_push_alerts(ai_status: &AiStatus) -> bool {
+    matches!(ai_status, AiStatus::Ok)
 }
 
 impl Default for AlertPlatformConfig {
@@ -298,6 +307,65 @@ impl ResultPublisher {
                 message: errors.join("; "),
             });
         }
+
+        Ok(result)
+    }
+
+    /// 仅发布本地结构化日志，不推送任何告警。
+    /// 用于 AI 增强失败或证据不足的场景，避免重复/无效告警推送。
+    pub async fn publish_local_only(
+        &self,
+        diagnosis: &DiagnosisResult,
+        evidences: &[Evidence],
+    ) -> Result<PublishResult, PublishError> {
+        let mut result = PublishResult {
+            local_files: Vec::new(),
+            alert_pushed: false,
+            alert_error: None,
+        };
+
+        // 发布本地结构化日志（在 spawn_blocking 中执行，避免在 tokio worker 上同步写文件）
+        let output_dir = self.output_dir.clone();
+        let diagnosis_for_files = diagnosis.clone();
+        let evidences_for_files: Vec<Evidence> = evidences.to_vec();
+        let join_handle = tokio::task::spawn_blocking(move || {
+            let mut local_files = Vec::new();
+            let publisher = ResultPublisher::new(&output_dir);
+            for evidence in &evidences_for_files {
+                match publisher.publish_evidence(evidence) {
+                    Ok(()) => {
+                        let filename = format!(
+                            "{}/evidence_{}_{}.json",
+                            output_dir, evidence.task_id, evidence.evidence_type
+                        );
+                        local_files.push(filename);
+                    }
+                    Err(e) => {
+                        tracing::warn!("Failed to publish evidence: {:?}", e);
+                    }
+                }
+            }
+            match publisher.publish_diagnosis(&diagnosis_for_files) {
+                Ok(()) => {
+                    let filename = format!(
+                        "{}/diagnosis_{}.json",
+                        output_dir, diagnosis_for_files.task_id
+                    );
+                    local_files.push(filename);
+                }
+                Err(e) => {
+                    tracing::warn!("Failed to publish diagnosis: {:?}", e);
+                }
+            }
+            local_files
+        });
+        result.local_files = join_handle.await.unwrap_or_else(|e| {
+            tracing::error!(
+                "spawn_blocking failed while publishing local files: {:?}",
+                e
+            );
+            Vec::new()
+        });
 
         Ok(result)
     }
@@ -791,5 +859,35 @@ mod tests {
         assert!(!result.alert_pushed);
         assert!(result.local_files.is_empty());
         assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn test_publish_local_only_does_not_push_alert() {
+        let (publisher, calls) = create_test_publisher_with_mock("/tmp/publish_local_only");
+        let diagnosis = create_test_diagnosis();
+        let result = publisher.publish_local_only(&diagnosis, &[]).await.unwrap();
+        assert!(!result.alert_pushed);
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn test_should_push_alerts_ok() {
+        assert!(should_push_alerts(&AiStatus::Ok));
+    }
+
+    #[test]
+    fn test_should_push_alerts_non_ok_local_only() {
+        for status in [
+            AiStatus::Unavailable,
+            AiStatus::Timeout,
+            AiStatus::Failed,
+            AiStatus::SkippedInsufficientEvidence,
+        ] {
+            assert!(
+                !should_push_alerts(&status),
+                "{:?} should not push alerts",
+                status
+            );
+        }
     }
 }

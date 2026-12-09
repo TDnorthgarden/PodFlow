@@ -314,9 +314,13 @@ impl AiWorker {
     }
 
     /// 发送增量通知给 Publisher
-    #[allow(dead_code)]
-    async fn notify_completion(&self, task_id: &str, diagnosis_id: &str, status: &str) {
-        if let Some(ref tx) = self.notification_tx {
+    async fn notify_completion(
+        notification_tx: &Option<mpsc::Sender<AiCompletionNotification>>,
+        task_id: &str,
+        diagnosis_id: &str,
+        status: &str,
+    ) {
+        if let Some(ref tx) = notification_tx {
             let notification = AiCompletionNotification {
                 task_id: task_id.to_string(),
                 diagnosis_id: diagnosis_id.to_string(),
@@ -349,36 +353,39 @@ impl AiWorker {
         loop {
             tokio::select! {
                 // 接收新任务
-                Some(task) = self.queue_rx.recv() => {
-                    let permit = match semaphore.clone().acquire_owned().await {
-                        Ok(permit) => permit,
-                        Err(e) => {
-                            tracing::error!("Failed to acquire semaphore permit: {}", e);
-                            continue;
+                task = self.queue_rx.recv() => {
+                    match task {
+                        Some(task) => {
+                            let permit = match semaphore.clone().acquire_owned().await {
+                                Ok(permit) => permit,
+                                Err(e) => {
+                                    tracing::error!("Failed to acquire semaphore permit: {}", e);
+                                    continue;
+                                }
+                            };
+                            let adapter = self.adapter.clone();
+                            let store = Arc::clone(&self.result_store);
+                            let queue_state = Arc::clone(&self.queue_state);
+                            let retry_limit = self.config.retry_limit;
+
+                            let notification_tx = self.notification_tx.clone();
+
+                            tokio::spawn(async move {
+                                let _permit = permit; // 持有到任务完成
+                                Self::process_task(task, adapter, store, queue_state, retry_limit, notification_tx).await;
+                            });
                         }
-                    };
-                    let adapter = self.adapter.clone();
-                    let store = Arc::clone(&self.result_store);
-                    let queue_state = Arc::clone(&self.queue_state);
-                    let retry_limit = self.config.retry_limit;
-
-                    let notification_tx = self.notification_tx.clone();
-
-                    tokio::spawn(async move {
-                        let _permit = permit; // 持有到任务完成
-                        Self::process_task(task, adapter, store, queue_state, retry_limit, notification_tx).await;
-                    });
+                        None => {
+                            tracing::info!("[AI Worker] Queue closed, shutting down");
+                            break;
+                        }
+                    }
                 }
 
                 // 定期清理
                 _ = cleanup_interval.tick() => {
                     self.result_store.cleanup(3_600_000).await; // 保留1小时
                     tracing::debug!("[AI Worker] Cleanup completed");
-                }
-
-                else => {
-                    tracing::info!("[AI Worker] Queue closed, shutting down");
-                    break;
                 }
             }
         }
@@ -401,17 +408,8 @@ impl AiWorker {
             match Self::attempt_task(&current_task, &adapter, &store, &queue_state).await {
                 Ok(()) => {
                     // 成功或最终失败都发通知
-                    if let Some(ref tx) = notification_tx {
-                        let notification = AiCompletionNotification {
-                            task_id: task_id.clone(),
-                            diagnosis_id: task_id.clone(),
-                            status: "completed".to_string(),
-                            completed_at_ms: chrono::Utc::now().timestamp_millis(),
-                        };
-                        if let Err(e) = tx.send(notification).await {
-                            tracing::warn!("[AI Worker] Failed to send notification: {}", e);
-                        }
-                    }
+                    Self::notify_completion(&notification_tx, &task_id, &task_id, "completed")
+                        .await;
                     return;
                 }
                 Err(e) => {
@@ -488,20 +486,8 @@ impl AiWorker {
                         }
 
                         // 失败也发通知
-                        if let Some(ref tx) = notification_tx {
-                            let notification = AiCompletionNotification {
-                                task_id: task_id.clone(),
-                                diagnosis_id: task_id.clone(),
-                                status: "failed".to_string(),
-                                completed_at_ms: chrono::Utc::now().timestamp_millis(),
-                            };
-                            if let Err(e) = tx.send(notification).await {
-                                tracing::warn!(
-                                    "[AI Worker] Failed to send failure notification: {}",
-                                    e
-                                );
-                            }
-                        }
+                        Self::notify_completion(&notification_tx, &task_id, &task_id, "failed")
+                            .await;
                         return;
                     }
                 }
@@ -626,41 +612,14 @@ impl AiWorker {
 
 /// 便捷函数：启动AI异步系统
 ///
-/// 返回：任务队列、结果存储、任务接收器、通知接收器
+/// 返回：任务队列、结果存储、任务接收器
 pub fn start_ai_system(
     _config: AiWorkerConfig,
-) -> (
-    AiTaskQueue,
-    Arc<AiResultStore>,
-    mpsc::Receiver<AiTask>,
-    mpsc::Receiver<AiCompletionNotification>,
-) {
+) -> (AiTaskQueue, Arc<AiResultStore>, mpsc::Receiver<AiTask>) {
     let (queue, rx) = AiTaskQueue::new(1000); // 队列容量1000
     let store = Arc::new(AiResultStore::new());
-    let _queue_state = queue.get_pending_tasks();
 
-    // 创建通知通道（容量100，避免通知丢失）
-    let (_notif_tx, notif_rx) = mpsc::channel(100);
-
-    // 将通知发送器附加到队列（供 Worker 使用）
-    // 注意：实际 Worker 创建时需要通过 queue_state 获取
-    // 这里仅创建通道，Worker 创建时传入发送端
-
-    (queue, store, rx, notif_rx)
-}
-
-/// 启动AI Worker（带通知功能）
-///
-/// 此函数创建并启动一个AI Worker，支持向主线程发送完成通知
-pub async fn run_ai_worker_with_notifications(
-    config: AiWorkerConfig,
-    queue_rx: mpsc::Receiver<AiTask>,
-    result_store: Arc<AiResultStore>,
-    notification_tx: Option<mpsc::Sender<AiCompletionNotification>>,
-) {
-    let queue_state = Arc::new(RwLock::new(HashMap::new()));
-    let worker = AiWorker::new(config, queue_rx, result_store, queue_state, notification_tx);
-    worker.run().await;
+    (queue, store, rx)
 }
 
 #[cfg(test)]

@@ -33,7 +33,6 @@ use podflow::types::error::{PodflowError, Result};
 use std::sync::Arc;
 use tokio::net::TcpListener;
 use tokio::signal::unix::{signal, SignalKind};
-#[cfg(feature = "nri-grpc")]
 use tokio::sync::mpsc;
 use tracing_subscriber::EnvFilter;
 
@@ -314,7 +313,10 @@ async fn run_server() {
             poll_interval_ms: 100,
             cleanup_interval_secs: 300,
         };
-        let (queue, store, rx, mut notif_rx) = start_ai_system(worker_config.clone());
+        let (queue, store, rx) = start_ai_system(worker_config.clone());
+
+        // 由外部持有通知通道发送端，Worker 存活期间通道不会关闭
+        let (notif_tx, mut notif_rx) = mpsc::channel(100);
 
         // 启动AI Worker后台任务
         let worker = AiWorker::new(
@@ -322,7 +324,7 @@ async fn run_server() {
             rx,
             Arc::clone(&store),
             queue.get_pending_tasks(),
-            None,
+            Some(notif_tx),
         );
         tokio::spawn(async move {
             worker.run().await;
@@ -352,14 +354,23 @@ async fn run_server() {
                             let diagnosis = &enhanced.enhanced;
 
                             tracing::info!(
-                                "[Publisher Notifier] AI enhanced result ready for task {} (processing: {}ms, evidences: {})",
+                                "[Publisher Notifier] AI enhanced result ready for task {} (status: {:?}, processing: {}ms, evidences: {})",
                                 notification.task_id,
+                                enhanced.ai_status,
                                 enhanced.processing_ms,
                                 evidences.len()
                             );
 
-                            // 发布增强后的诊断和原始证据
-                            match publisher.publish_all(diagnosis, evidences).await {
+                            // 仅当 AI 增强成功时才推送告警；失败/证据不足只落盘，
+                            // 避免与主链路的告警推送重复。
+                            let publish_result =
+                                if podflow::publisher::should_push_alerts(&enhanced.ai_status) {
+                                    publisher.publish_all(diagnosis, evidences).await
+                                } else {
+                                    publisher.publish_local_only(diagnosis, evidences).await
+                                };
+
+                            match publish_result {
                                 Ok(result) => {
                                     tracing::info!(
                                         "[Publisher Notifier] Published AI enhanced result for task {} (files: {}, alert: {})",

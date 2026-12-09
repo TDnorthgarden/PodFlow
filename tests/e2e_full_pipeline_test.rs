@@ -187,7 +187,7 @@ async fn test_e2e_ai_enhanced_pipeline() {
         retry_limit: 2,
     };
 
-    let (queue, store, _rx, _notif_rx) = start_ai_system(worker_config.clone());
+    let (queue, store, _rx) = start_ai_system(worker_config.clone());
 
     // 启动 AI Worker（模拟）
     let worker_store = Arc::clone(&store);

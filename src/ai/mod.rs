@@ -7,15 +7,9 @@
 //! 4. 异步AI增强（后台处理，不阻塞主链路）
 
 pub mod async_bridge;
-pub mod llm_client;
-pub mod real_ai_integration;
 
 // 重新导出常用类型（AiEnhancedDiagnosis 在本模块定义）
 pub use async_bridge::{AiResultStore, AiTask, AiTaskQueue};
-pub use real_ai_integration::{
-    AiCallManager, AiCallResult, AiResponseCache, AiServiceClient, AnthropicServiceClient,
-    OpenAiServiceClient, RetryPolicy,
-};
 
 use crate::types::diagnosis::{AiStatus, DiagnosisResult, Recommendation};
 use crate::types::evidence::Evidence;
