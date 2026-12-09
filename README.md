@@ -67,15 +67,17 @@ PodFlow 是一个面向容器环境的智能故障诊断插件，基于 eBPF/bpf
 
 | 指标 | 值 |
 |------|-----|
-| 单元测试 | 174 passed, 0 failed, 0 ignored |
-| 集成测试 | 41 通过 / 0 失败 / 4 ignored (6 个 CI 选中集成测试文件, 非 root 环境) |
+| 单元测试 | 203 passed, 0 failed, 1 ignored (需真实 SMTP) |
+| 集成测试 | 53 通过 / 0 失败 / 4 ignored (8 个 CI 选中集成测试文件, 非 root 环境) |
+|            | - advanced_rules_integration_test: 5/5 |
+|            | - ai_async_pipeline_test: 6/6 |
 |            | - nri_integration_test: 4/4 |
-|            | - api_integration_test: 5 通过 + 3 ignored (requires root/bpftrace) |
+|            | - api_integration_test: 6 通过 + 3 ignored (requires root/bpftrace) |
 |            | - fault_injection_test: 3 通过 + 1 ignored (耗时套件) |
 |            | - python_adapters_test: 8/8 |
 |            | - uid_validation_test: 11/11 |
 |            | - containerd_nri_integration_example: 10/10 |
-| clippy | 0 警告 (CI 门禁 -D warnings，17 处带理由局部 #[allow]) |
+| clippy | 0 警告 (CI 门禁 -D warnings) |
 | cargo fmt | 全量格式化通过 (CI 门禁 --check) |
 | 工具链 | Rust 1.90.0 固定 (rust-toolchain.toml) |
 | 构建 | cargo check --locked 默认/api/nri-grpc/k8s-integration 四组合全通过 |
@@ -232,9 +234,7 @@ podflow/
 │   │   └── trigger.rs       # 触发诊断接口
 │   ├── ai/                  # AI 增强模块
 │   │   ├── async_bridge.rs
-│   │   ├── llm_client.rs
-│   │   ├── mod.rs
-│   │   └── real_ai_integration.rs
+│   │   └── mod.rs
 │   ├── collector/           # 数据采集模块
 │   ├── diagnosis/           # 诊断引擎
 │   ├── publisher/           # 结果发布器
@@ -276,6 +276,7 @@ alert:
     - webhook
     - dingtalk    # 可选，支持 HmacSHA256 加签
     - wechat      # 可选，企业微信
+    - email       # 可选，支持 none/starttls/tls
 
 # 条件触发器
 condition_triggers:
@@ -309,6 +310,7 @@ PodFlow 支持以下环境变量（`PODFLOW_*` 优先，`NUTS_*` 旧名兼容但
 | `PODFLOW_AI_PROVIDER` | AI 提供商 | `openai` |
 | `PODFLOW_AI_MODEL` | AI 模型 | `gpt-4` |
 | `PODFLOW_AI_ENDPOINT` | AI 端点 URL | - |
+| `PODFLOW_SMTP_PASSWORD` | SMTP 密码 (Email 告警) | - |
 
 > **迁移提示**: 旧 `NUTS_*` 环境变量仍可使用，但会输出一次性 deprecation warning。详见 [MIGRATION.md](MIGRATION.md)。
 ```
@@ -461,6 +463,8 @@ sudo systemctl start podflow-collector podflow
 ---
 
 ## 🤖 AI 增强功能
+
+> **架构说明**: 删除了冗余的 llm_client.rs、real_ai_integration.rs (约 1500 行)，现仅保留 ai/mod.rs 中的 AiAdapter + async_bridge 队列/worker 单一实现。
 
 ### 支持的 AI 提供商
 

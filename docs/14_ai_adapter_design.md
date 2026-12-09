@@ -78,11 +78,13 @@
 
 ### 2. LLM 客户端 (LlmClient)
 
-支持多种 LLM 后端：
-- **OpenAI** (GPT-4, GPT-3.5)
-- **Anthropic Claude**
-- **本地模型** (通过 Ollama/vLLM)
-- **自定义端点** (兼容 OpenAI API)
+> ⚠️ **已移除**: 原 llm_client.rs 已删除，AiAdapter 现在是唯一实现。
+
+~~支持多种 LLM 后端：~~
+~~- **OpenAI** (GPT-4, GPT-3.5)~~
+~~- **Anthropic Claude**~~
+~~- **本地模型** (通过 Ollama/vLLM)~~
+~~- **自定义端点** (兼容 OpenAI API)~~
 
 ### 3. 响应解析器 (ResponseParser)
 
@@ -142,9 +144,25 @@ impl DiagnosisResult {
 │  ────────────────────────────────────────────────              │
 │  构建提示词 → 调用 LLM → 解析结果 → 更新诊断                   │
 │       ↓                                                    │
-│  通过 WebSocket/Callback 通知客户端结果更新                     │
+│  通知通道: async_bridge 队列 → worker 处理 → store 存储       │
+│       ↓                                                    │
+│  告警推送: should_push_alerts(ai_status==Ok) → 渠道发送       │
 └──────────────────────────────────────────────────────────────┘
 ```
+
+### 通知通道端到端说明
+
+修复了原 start_ai_system 内部通道即创建即丢弃、main 传 None 导致通知循环启动即退出的问题。现在实现：
+
+1. **队列 (async_bridge)**: AI 任务入队，异步处理
+2. **Worker**: 从队列消费，调用 LLM，解析结果
+3. **Store**: 结果持久化到本地存储
+4. **通知**: 结果更新后，通过 should_push_alerts 判断是否推送告警
+
+### should_push_alerts 语义
+
+- **仅 ai_status==Ok 推送**: AI 分析成功时才推送告警，避免失败/证据不足时双发
+- **增强版复用 dedup_key**: 增强版告警复用原 dedup_key，依赖平台 upsert 语义去重
 
 ## 降级策略
 

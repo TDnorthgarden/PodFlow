@@ -262,6 +262,38 @@ rules:
 - **引擎内置规则**: 引擎内置的默认高级规则（correlation/statistical/trend）仍然生效，可通过 `/v1/rules` 列表查看
 - **阈值规则 API**: 阈值规则 API (`POST /v1/rules`) 可正常创建和管理，支持即时生效
 
+### 5.3 YAML 格式迁移
+
+旧版 YAML 使用 operator 编码，新版使用 rule_kind + params 结构：
+
+**旧格式 (已废弃，将自动迁移)**:
+```yaml
+rules:
+  - rule_id: latency_spike
+    evidence_type: network
+    metric_name: latency_p99_ms
+    threshold: 3.0
+    operator: "STATISTICAL:SuddenSpike"  # ⚠️ 已废弃
+```
+
+**新格式**:
+```yaml
+rules:
+  - rule_id: latency_spike
+    rule_kind: statistical
+    evidence_type: network
+    metric_name: latency_p99_ms
+    params:
+      anomaly_type: SuddenSpike
+      window_size: 60
+      threshold: 3.0
+```
+
+**自动迁移行为**:
+- `operator: "STATISTICAL:x"` → 自动转换为 `rule_kind: statistical` + `params`，输出 deprecation warning
+- `operator: "TREND:dir"` → 自动转换为 `rule_kind: trend` + `params`，输出 deprecation warning
+- `operator: "CORRELATION"` → 返回 `LegacyOperatorEncoding` 错误，要求改用 `rule_kind` + `params` 格式
+
 ---
 
 ## 六、告警渠道支持状态
@@ -271,9 +303,28 @@ rules:
 | Webhook | ✅ 已实现 | 含 X-Dedup-Key 去重头 |
 | DingTalk | ✅ 已实现 | 可选 HmacSHA256 加签 |
 | WeChat | ✅ 已实现 | 企业微信 |
+| Email | ✅ 已实现 | 支持 none/starttls/tls，密码优先 config 否则 env PODFLOW_SMTP_PASSWORD |
 | Kafka | ❌ 延后 | 返回 UNSUPPORTED_CHANNEL |
-| Email | ❌ 延后 | 返回 UNSUPPORTED_CHANNEL |
 | SMS | ❌ 延后 | 返回 UNSUPPORTED_CHANNEL |
+
+### 3.1 Email 渠道配置示例
+
+```yaml
+alert:
+  enabled: true
+  endpoint: "https://your-email-server.com/smtp"
+  channels:
+    - email
+  email:
+    smtp_host: "smtp.example.com"
+    smtp_port: 587  # 25/587/465
+    smtp_security: starttls  # none/starttls/tls
+    from: "podflow@example.com"
+    to:
+      - "admin@example.com"
+      - "oncall@example.com"
+    # password 优先从 config.yaml 获取，否则从环境变量 PODFLOW_SMTP_PASSWORD 读取
+```
 
 ---
 
@@ -291,18 +342,49 @@ rules:
 
 ---
 
-## 八、升级检查清单
+## 八、AI 公开符号移除
+
+### 8.1 已删除的模块
+
+以下模块已从 `podflow::ai` 公开 API 中移除：
+
+- `podflow::ai::llm_client` - 已删除
+- `podflow::ai::real_ai_integration` - 已删除
+- `podflow::ai::ai_enhanced_engine` (在 diagnosis 模块) - 已删除
+
+### 8.2 唯一实现
+
+现在 `podflow::ai::AiAdapter` + `async_bridge` 队列/worker 是唯一的 AI 实现。
+
+### 8.3 迁移说明
+
+如果代码中使用了已删除的模块，需要修改 import：
+
+```rust
+// 旧 (已失效)
+use podflow::ai::llm_client::LlmClient;
+use podflow::ai::real_ai_integration::RealAiIntegration;
+use podflow::diagnosis::ai_enhanced_engine::AiEnhancedEngine;
+
+// 新 (唯一实现)
+use podflow::ai::AiAdapter;
+```
+
+---
+
+## 十一、升级检查清单
 
 - [ ] 更新环境变量: `NUTS_*` → `PODFLOW_*` (可选，兼容期内仍可用)
 - [ ] 更新告警配置: `webhook_url` → `endpoint`，添加 `channels` 列表
 - [ ] 更新 AI 配置: 添加 `endpoint` 字段，修正 `api_key` 位置
 - [ ] 新增规则持久化配置: `rules.persist_path`
-- [ ] 测试告警渠道: 验证 webhook/dingtalk/wechat 正常接收
-- [ ] 确认高级规则: 了解 correlation/statistical/trend API 返回 501（内置规则仍生效）
+- [ ] 测试告警渠道: 验证 webhook/dingtalk/wechat/email 正常接收
+- [ ] 确认高级规则: correlation/statistical/trend API 已开放 (HTTP 201)，支持增量同步
+- [ ] 如使用 AI: 了解 should_push_alerts 语义变化（仅 Ok 推送）
 
 ---
 
-## 九、回滚与支持
+## 十二、回滚与支持
 
 如遇到迁移问题：
 

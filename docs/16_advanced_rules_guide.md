@@ -98,10 +98,12 @@ curl -X POST http://localhost:8080/v1/rules \
 CorrelationRule {
     name: "规则名称",
     primary_evidence_type: "主要证据类型",
-    conditions: CorrelationCondition::All(vec![
-        MetricThreshold { metric_name: "latency", threshold: 100.0, operator: GreaterThan },
-        MetricThreshold { metric_name: "loss", threshold: 0.01, operator: GreaterThan },
-    ]),
+    conditions: CorrelationCondition::All {
+        conditions: vec![
+            MetricThreshold { metric_name: "latency", threshold: 100.0, operator: GreaterThan },
+            MetricThreshold { metric_name: "loss", threshold: 0.01, operator: GreaterThan },
+        ],
+    },
     conclusion_title: "关联诊断结论",
     severity: 8,
     related_evidence_types: vec!["network", "block_io"],
@@ -111,14 +113,10 @@ CorrelationRule {
 
 ### 2.4 创建关联规则 API
 
-> ⚠️ **暂未开放**: 当前版本返回 HTTP 501 UNSUPPORTED_RULE_TYPE
->
-> 引擎内置默认关联规则仍生效，可通过 `/v1/rules` 列表查看。阈值规则 API (/v1/rules) 可正常管理。
+> ✅ **已开放**: POST /v1/rules/correlation 返回 HTTP 201 (参数错误 400; 冲突 409)
 
 ```bash
-# 预期返回: HTTP 501 Unimplemented
-# {"error": "UNSUPPORTED_RULE_TYPE", "message": "Correlation rule creation not yet implemented"}
-
+# 成功返回: HTTP 201 Created
 curl -X POST http://localhost:8080/v1/rules/correlation \
   -H "Content-Type: application/json" \
   -d '{
@@ -126,10 +124,18 @@ curl -X POST http://localhost:8080/v1/rules/correlation \
     "name": "网络延迟丢包关联规则",
     "primary_evidence_type": "network",
     "related_types": ["network"],
-    "conditions": [
-      {"metric_name": "latency_p99_ms", "threshold": 100.0, "operator": ">"},
-      {"metric_name": "packet_loss_rate", "threshold": 0.01, "operator": ">"}
-    ],
+    "conditions": {
+      "type": "all",
+      "conditions": [
+        {"metric_name": "latency_p99_ms", "threshold": 100.0, "operator": ">"},
+        {"metric_name": "packet_loss_rate", "threshold": 0.01, "operator": ">"}
+      ]
+    },
+    "conclusion_title": "网络延迟高且伴随丢包，可能存在网络拥塞",
+    "severity": 8,
+    "enabled": true,
+    "description": "关联型规则: 延迟>100ms AND 丢包>1%"
+  }'
     "conclusion_title": "网络延迟高且伴随丢包，可能存在网络拥塞",
     "severity": 8
   }'
@@ -174,13 +180,10 @@ StatisticalRule {
 
 ### 3.3 创建统计规则 API
 
-> ⚠️ **暂未开放**: 当前版本返回 HTTP 501 UNSUPPORTED_RULE_TYPE
->
-> 引擎内置默认统计规则仍生效，可通过 `/v1/rules` 列表查看。阈值规则 API (/v1/rules) 可正常管理。
+> ✅ **已开放**: POST /v1/rules/statistical 返回 HTTP 201 (参数错误 400; 冲突 409)
 
 ```bash
-# 预期返回: HTTP 501 Unimplemented
-# {"error": "UNSUPPORTED_RULE_TYPE", "message": "Statistical rule creation not yet implemented"}
+# 成功返回: HTTP 201 Created
 
 # 突发异常检测
 curl -X POST http://localhost:8080/v1/rules/statistical \
@@ -191,10 +194,13 @@ curl -X POST http://localhost:8080/v1/rules/statistical \
     "evidence_type": "network",
     "metric_name": "latency_p99_ms",
     "anomaly_type": "SuddenSpike",
-    "window_secs": 60,
+    "window_size": 60,
+    "time_window_ms": 60000,
     "threshold": 3.0,
     "conclusion_title": "网络延迟突发性跃迁，可能存在网络拥塞",
-    "severity": 8
+    "severity": 8,
+    "enabled": true,
+    "description": "统计型规则: 窗口60秒, 异常类型SuddenSpike"
   }'
 
 # 离群值检测
@@ -274,13 +280,10 @@ TrendRule {
 
 ### 4.5 创建趋势规则 API
 
-> ⚠️ **暂未开放**: 当前版本返回 HTTP 501 UNSUPPORTED_RULE_TYPE
->
-> 引擎内置默认趋势规则仍生效，可通过 `/v1/rules` 列表查看。阈值规则 API (/v1/rules) 可正常管理。
+> ✅ **已开放**: POST /v1/rules/trend 返回 HTTP 201 (参数错误 400; 冲突 409)
 
 ```bash
-# 预期返回: HTTP 501 Unimplemented
-# {"error": "UNSUPPORTED_RULE_TYPE", "message": "Trend rule creation not yet implemented"}
+# 成功返回: HTTP 201 Created
 
 # 内存使用增长趋势（OOM预测）
 curl -X POST http://localhost:8080/v1/rules/trend \
@@ -290,12 +293,17 @@ curl -X POST http://localhost:8080/v1/rules/trend \
     "name": "内存增长趋势预测",
     "evidence_type": "cgroup_contention",
     "metric_name": "memory_usage_percent",
+    "trend_type": "SustainedGrowth",
     "direction": "increasing",
     "min_slope": 0.5,
+    "window_size": 20,
+    "time_window_ms": 60000,
     "forecast_window_secs": 300,
     "forecast_threshold": 90.0,
     "conclusion_title": "内存使用率呈上升趋势，预测5分钟后将超过90%，存在OOM风险",
-    "severity": 9
+    "severity": 9,
+    "enabled": true,
+    "description": "趋势型规则: 方向increasing, 预测窗口300秒, 最小斜率0.5"
   }'
 
 # 网络延迟上升趋势
@@ -348,11 +356,11 @@ forecast_value = intercept + slope * forecast_window_secs
 
 | 方法 | 端点 | 功能 | 状态 |
 |:-----|:-----|:-----|:-----|
-| POST | `/v1/rules/correlation` | 创建关联型规则 | ⚠️ HTTP 501 |
-| POST | `/v1/rules/statistical` | 创建统计型规则 | ⚠️ HTTP 501 |
-| POST | `/v1/rules/trend` | 创建趋势型规则 | ⚠️ HTTP 501 |
+| POST | `/v1/rules/correlation` | 创建关联型规则 | ✅ HTTP 201/400/409 |
+| POST | `/v1/rules/statistical` | 创建统计型规则 | ✅ HTTP 201/400/409 |
+| POST | `/v1/rules/trend` | 创建趋势型规则 | ✅ HTTP 201/400/409 |
 
-> **注意**: 高级规则类型(correlation/statistical/trend)暂未开放 API 创建，但引擎内置默认高级规则仍参与诊断。阈值规则 API (/v1/rules) 可正常增删改查。
+> **注意**: 高级规则类型(correlation/statistical/trend)已开放 API 创建，支持增量同步。引擎内置默认高级规则仍参与诊断。阈值规则 API (/v1/rules) 可正常增删改查。
 
 ### 5.3 导入导出
 
@@ -467,38 +475,61 @@ rules:
     severity: 7
     enabled: true
 
-  # 关联型规则
+  # 关联型规则 (新格式: rule_kind + params)
   - rule_id: network_correlation
     name: 网络关联异常
-    evidence_type: network
-    metric_name: correlation_multi_metric
-    threshold: 0.0
-    operator: "CORRELATION"
+    rule_kind: correlation
+    primary_evidence_type: network
+    params:
+      conditions:
+        type: all
+        conditions:
+          - metric_name: latency_p99_ms
+            threshold: 100.0
+            operator: ">"
+          - metric_name: packet_loss_rate
+            threshold: 0.01
+            operator: ">"
     conclusion_title: 网络延迟高且伴随丢包
     severity: 8
+    enabled: true
     description: "关联型规则: 延迟>100ms AND 丢包>1%"
+    # ⚠️ 旧格式 operator: "CORRELATION" 已废弃，将自动迁移为 rule_kind + params
 
-  # 统计型规则
+  # 统计型规则 (新格式: rule_kind + params)
   - rule_id: latency_spike
     name: 延迟突发检测
+    rule_kind: statistical
     evidence_type: network
     metric_name: latency_p99_ms
-    threshold: 3.0
-    operator: "STATISTICAL:SuddenSpike"
+    params:
+      anomaly_type: SuddenSpike
+      window_size: 60
+      threshold: 3.0
     conclusion_title: 网络延迟突发性跃迁
     severity: 8
+    enabled: true
     description: "统计型规则: 窗口60秒, 异常类型SuddenSpike"
+    # ⚠️ 旧格式 operator: "STATISTICAL:SuddenSpike" 已废弃，将自动迁移为 rule_kind + params
 
-  # 趋势型规则
+  # 趋势型规则 (新格式: rule_kind + params)
   - rule_id: memory_growth
     name: 内存增长趋势
+    rule_kind: trend
     evidence_type: cgroup_contention
     metric_name: memory_usage_percent
-    threshold: 90.0
-    operator: "TREND:increasing"
+    params:
+      trend_type: SustainedGrowth
+      direction: increasing
+      min_slope: 0.5
+      window_size: 20
+      forecast_window_secs: 300
+      forecast_threshold: 90.0
     conclusion_title: 内存使用率呈上升趋势
     severity: 9
+    enabled: true
     description: "趋势型规则: 方向increasing, 预测窗口300秒, 最小斜率0.5"
+    # ⚠️ 旧格式 operator: "TREND:increasing" 已废弃，将自动迁移为 rule_kind + params
 ```
 
 ---

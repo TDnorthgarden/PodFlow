@@ -4,35 +4,39 @@
 
 ```
 tests/
-├── api_integration_test.rs          # API 端点集成测试
+├── advanced_rules_integration_test.rs  # 高级规则集成测试 (本轮新增)
+├── ai_async_pipeline_test.rs           # AI 异步流水线测试 (本轮新增)
+├── api_integration_test.rs             # API 端点集成测试
 ├── containerd_nri_integration_example.rs  # Containerd NRI 集成示例
-├── fault_injection_test.rs          # 故障注入测试
-├── k8s_e2e_test.rs                  # K8s E2E 测试 (需 k8s-integration feature)
-├── nri_integration_test.rs          # NRI 集成测试
-├── python_adapters_test.rs          # Python 适配器测试
-├── uid_validation_test.rs           # UID 验证测试
-└── README.md                        # 本文件
+├── fault_injection_test.rs             # 故障注入测试
+├── k8s_e2e_test.rs                     # K8s E2E 测试 (需 k8s-integration feature)
+├── nri_integration_test.rs             # NRI 集成测试
+├── python_adapters_test.rs             # Python 适配器测试
+├── uid_validation_test.rs              # UID 验证测试
+└── README.md                           # 本文件
 ```
 
 ## 测试覆盖
 
 ### 1. 单元测试 (cargo test --lib)
 
-- **结果**: 174 passed, 0 failed, 0 ignored
+- **结果**: 203 passed, 0 failed, 1 ignored (需真实 SMTP)
 - **运行命令**: `cargo test --locked --lib`
 - **无需特殊权限**
 
-### 2. 集成测试 (CI 选中 6 个文件)
+### 2. 集成测试 (CI 选中 8 个文件)
 
 | 测试文件 | 通过 | 失败 | Ignored | 说明 |
 |---------|------|------|---------|------|
+| advanced_rules_integration_test | 5 | 0 | 0 | 高级规则 API 测试 (本轮新增) |
+| ai_async_pipeline_test | 6 | 0 | 0 | AI 异步流水线测试 (本轮新增) |
 | nri_integration_test | 4 | 0 | 0 | NRI 事件接收 |
-| api_integration_test | 5 | 0 | 3 | 需 root/bpftrace 环境 |
+| api_integration_test | 6 | 0 | 3 | 需 root/bpftrace 环境 |
 | fault_injection_test | 3 | 0 | 1 | 耗时套件 |
 | python_adapters_test | 8 | 0 | 0 | Python 适配器 |
 | uid_validation_test | 11 | 0 | 0 | UID 权限验证 |
-| containerd_nri_integration_example | 10 | 0 | 0 | Containerd NRI 示例 (本轮重写为真实测试) |
-| **合计** | **41** | **0** | **4** | - |
+| containerd_nri_integration_example | 10 | 0 | 0 | Containerd NRI 示例 |
+| **合计** | **53** | **0** | **4** | - |
 
 > **注**: k8s_e2e_test 需要 k8s-integration feature，不在 CI 默认选中
 
@@ -60,6 +64,12 @@ cargo test --locked --lib
 
 ### 运行集成测试（非 root 环境）
 ```bash
+# 高级规则集成测试 (本轮新增)
+cargo test --locked --test advanced_rules_integration_test
+
+# AI 异步流水线测试 (本轮新增)
+cargo test --locked --test ai_async_pipeline_test
+
 # NRI 集成测试
 cargo test --locked --test nri_integration_test
 
@@ -135,14 +145,16 @@ GitHub Actions CI (`.github/workflows/ci.yml`) 配置：
 
 | 测试类型 | 通过 | 失败 | Ignored | 环境要求 |
 |---------|------|------|---------|----------|
-| 单元测试 (lib) | 174 | 0 | 0 | 无 |
+| 单元测试 (lib) | 203 | 0 | 1 | 无 (需真实 SMTP) |
+| 高级规则集成 | 5 | 0 | 0 | 无 |
+| AI 异步流水线 | 6 | 0 | 0 | 无 |
 | NRI 集成 | 4 | 0 | 0 | 无 |
-| API 集成 | 5 | 0 | 3 | 无 (部分需 root) |
+| API 集成 | 6 | 0 | 3 | 无 (部分需 root) |
 | 故障注入 | 3 | 0 | 1 | 无 |
 | Python 适配器 | 8 | 0 | 0 | 无 |
 | UID 验证 | 11 | 0 | 0 | 无 |
 | Containerd NRI | 10 | 0 | 0 | 无 |
-| **总计** | **215** | **0** | **4** | - |
+| **总计** | **256** | **0** | **5** | - |
 
 > **测试数据来源**: 非 root、无 K8s/containerd 环境实测
 > **CI 门禁**: clippy -D warnings (退出码非 0 则失败)、fmt --check (退出码非 0 则失败)
