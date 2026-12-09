@@ -1158,6 +1158,8 @@ pub struct RuleManagerStatus {
     pub total_rules: usize,
     pub enabled_rules: usize,
     pub default_rules_loaded: bool,
+    /// 内部持久化路径，不再通过 API 序列化返回
+    #[serde(skip)]
     pub persist_path: Option<String>,
     /// 当前引擎中实际生效的规则总数（含默认规则与动态规则）
     pub engine_rules: usize,
@@ -1989,5 +1991,23 @@ rules:
         };
         let result = manager.add_rule(rule).await;
         assert!(matches!(result, Err(RuleManagerError::ValidationError(_))));
+    }
+
+    #[tokio::test]
+    async fn test_status_report_serializes_without_persist_path() {
+        let manager = RuleManager::new_empty();
+        manager
+            .set_persist_path("/var/lib/podflow/rules.yaml".to_string())
+            .await;
+
+        let status = manager.status_report().await;
+        assert!(status.persist_path.is_some());
+
+        let json = serde_json::to_value(&status).unwrap();
+        assert!(
+            json.get("persist_path").is_none(),
+            "persist_path should not appear in serialized status"
+        );
+        assert!(json.get("total_rules").is_some());
     }
 }
