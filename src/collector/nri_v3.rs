@@ -28,7 +28,7 @@ use tokio::sync::Mutex;
 use super::nri_batch::{BatchProcessorConfig, NriBatchProcessor};
 use super::nri_mapping_v2::NriEvent;
 use super::nri_mapping_v2::{NriMappingStats, NriMappingTableV2};
-use super::nri_persist::{restore_from_persist, NriPersistStore, PersistConfig};
+use super::nri_persist::{restore_from_store, NriPersistStore, PersistConfig};
 use super::nri_version::EventVersionManager;
 use crate::metrics::{create_metrics, UnifiedMetrics};
 
@@ -100,8 +100,22 @@ impl NriV3 {
     pub async fn new(config: NriV3Config) -> Result<Self, NriV3Error> {
         tracing::info!("[NriV3] Initializing NRI V3 with full optimizations...");
 
-        // 1. 尝试从持久化恢复或创建新表
-        let table = Self::init_table(&config).await?;
+        // 1. 按需打开持久化存储，并尝试恢复或创建新表。
+        //    持久化存储只打开一次，避免 init_table 与后续快照任务双开。
+        let (table, persist_store): (NriMappingTableV2, Option<Arc<NriPersistStore>>) =
+            if config.enable_persistence {
+                let store = Arc::new(NriPersistStore::open(config.persistence.clone())?);
+                tracing::info!(
+                    "[NriV3] Persistence enabled at {}",
+                    config.persistence.db_path
+                );
+                let table = Self::init_table(&config, Some(&store)).await?;
+                (table, Some(store))
+            } else {
+                tracing::info!("[NriV3] Persistence disabled");
+                let table = Self::init_table(&config, None).await?;
+                (table, None)
+            };
         let table = Arc::new(table);
 
         // 2. 创建版本管理器
@@ -117,18 +131,7 @@ impl NriV3 {
             Arc::new(create_metrics()) // 空实现
         };
 
-        // 4. 创建持久化存储
-        let persist_store: Option<Arc<NriPersistStore>> = if config.enable_persistence {
-            let store = NriPersistStore::open(config.persistence.clone())?;
-            tracing::info!(
-                "[NriV3] Persistence enabled at {}",
-                config.persistence.db_path
-            );
-            Some(Arc::new(store))
-        } else {
-            tracing::info!("[NriV3] Persistence disabled");
-            None
-        };
+        // 4. → 已在上文完成
 
         // 5. 创建批量处理器
         let (batch_processor, batch_handles) = NriBatchProcessor::new(
@@ -262,33 +265,38 @@ impl NriV3 {
     }
 
     /// 初始化映射表（尝试恢复或创建新表）
-    async fn init_table(config: &NriV3Config) -> Result<NriMappingTableV2, NriV3Error> {
+    async fn init_table(
+        config: &NriV3Config,
+        store: Option<&NriPersistStore>,
+    ) -> Result<NriMappingTableV2, NriV3Error> {
         if config.enable_persistence {
-            // 尝试从持久化恢复
-            match restore_from_persist(config.persistence.clone()) {
-                Ok((table, meta)) => {
-                    tracing::info!(
+            if let Some(store) = store {
+                // 复用已打开的持久化存储恢复，避免双开
+                match restore_from_store(store) {
+                    Ok((table, meta)) => {
+                        tracing::info!(
                         "[NriV3] Restored from persistence: {} pods, {} containers, {} cgroups, {} pids",
                         table.pod_count(),
                         table.container_count(),
                         table.cgroup_count(),
                         table.pid_count()
                     );
-                    if let Some(m) = meta {
-                        tracing::info!(
-                            "[NriV3] Last snapshot at {}",
-                            chrono::DateTime::from_timestamp_millis(m.last_snapshot_ms)
-                                .map(|d| d.to_rfc3339())
-                                .unwrap_or_else(|| "unknown".to_string())
+                        if let Some(m) = meta {
+                            tracing::info!(
+                                "[NriV3] Last snapshot at {}",
+                                chrono::DateTime::from_timestamp_millis(m.last_snapshot_ms)
+                                    .map(|d| d.to_rfc3339())
+                                    .unwrap_or_else(|| "unknown".to_string())
+                            );
+                        }
+                        return Ok(table);
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            "[NriV3] Failed to restore from persistence: {}. Creating fresh table.",
+                            e
                         );
                     }
-                    return Ok(table);
-                }
-                Err(e) => {
-                    tracing::warn!(
-                        "[NriV3] Failed to restore from persistence: {}. Creating fresh table.",
-                        e
-                    );
                 }
             }
         }
@@ -545,6 +553,32 @@ mod tests {
         // 关闭
         nri.shutdown().await;
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_nri_v3_disabled_does_not_create_db() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let db_path = temp_dir.path().join("nri_v3_disabled.db");
+
+        let config = NriV3Config {
+            enable_persistence: false,
+            enable_metrics: true,
+            persistence: PersistConfig {
+                db_path: db_path.to_string_lossy().to_string(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let nri = NriV3::new(config).await.expect("NRI V3 should initialize");
+
+        // 持久化被禁用时，即使指定了 db_path 也不应创建数据库目录/文件
+        assert!(
+            !db_path.exists(),
+            "DB file should not be created when persistence is disabled"
+        );
+
+        nri.shutdown().await;
     }
 
     #[test]

@@ -711,23 +711,28 @@ impl ContainerdNriPlugin {
             );
         }
 
-        // 构造 Unix Socket URI (tonic 格式: unix://path)
-        let runtime_uri = format!("unix://{}", runtime_socket);
-
-        // 连接 containerd NRI Runtime
-        let channel = tonic::transport::Endpoint::from_shared(runtime_uri.clone())
+        // 使用 Unix Socket 直接连接 containerd NRI Runtime (tonic 0.12 默认
+        // connector 不支持 unix:// scheme，需通过 connect_with_connector)
+        let runtime_path = runtime_socket.to_string();
+        let channel = tonic::transport::Endpoint::try_from("http://[::]:50051")
             .map_err(|e| {
                 ContainerdNriError::ConnectionError(format!(
                     "Failed to create endpoint for {}: {}",
-                    runtime_uri, e
+                    runtime_socket, e
                 ))
             })?
-            .connect()
+            .connect_with_connector(tower::service_fn(move |_| {
+                let path = runtime_path.clone();
+                async move {
+                    let stream = tokio::net::UnixStream::connect(path).await?;
+                    Ok::<_, std::io::Error>(hyper_util::rt::tokio::TokioIo::new(stream))
+                }
+            }))
             .await
             .map_err(|e| {
                 ContainerdNriError::ConnectionError(format!(
                     "Failed to connect to runtime at {}: {}",
-                    runtime_uri, e
+                    runtime_socket, e
                 ))
             })?;
 
@@ -797,23 +802,27 @@ impl ContainerdNriPlugin {
             )));
         }
 
-        // 构造 Unix Socket URI (tonic 格式: unix://path)
-        let runtime_uri = format!("unix://{}", runtime_socket);
-
-        // 连接 containerd NRI Runtime
-        let channel = tonic::transport::Endpoint::from_shared(runtime_uri.clone())
+        // 使用 Unix Socket 直接连接 containerd NRI Runtime
+        let runtime_path = runtime_socket.to_string();
+        let channel = tonic::transport::Endpoint::try_from("http://[::]:50051")
             .map_err(|e| {
                 ContainerdNriError::ConnectionError(format!(
                     "Failed to create endpoint for {}: {}",
-                    runtime_uri, e
+                    runtime_socket, e
                 ))
             })?
-            .connect()
+            .connect_with_connector(tower::service_fn(move |_| {
+                let path = runtime_path.clone();
+                async move {
+                    let stream = tokio::net::UnixStream::connect(path).await?;
+                    Ok::<_, std::io::Error>(hyper_util::rt::tokio::TokioIo::new(stream))
+                }
+            }))
             .await
             .map_err(|e| {
                 ContainerdNriError::ConnectionError(format!(
                     "Failed to connect to runtime at {}: {}",
-                    runtime_uri, e
+                    runtime_socket, e
                 ))
             })?;
 
@@ -1269,13 +1278,70 @@ mod tests {
         }
     }
 
+    /// 模拟 NRI Runtime，对 RegisterPlugin 返回 success。
+    struct MockRuntime;
+
+    #[tonic::async_trait]
+    impl nri_proto::runtime_server::Runtime for MockRuntime {
+        async fn register_plugin(
+            &self,
+            _request: tonic::Request<RegisterPluginRequest>,
+        ) -> std::result::Result<tonic::Response<nri_proto::RegisterPluginResponse>, tonic::Status>
+        {
+            Ok(tonic::Response::new(nri_proto::RegisterPluginResponse {
+                success: true,
+                error_message: String::new(),
+            }))
+        }
+
+        async fn unregister_plugin(
+            &self,
+            _request: tonic::Request<UnregisterPluginRequest>,
+        ) -> std::result::Result<tonic::Response<nri_proto::UnregisterPluginResponse>, tonic::Status>
+        {
+            Ok(tonic::Response::new(
+                nri_proto::UnregisterPluginResponse::default(),
+            ))
+        }
+
+        async fn update_containers(
+            &self,
+            _request: tonic::Request<nri_proto::UpdateContainersRequest>,
+        ) -> std::result::Result<tonic::Response<nri_proto::UpdateContainersResponse>, tonic::Status>
+        {
+            Ok(tonic::Response::new(
+                nri_proto::UpdateContainersResponse::default(),
+            ))
+        }
+
+        async fn state_change(
+            &self,
+            _request: tonic::Request<nri_proto::StateChangeRequest>,
+        ) -> std::result::Result<tonic::Response<nri_proto::StateChangeResponse>, tonic::Status>
+        {
+            Ok(tonic::Response::new(
+                nri_proto::StateChangeResponse::default(),
+            ))
+        }
+    }
+
     #[tokio::test]
     async fn test_register_with_runtime_plugin_socket_not_exists() {
         let temp_dir = TempDir::new().unwrap();
         let runtime_socket = temp_dir.path().join("runtime.sock");
 
-        // 创建运行时socket文件
-        UnixListener::bind(&runtime_socket).unwrap();
+        // 创建运行时 socket 并在后台运行 Mock Runtime
+        let listener = UnixListener::bind(&runtime_socket).unwrap();
+        tokio::spawn(async move {
+            tonic::transport::Server::builder()
+                .add_service(nri_proto::runtime_server::RuntimeServer::new(MockRuntime))
+                .serve_with_incoming(UnixListenerStream::new(listener))
+                .await
+                .ok();
+        });
+
+        // 等待 Mock Runtime 启动
+        tokio::time::sleep(Duration::from_millis(500)).await;
 
         let plugin_socket = "/nonexistent/plugin.sock";
         let plugin_name = "test-plugin";
@@ -1289,7 +1355,7 @@ mod tests {
         )
         .await;
 
-        // 应该成功，因为插件socket不存在只是警告
+        // 插件 socket 不存在只是警告，RegisterPlugin 成功即应返回 Ok
         assert!(result.is_ok());
     }
 

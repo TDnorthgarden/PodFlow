@@ -85,7 +85,7 @@ default = []
 # Privilege-separated collector client (gRPC over Unix socket)
 collector-client = ["tonic", "prost", "tokio-stream", "hyper-util"]
 # Standard NRI protocol support for containerd integration
-nri-grpc = ["tonic", "prost", "tokio-stream"]
+nri-grpc = ["tonic", "prost", "tokio-stream", "hyper-util"]
 # Kubernetes integration for E2E testing
 k8s-integration = ["k8s-openapi", "kube", "kube-derive"]
 # Security audit tests

@@ -14,7 +14,8 @@ use podflow::api::rule_management::router as rule_router;
 use podflow::api::rule_management::RuleApiState;
 use podflow::api::trigger::router as trigger_router;
 use podflow::api::trigger::TriggerState;
-use podflow::collector::nri_v3::create_nri_v3;
+use podflow::collector::nri_mapping_v2::NriMappingTableV2;
+use podflow::collector::nri_v3::{create_nri_v3_with_config, NriV3};
 use podflow::collector::oom_events::{OomEventListener, OomListenerConfig};
 use podflow::collector::runtime::{
     CollectorFallback, CollectorMode, CollectorRuntime, CollectorRuntimeConfig,
@@ -120,33 +121,39 @@ async fn run_server() {
         config_read.alert.enabled
     );
 
-    // 初始化 NRI V3 (优化版本 - 包含DashMap、版本控制、持久化等)
-    tracing::info!("Starting NRI V3 initialization...");
-    let nri_v3 = match create_nri_v3().await {
-        Ok(nri) => {
-            tracing::info!("NRI V3 initialized successfully");
-            nri
+    // 根据 nri.enabled 决定是否初始化 NRI V3；禁用时提供独立的空映射表，
+    // 避免打开 sled 持久化数据库和启动 containerd 插件。
+    let nri_enabled = config_read.nri.enabled;
+    let (nri_v3_opt, nri_table): (Option<Arc<NriV3>>, Arc<NriMappingTableV2>) = if nri_enabled {
+        tracing::info!("Starting NRI V3 initialization...");
+        let nri_v3_config = config_read.nri.v3.to_runtime_config(nri_enabled);
+        match create_nri_v3_with_config(nri_v3_config).await {
+            Ok(nri) => {
+                tracing::info!("NRI V3 initialized successfully");
+                let nri = Arc::new(nri);
+                let table = nri.table();
+                (Some(nri), table)
+            }
+            Err(e) => {
+                tracing::error!("Failed to initialize NRI V3: {:?}", e);
+                eprintln!("FATAL: Failed to initialize NRI V3: {:?}", e);
+                return;
+            }
         }
-        Err(e) => {
-            tracing::error!("Failed to initialize NRI V3: {:?}", e);
-            eprintln!("FATAL: Failed to initialize NRI V3: {:?}", e);
-            return;
-        }
+    } else {
+        tracing::info!("NRI is disabled; using an empty NRI mapping table");
+        (None, Arc::new(NriMappingTableV2::new()))
     };
-    let nri_v3 = Arc::new(nri_v3);
 
-    // 使用 NRI V3 内部的映射表作为唯一实例，所有消费者共享同一数据源
-    let nri_table = nri_v3.table();
-    tracing::info!("NRI mapping table initialized (shared with V3)");
-
-    // 启动 Containerd NRI Plugin 服务 (官方协议)
+    // 启动 Containerd NRI Plugin 服务 (官方协议)，仅在 NRI 启用时生效
     #[cfg(feature = "nri-grpc")]
-    {
+    if nri_enabled {
         let (nri_event_tx, mut nri_event_rx) = mpsc::channel::<NriEvent>(5000);
 
         // 从环境变量加载 NRI 配置（带验证）
         let nri_cfg = config_read.nri.clone();
         let containerd_nri_config = ContainerdNriConfig::from_nri_config(&nri_cfg);
+        let containerd_socket_path = containerd_nri_config.socket_path.clone();
 
         // 记录最终配置
         tracing::info!(
@@ -173,7 +180,7 @@ async fn run_server() {
         });
 
         // 处理从 containerd 接收的事件，通过 V3 批量处理器提交
-        let nri_v3_for_events = Arc::clone(&nri_v3);
+        let nri_v3_for_events = Arc::clone(nri_v3_opt.as_ref().unwrap());
         tokio::spawn(async move {
             while let Some(event) = nri_event_rx.recv().await {
                 if let Err(e) = nri_v3_for_events.submit_event(event).await {
@@ -185,7 +192,10 @@ async fn run_server() {
             }
         });
 
-        tracing::info!("Containerd NRI Plugin service started (socket: /var/run/nri/podflow.sock)");
+        tracing::info!(
+            "Containerd NRI Plugin service started (socket: {})",
+            containerd_socket_path
+        );
     }
 
     // 初始化共享 RuleManager（条件触发器与规则 API 共用）
@@ -489,7 +499,6 @@ async fn run_server() {
             Arc::clone(&nri_table),
             collector_mode_str.clone(),
         ));
-        let nri_v3_api_state = Arc::new(NriV3ApiState::new(Arc::clone(&nri_v3)));
 
         // 创建 AI 适配器（带证据充分性检查配置）
         let evidence_check_config = EvidenceCheckConfig::default();
@@ -498,7 +507,7 @@ async fn run_server() {
             evidence_check_config,
         ));
 
-        // 构建路由：触发器 + NRI Webhook + NRI V3增强 + 健康检查 + 诊断查询
+        // 构建路由：触发器 + 健康检查 + 诊断查询；NRI 相关路由仅在 NRI 启用时挂载
         let queue_for_router = Arc::new(queue);
         let trigger_state = TriggerState {
             nri_table: Arc::clone(&nri_table),
@@ -510,9 +519,14 @@ async fn run_server() {
         };
         let mut app = Router::new()
             .merge(trigger_router(trigger_state))
-            .merge(nri_router(Arc::clone(&nri_v3)))
-            .merge(nri_v3_enhanced_router(nri_v3_api_state))
             .merge(health_router(app_state));
+
+        if let Some(nri_v3) = nri_v3_opt.as_ref() {
+            let nri_v3_api_state = Arc::new(NriV3ApiState::new(Arc::clone(nri_v3)));
+            app = app
+                .merge(nri_router(Arc::clone(nri_v3)))
+                .merge(nri_v3_enhanced_router(nri_v3_api_state));
+        }
 
         // 添加诊断查询路由（AI 启用时）
         let diagnosis_state = Arc::new(DiagnosisApiState::new(Arc::clone(&store)));
@@ -537,7 +551,6 @@ async fn run_server() {
             Arc::clone(&nri_table),
             collector_mode_str.clone(),
         ));
-        let nri_v3_api_state = Arc::new(NriV3ApiState::new(Arc::clone(&nri_v3)));
 
         // 构建基础路由（含诊断查询，但 AI 未启用时返回空）
         let trigger_state = TriggerState {
@@ -550,9 +563,14 @@ async fn run_server() {
         };
         let mut app = Router::new()
             .merge(trigger_router(trigger_state))
-            .merge(nri_router(Arc::clone(&nri_v3)))
-            .merge(nri_v3_enhanced_router(nri_v3_api_state))
             .merge(health_router(app_state));
+
+        if let Some(nri_v3) = nri_v3_opt.as_ref() {
+            let nri_v3_api_state = Arc::new(NriV3ApiState::new(Arc::clone(nri_v3)));
+            app = app
+                .merge(nri_router(Arc::clone(nri_v3)))
+                .merge(nri_v3_enhanced_router(nri_v3_api_state));
+        }
 
         // 添加诊断查询路由（即使 AI 禁用也注册，返回 503 Service Unavailable）
         let diagnosis_state = Arc::new(DiagnosisApiState::new(Arc::clone(&store)));
@@ -585,7 +603,7 @@ async fn run_server() {
     tracing::info!("podflow listening on {addr}");
 
     // 准备优雅停机：保留 NRI V3 引用以便 server 退出后关闭
-    let nri_v3_shutdown = Arc::clone(&nri_v3);
+    let nri_v3_shutdown = nri_v3_opt;
 
     // 启动 SIGHUP 信号监听器（配置热重载）
     let config_for_reload = Arc::clone(&config);
@@ -665,7 +683,9 @@ async fn run_server() {
     }
 
     // 服务器退出后优雅关闭 NRI V3
-    nri_v3_shutdown.shutdown().await;
+    if let Some(nri_v3_shutdown) = nri_v3_shutdown {
+        nri_v3_shutdown.shutdown().await;
+    }
 }
 
 /// 优雅停机信号：等待 SIGTERM（Unix）或 Ctrl+C

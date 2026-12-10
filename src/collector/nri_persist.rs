@@ -507,7 +507,22 @@ pub fn restore_from_persist(
     PersistError,
 > {
     let store = NriPersistStore::open(config)?;
+    restore_from_store(&store)
+}
 
+/// 从已打开的持久化存储恢复映射表。
+///
+/// 与 `restore_from_persist` 不同，此函数复用外部已打开的 `NriPersistStore`，
+/// 避免同一个 sled 数据库被打开两次。
+pub fn restore_from_store(
+    store: &NriPersistStore,
+) -> Result<
+    (
+        super::nri_mapping_v2::NriMappingTableV2,
+        Option<PersistMetadata>,
+    ),
+    PersistError,
+> {
     // 加载元数据
     let meta = store.load_metadata()?;
 
@@ -600,9 +615,6 @@ pub fn restore_from_persist(
         table.cgroup_count(),
         table.pid_count()
     );
-
-    // 关闭存储
-    store.close()?;
 
     Ok((table, meta))
 }
