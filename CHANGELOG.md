@@ -168,6 +168,57 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **重命名已完成**: 环境变量 PODFLOW_* 优先，NUTS_* 兼容 fallback+warn
 - **代码质量门禁收紧**: clippy -D warnings，fmt --check，工具链固定 1.90.0
 
+#### 远程真实环境验证与修复 (Kylin V11 SP1 aarch64 / 内核 6.6 / bpftrace 0.19.1 真实环境)
+
+> **验证概要**: 离线交付验证成功，vendor 依赖 + Rust 1.90.0 aarch64 + protoc 21.12 离线构建成功；严格白名单 daemon 模式 5 类证据真实采集成功 (network/block_io/syscall_latency/fs_stall/cgroup_contention，含根 cgroup 与 /user.slice 真实指标)；UID 拒绝/白名单拒绝/symlink 逃逸拒绝生效；nri.enabled=false 确认不写 /var/lib/podflow；NRI webhook 路径正常；9 个 bpftrace 脚本真实内核 smoke 全 PASS。
+
+**① bpftrace 脚本 0.19.x 兼容**
+- 修复 `count(@map)` 滥用 → 改用直接累加或保留映射
+- 修复 `probeFunc` → `func`/`kretprobe` 语法 (kprobe 仅支持 `argN`)
+- 修复 `probeFunc args` → `ret` → `retval` 语义 (kretprobe 返回值)
+- 内核 6.6 探针适配:
+  - `blk_account_io_*` → `block_rq_insert`/`block_rq_complete` tracepoint (含排队时间)
+  - `block_rq_abort` → `block_rq_error` tracepoint
+  - `vfs_openat` → `sys_enter_openat` tracepoint
+  - `__alloc_pages_slowpath` → `__alloc_pages_noprof` (厂商内核符号，注释已注明)
+  - `sched_stat_throttled` → `sched_stat_iowait` (字段改名 iowait_delay_us，非 CFS 限流)
+  - 删除不存在探针 `ftrace_raw_event_sched_sched_stat`
+
+**② nri.enabled 门控 + 配置映射修复**
+- `nri.enabled=false` 时不初始化 V3/不开 sled/不启插件
+- NriV3 配置映射生效 (`db_path` 可配置)
+- 修复同路径双开冲突
+
+**③ daemon 脚本路径归一与错误分类**
+- `scripts/bpftrace/` 前缀兼容 (可写 `network/tcp_connect.bt` 或 `scripts/bpftrace/network/tcp_connect.bt`)
+- 错误分类: `not_found` (脚本不存在/路径不在白名单) vs `permission_denied` (UID 不在白名单)
+- 启动时校验 `scripts_dir` 存在性 (不存在则报错)
+
+**④ 采集语义修正**
+- 窗口到期 + 有数据/控制行 = success (原误判 timeout/partial)
+- 提前异常退出: 即使有输出也标记为 error
+- daemon 错误文本输出到 stderr
+- stdout 64MiB 有界截断 + 标记
+- 服务端解码上限 1MiB
+
+**⑤ cgroup 采集增强**
+- 无 cgroup_id 不伪造 contention_score
+- 根 cgroup 内存估算: `anon + file` (去 shmem 重复)
+- `cgroup_root` 可配置
+
+**⑥ nri_containerd Unix socket 连接修复**
+- 改用 `connect_with_connector` (与 collector client 一致)
+
+**⑦ fault 套件修复**
+- 移除 SocketDisconnect 桩 (3 真实场景)
+- register 单测补 gRPC mock
+
+**⑧ test_bpftrace_standard.sh 假绿修复**
+- 改为真 smoke + 静态 lint
+
+**⑨ .gitignore 补全**
+- 排除验证产物
+
 ### Changed
 
 - **采集语义**: cgroup_contention 从 POC 数据改为真实采集，语义更精确
@@ -189,6 +240,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 5. **真实 daemon e2e 需 root**: 非 root 环境只能测进程内模式
 6. **MetricThreshold.duration_secs 未实现**: 阈值规则的时间窗口参数尚未支持
 7. **AlertNotification 类型未使用**: 告警通知类型字段已定义但未在推送时填充
+8. **concurrent_stress 吞吐阈值测试在低性能环境失败**: 环境限制，不在 CI (高并发压力测试需高性能机器)
+9. **oom_events.bt 依赖厂商内核符号**: 需内核开启 `sched_schedstats=1` 和厂商特定符号
+10. **bpftrace 脚本探针与内核版本相关**: 脚本内已注释注明各探针依赖的内核版本
+11. **真实 containerd NRI gRPC e2e 未跑**: containerd 未启用 NRI，webhook 路径已验证
 
 ## [0.1.0] - 2024-01-XX (Initial Release)
 

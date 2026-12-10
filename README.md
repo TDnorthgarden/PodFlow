@@ -67,8 +67,8 @@ PodFlow 是一个面向容器环境的智能故障诊断插件，基于 eBPF/bpf
 
 | 指标 | 值 |
 |------|-----|
-| 单元测试 | 246 passed, 0 failed, 1 ignored (需真实 SMTP) |
-| 集成测试 | 53 通过 / 0 失败 / 4 ignored(CI 默认 8 个集成测试文件,非 root 环境;另 collector-client feature 附加 collector_runtime_test 4/4、uid_validation 12 过+1 ignored、daemon bin 内联测试 6/6) |
+| 单元测试 | 255 passed, 0 failed, 1 ignored (需真实 SMTP) |
+| 集成测试 | 53 通过 / 0 失败 / 4 ignored(CI 默认 8 个集成测试文件,非 root 环境;另 collector-client feature 附加 collector_runtime_test 4/4、uid_validation 12 过+1 ignored、daemon bin 白名单测试 13/13) |
 |            | - advanced_rules_integration_test: 5/5 |
 |            | - ai_async_pipeline_test: 6/6 |
 |            | - nri_integration_test: 4/4 |
@@ -78,13 +78,15 @@ PodFlow 是一个面向容器环境的智能故障诊断插件，基于 eBPF/bpf
 |            | - uid_validation_test: 11 通过(默认 feature;collector-client 时 12 过+1 ignored)
 |            | - containerd_nri_integration_example: 10/10
 |            | - collector_runtime_test: 4/4 (collector-client feature 附加)
-|            | - daemon bin 内联测试: 6/6 (daemon feature 附加) |
+|            | - daemon bin 白名单测试: 13/13 (daemon feature 附加) |
 | clippy | 0 警告 (CI 门禁 -D warnings) |
 | cargo fmt | 全量格式化通过 (CI 门禁 --check) |
 | 工具链 | Rust 1.90.0 固定 (rust-toolchain.toml) |
 | 构建 | cargo check --locked 默认/api/nri-grpc/k8s-integration 四组合全通过 |
 
 > **测试环境**: 非 root、无 K8s/containerd 实测环境
+> **远程验证**: 已在 Kylin V11 SP1 aarch64 / 内核 6.6 / bpftrace 0.19.1 root 真实环境完成离线构建与 daemon 特权分离 e2e 验证 (5 类证据真实采集: network/block_io/syscall_latency/fs_stall/cgroup_contention)
+> **bpftrace 脚本兼容性**: 脚本内探针与内核版本相关，请参考各脚本注释中的内核版本要求
 > **CI 门禁策略**: clippy -D warnings (退出码非 0 则失败)、fmt --check (退出码非 0 则失败)
 
 ## 🚀 快速开始

@@ -23,7 +23,7 @@ tests/
 
 ### 1. 单元测试 (cargo test --lib)
 
-- **结果**: 246 passed, 0 failed, 1 ignored (需真实 SMTP)
+- **结果**: 255 passed, 0 failed, 1 ignored (需真实 SMTP)
 - **运行命令**: `cargo test --locked --lib`
 - **无需特殊权限**
 
@@ -47,7 +47,7 @@ tests/
 |---------|------|------|---------|------|
 | collector_runtime_test | 4 | 0 | 0 | collector-client feature |
 | uid_validation_test (+1) | 12 | 0 | 1 | collector-client feature 额外 1 个 |
-| daemon bin 白名单测试 | 6 | 0 | 0 | daemon feature (shell 脚本) |
+| daemon bin 白名单测试 | 13 | 0 | 0 | daemon feature (shell 脚本) |
 
 > **注**: k8s_e2e_test 需要 k8s-integration feature，不在 CI 默认选中
 
@@ -156,7 +156,7 @@ GitHub Actions CI (`.github/workflows/ci.yml`) 配置：
 - e2e_full_pipeline (需 root/外网)
 - real_ai_integration (需外网)
 - release_profile (需 release 构建)
-- concurrent_stress (需 root)
+- **concurrent_stress (需 root/高性能环境)**: 吞吐阈值测试在低性能环境会失败，仅在高规格机器 CI 中运行
 - security_audit (需专业工具)
 
 ## 测试环境
@@ -171,8 +171,20 @@ GitHub Actions CI (`.github/workflows/ci.yml`) 配置：
 
 | 测试类型 | 通过 | 失败 | Ignored | 环境要求 |
 |---------|------|------|---------|----------|
-| 单元测试 (lib) | 246 | 0 | 1 | (ignored 项需真实 SMTP) |
+| 单元测试 (lib) | 255 | 0 | 1 | (ignored 项需真实 SMTP) |
 
-> **测试数据来源**: 非 root、无 K8s/containerd 环境实测
+### 远程真实环境验证 (Kylin V11 SP1 aarch64 / 内核 6.6 / bpftrace 0.19.1 root)
+
+| 测试套件 | 通过 | 失败 | 说明 |
+|----------|------|------|------|
+| 单元测试 (lib,含 feature 测试) | 262 | 0 | 包含 collector-client/daemon/nri-grpc/k8s-integration feature |
+| e2e_full_pipeline | 5 | 0 | 5 类证据真实采集 (network/block_io/syscall_latency/fs_stall/cgroup_contention) |
+| api --ignored | 3 | 0 | 需 root + bpftrace 环境 |
+| uid --ignored | 1 | 0 | 需 root + collector-client feature |
+| fault 全量 | 3 | 3 | 移除 SocketDisconnect 桩，3 真实场景 |
+
+> **远程验证内容**: vendor 依赖离线构建成功 + Rust 1.90.0 aarch64 + protoc 21.12 离线构建成功 + 严格白名单 daemon 模式 5 类证据真实采集成功 (含根 cgroup 与 /user.slice 真实指标) + UID 拒绝/白名单拒绝/symlink 逃逸拒绝生效 + nri.enabled=false 确认不写 /var/lib/podflow + NRI webhook 路径正常 + 9 个 bpftrace 脚本真实内核 smoke 全 PASS
+
+> **测试数据来源**: 非 root、无 K8s/containerd 环境实测 (本地); Kylin V11 SP1 aarch64 root 真实环境 (远程)
 > **CI 门禁**: clippy -D warnings (退出码非 0 则失败)、fmt --check (退出码非 0 则失败)
 > **工具链**: Rust 1.90.0 固定 (rust-toolchain.toml)

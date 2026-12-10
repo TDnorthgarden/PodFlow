@@ -377,6 +377,16 @@ networks:
 - `connect_timeout` 5s
 - 每 RPC 超时控制
 
+✅ **daemon 运维语义**
+- `--scripts-dir` 语义: bpftrace 脚本根目录，路径归一处理 (支持 `scripts/bpftrace/network/tcp_connect.bt` 或 `network/tcp_connect.bt` 写法)
+- 错误分类: `not_found` (脚本不存在/路径不在白名单) vs `permission_denied` (UID 不在白名单)
+- 启动时校验 `scripts_dir` 存在性 (不存在则报错退出)
+- stdout 64MiB 有界截断 + 标记 (防止无限输出)
+- 服务端解码上限 1MiB (超出则截断并记录)
+- 窗口到期语义: 窗口到期 + 有数据/控制行 = success (原误判 timeout/partial)
+- 提前异常退出: 即使有 stdout 输出也标记为 error
+- daemon 错误文本输出到 stderr
+
 ✅ **安全加固**
 - PID 过滤 (`scope_pids` 多 PID 支持)
 - 时长按配置窗口（非硬编码 5s）
