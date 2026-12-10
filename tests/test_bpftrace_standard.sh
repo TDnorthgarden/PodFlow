@@ -3,9 +3,71 @@
 
 set -e
 
-PODFLOW_DIR="/root/podflow"
+PODFLOW_DIR="${PODFLOW_DIR:-/root/podflow}"
 TEMPLATE_DIR="$PODFLOW_DIR/scripts/bpftrace/templates"
 ADAPTER_DIR="$PODFLOW_DIR/scripts/bpftrace/adapters"
+
+SMOKE_DURATION=3
+
+# 静态 lint：检查已知的 0.19.x 不兼容写法
+lint_bpftrace_files() {
+    local failed=0
+    echo "【lint】检查 bpftrace 脚本兼容性..."
+
+    while IFS= read -r -d '' file; do
+        if grep -qE 'count\(@' "$file"; then
+            echo "  ✗ $file: 发现 count(@map) 用法，应改为独立 count() map"
+            failed=1
+        fi
+        if grep -qE '\bprobefunc\b' "$file"; then
+            echo "  ✗ $file: 发现 probefunc，应改为 func"
+            failed=1
+        fi
+        if grep -qE 'kretprobe:.*\{[^}]*args->ret' "$file"; then
+            echo "  ✗ $file: kretprobe 块发现 args->ret，应改为 retval"
+            failed=1
+        fi
+    done < <(find "$PODFLOW_DIR/scripts/bpftrace" -name '*.bt' -print0)
+
+    if [[ "$failed" -eq 0 ]]; then
+        echo "  ✓ 静态 lint 通过"
+    else
+        exit 1
+    fi
+}
+
+# 真实 smoke 测试（root 且 bpftrace 可用）
+smoke_bpftrace_files() {
+    if ! command -v bpftrace >/dev/null 2>&1; then
+        echo "【smoke】bpftrace 不可用，跳过真实执行"
+        return 0
+    fi
+
+    if [[ "$EUID" -ne 0 ]]; then
+        echo "【smoke】非 root 用户，跳过真实执行（bpftrace 需要 root）"
+        return 0
+    fi
+
+    echo "【smoke】运行 bpftrace 脚本 ${SMOKE_DURATION}s..."
+    local failed=0
+    for file in "$TEMPLATE_DIR"/*.bt; do
+        [[ -f "$file" ]] || continue
+        echo -n "  $file: "
+        local err
+        err=$(timeout "${SMOKE_DURATION}" bpftrace "$file" 2>&1 || true)
+        if echo "$err" | grep -qE 'ERROR:'; then
+            echo "✗"
+            echo "    $err" | head -3
+            failed=1
+        else
+            echo "✓"
+        fi
+    done
+
+    if [[ "$failed" -ne 0 ]]; then
+        exit 1
+    fi
+}
 
 echo "=========================================="
 echo "bpftrace标准输出集成测试"
@@ -24,18 +86,10 @@ for template in network_latency.bt cgroup_contention.bt syscall_latency.bt; do
 done
 echo ""
 
-# 测试2: 模板语法检查 (使用bpftrace -d进行语法检查)
-echo "【测试2】验证模板语法..."
-for template in network_latency.bt cgroup_contention.bt; do
-    echo -n "  检查 $template: "
-    # 使用bpftrace -d进行dry-run语法检查
-    # 注意: 需要root权限
-    if sudo bpftrace -d "$TEMPLATE_DIR/$template" 2>/dev/null | head -5 >/dev/null; then
-        echo "✓"
-    else
-        echo "⚠ (需要root或内核支持)"
-    fi
-done
+# 测试2: 静态 lint + smoke
+echo "【测试2】bpftrace 静态 lint 与 smoke..."
+lint_bpftrace_files
+smoke_bpftrace_files
 echo ""
 
 # 测试3: 适配器配置格式验证

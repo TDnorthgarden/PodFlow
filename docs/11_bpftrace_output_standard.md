@@ -53,7 +53,7 @@
 | `network` | latency_p99, retransmit_rate | `tcp_connect`, `tcp_retransmit` |
 | `block_io` | io_latency_p99, queue_depth | `io_complete`, `io_timeout` |
 | `fs_stall` | fs_op_latency | `fs_op_start`, `fs_op_done` |
-| `cgroup_contention` | cpu_throttle, memory_pressure | `cpu_throttle`, `memory_pressure` |
+| `cgroup_contention` | iowait_delay, memory_pressure | `iowait_delay`, `memory_pressure`（CPU 限流以 `cpu.stat` 为准） |
 | `syscall_latency` | syscall_duration | `syscall_enter`, `syscall_exit` |
 | `oom_events` | oom_kill | `oom_kill` |
 
@@ -75,11 +75,12 @@ BEGIN {
 tracepoint:sched:sched_stat_throttled {
     printf("{\"type\":\"cpu_throttle\",\"pid\":%d,\"comm\":\"%s\",\"throttled_us\":%llu,\"ts_ms\":%llu}\n",
         pid, comm, args->throttled_time / 1000, nsecs / 1000000);
+    @throttle_count = count();
 }
 
 interval:s:5 {
-    printf("{\"type\":\"stats\",\"count\":%d}\n", count(@throttled));
-    clear(@throttled);
+    printf("{\"type\":\"stats\",\"count\":%llu}\n", @throttle_count);
+    clear(@throttle_count);
 }
 
 END {

@@ -1,2 +1,6 @@
 .vscode/
 target/
+__pycache__/
+RESULTS.md
+config-*2.yaml
+trigger_*.py

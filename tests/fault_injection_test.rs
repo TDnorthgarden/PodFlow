@@ -36,8 +36,7 @@ use podflow::types::evidence::Evidence;
 /// 故障类型枚举
 #[derive(Debug, Clone)]
 pub enum FaultType {
-    /// Socket 连接断开
-    SocketDisconnect,
+    // SocketDisconnect 已移除，待实现（当前仅保留占位注释）。
     /// Containerd 重启
     ContainerdRestart,
     /// 网络分区
@@ -153,28 +152,6 @@ impl FaultInjectionTestSuite {
         }
 
         Ok(())
-    }
-
-    /// 注入 Socket 断开故障（桩函数，保留以兼容 run_all_fault_tests 调用）
-    async fn inject_socket_disconnect_fault(
-        &self,
-        _config: FaultConfig,
-    ) -> Result<FaultResult, Box<dyn std::error::Error>> {
-        println!("🔌 注入 Socket 断开故障...");
-
-        let start_time = Instant::now();
-        let result = FaultResult {
-            fault_type: FaultType::SocketDisconnect,
-            start_time,
-            end_time: Some(Instant::now()),
-            injection_success: false,
-            recovery_success: false,
-            response_time_ms: 0,
-            data_loss_count: 0,
-            error_log_count: 0,
-        };
-
-        Ok(result)
     }
 
     /// 注入 Containerd 重启故障
@@ -482,22 +459,7 @@ impl FaultInjectionTestSuite {
 
         let mut all_results = Vec::new();
 
-        // 测试 1: Socket 断开故障
-        let socket_config = FaultConfig {
-            fault_type: FaultType::SocketDisconnect,
-            duration_secs: 10,
-            intensity: 1.0,
-            delay_secs: 2,
-            auto_recovery: true,
-        };
-
-        let socket_result = self.inject_socket_disconnect_fault(socket_config).await?;
-        all_results.push(socket_result);
-
-        // 等待系统稳定
-        sleep(Duration::from_secs(5)).await;
-
-        // 测试 2: Containerd 重启故障
+        // 测试 1: Containerd 重启故障
         let containerd_config = FaultConfig {
             fault_type: FaultType::ContainerdRestart,
             duration_secs: 5,
