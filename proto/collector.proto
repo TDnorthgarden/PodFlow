@@ -19,7 +19,7 @@ message CollectResponse {
     string collection_id = 1;       // 采集ID
     bytes raw_output = 2;           // 原始输出（JSON Lines）
     uint64 duration_ms = 3;         // 实际耗时
-    string status = 4;              // 状态: success, timeout, error, cancelled
+    string status = 4;              // 状态: success, truncated, timeout, error, cancelled
     optional string error_msg = 5;  // 错误信息
     uint32 event_count = 6;         // 采集到的事件数
     uint64 bytes_collected = 7;     // 采集到的字节数

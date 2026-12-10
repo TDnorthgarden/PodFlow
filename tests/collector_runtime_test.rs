@@ -121,6 +121,7 @@ async fn test_runtime_auto_socket_missing_fallback_none() {
         socket_path,
         allow_dev_mode: false,
         fallback: CollectorFallback::None,
+        cgroup_root: "/sys/fs/cgroup".to_string(),
     };
     let runtime = CollectorRuntime::new(config).await;
 
@@ -164,6 +165,7 @@ async fn test_runtime_auto_fallback_in_process_not_allowed() {
         socket_path,
         allow_dev_mode: false,
         fallback: CollectorFallback::InProcess,
+        cgroup_root: "/sys/fs/cgroup".to_string(),
     };
     let runtime = CollectorRuntime::new(config).await;
 

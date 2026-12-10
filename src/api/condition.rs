@@ -274,11 +274,12 @@ impl ConditionTrigger {
                             "memory_pressure_high".into(),
                         ],
                         nri_table: self.nri_table.clone(),
+                        cgroup_root: self.collector.config.cgroup_root.clone(),
                     };
                     match spawn_blocking_collect(move || {
                         Ok(collect_from_base_path(
                             &cgroup_cfg,
-                            std::path::Path::new("/sys/fs/cgroup"),
+                            std::path::Path::new(&cgroup_cfg.cgroup_root),
                         )?)
                     })
                     .await

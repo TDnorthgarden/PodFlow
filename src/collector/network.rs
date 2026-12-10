@@ -174,6 +174,7 @@ pub fn parse_network_collect_output(
     let mut latencies: Vec<u64> = Vec::new();
     let mut events: Vec<BpftraceNetworkEvent> = Vec::new();
     let mut errors: Vec<CollectionError> = Vec::new();
+    let mut saw_control_line = false;
 
     for line in String::from_utf8_lossy(&raw.stdout).lines() {
         if line.trim().is_empty() {
@@ -181,6 +182,7 @@ pub fn parse_network_collect_output(
         }
         if let Ok(event) = serde_json::from_str::<BpftraceNetworkEvent>(line) {
             if crate::collector::bpftrace_adapter::is_control_event_type(&event.event_type) {
+                saw_control_line = true;
                 continue;
             }
             match event.event_type.as_str() {
@@ -198,7 +200,8 @@ pub fn parse_network_collect_output(
         }
     }
 
-    if raw.timed_out {
+    // 窗口到期且已有数据/控制行时属于正常终止，不再记录 COLLECTION_TIMEOUT。
+    if raw.timed_out && events.is_empty() && !saw_control_line {
         errors.push(CollectionError {
             code: "COLLECTION_TIMEOUT".into(),
             message: "Collection timed out".into(),
@@ -502,6 +505,46 @@ mod tests {
     }
 
     #[test]
+    fn test_timed_out_with_data_is_success() {
+        let cfg = make_test_cfg();
+        let raw = CollectorRawOutput {
+            stdout: r#"{"type":"tcp_connect","pid":1,"comm":"a","latency_us":100,"target":"x","ts_ms":1}"#.as_bytes().to_vec(),
+            stderr: vec![],
+            status: "success".to_string(),
+            duration_ms: 1000,
+            timed_out: true,
+        };
+        let evidence = parse_network_collect_output(cfg, raw).unwrap();
+        assert!(
+            evidence
+                .collection
+                .errors
+                .iter()
+                .all(|e| e.code != "COLLECTION_TIMEOUT"),
+            "timed out with data should not record COLLECTION_TIMEOUT"
+        );
+        assert_eq!(evidence.collection.collection_status, "success");
+    }
+
+    #[test]
+    fn test_timed_out_no_output_is_failed() {
+        let cfg = make_test_cfg();
+        let raw = CollectorRawOutput {
+            stdout: vec![],
+            stderr: vec![],
+            status: "no_output".to_string(),
+            duration_ms: 1000,
+            timed_out: true,
+        };
+        let evidence = parse_network_collect_output(cfg, raw).unwrap();
+        assert!(evidence
+            .collection
+            .errors
+            .iter()
+            .any(|e| e.code == "COLLECTION_TIMEOUT" || e.code == "no_output"));
+    }
+
+    #[test]
     fn test_parse_network_success() {
         let stdout = r#"
 {"type":"start"}
@@ -577,6 +620,20 @@ mod tests {
         let evidence = parse_network_collect_output(make_test_cfg(), raw).unwrap();
         assert_eq!(evidence.collection.collection_status, "success");
         assert!(evidence.metric_summary.is_empty());
+    }
+
+    #[test]
+    fn test_parse_network_timed_out_control_only_is_success() {
+        let raw = CollectorRawOutput {
+            stdout: b"{\"type\":\"start\"}\n{\"type\":\"stats\"}".to_vec(),
+            stderr: Vec::new(),
+            status: "success".to_string(),
+            duration_ms: 1000,
+            timed_out: true,
+        };
+        let evidence = parse_network_collect_output(make_test_cfg(), raw).unwrap();
+        assert_eq!(evidence.collection.collection_status, "success");
+        assert!(evidence.collection.errors.is_empty());
     }
 
     #[test]

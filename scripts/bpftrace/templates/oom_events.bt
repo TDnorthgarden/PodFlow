@@ -5,7 +5,12 @@
  * 
  * Evidence Type: oom_events
  * Key Metrics: pid, comm, victim_pid, victim_comm, oom_score_adj
- * 
+ *
+ * 内核兼容性: __alloc_pages_noprof 是部分厂商内核使用的符号，主线 Linux 6.6 不存在；
+ *             部署前必须用 bpftrace -l 核实，并按目标内核替换分配路径探针。
+ * 开销警示: 内存分配与 kmem_cache_alloc 均为高频热路径，本模板可能产生显著开销和大量输出；
+ *           仅建议短窗口定向诊断，不建议长期全量运行。
+ *
  * 输出格式: JSON Lines
  */
 
@@ -49,55 +54,98 @@ tracepoint:oom:oom_score_adj_update
     @oom_score_adj_count = count();
 }
 
-// 跟踪内存压力事件
-tracepoint:vmscan:mm_vmscan_kswapd_wake,
+// 跟踪内存压力事件；tracepoint 不支持 func，分块使用适配器原有事件名。
+tracepoint:vmscan:mm_vmscan_kswapd_wake
+{
+    $pid = pid;
+    $comm = comm;
+    $ts_ms = nsecs / 1000000;
+
+    printf("{\"type\":\"memory_pressure\",\"pid\":%d,\"comm\":\"%s\",\"event\":\"mm_vmscan_kswapd_wake\",\"ts_ms\":%llu}\n",
+        $pid, $comm, $ts_ms);
+
+    @memory_pressure_count = count();
+}
+
 tracepoint:vmscan:mm_vmscan_direct_reclaim_begin
 {
     $pid = pid;
     $comm = comm;
     $ts_ms = nsecs / 1000000;
-    
-    printf("{\"type\":\"memory_pressure\",\"pid\":%d,\"comm\":\"%s\",\"event\":\"%s\",\"ts_ms\":%llu}\n",
-        $pid, $comm, probefunc, $ts_ms);
-    
+
+    printf("{\"type\":\"memory_pressure\",\"pid\":%d,\"comm\":\"%s\",\"event\":\"mm_vmscan_direct_reclaim_begin\",\"ts_ms\":%llu}\n",
+        $pid, $comm, $ts_ms);
+
     @memory_pressure_count = count();
 }
 
-// 跟踪页面回收事件
-tracepoint:vmscan:mm_vmscan_lru_isolate,
-tracepoint:vmscan:mm_vmscan_lru_shrink_inactive,
-tracepoint:vmscan:mm_vmscan_lru_shrink_active
+// vmscan 的 LRU tracepoint 字段不同，分开读取并保持 page_reclaim JSON 契约不变。
+// isolate 只隔离页面而不回收，因此 nr_reclaimed 明确记为 0。
+tracepoint:vmscan:mm_vmscan_lru_isolate
+{
+    $pid = pid;
+    $comm = comm;
+    $nr_scanned = args->nr_scanned;
+    $nr_reclaimed = 0;
+    $ts_ms = nsecs / 1000000;
+
+    if ($nr_scanned > 0) {
+        printf("{\"type\":\"page_reclaim\",\"pid\":%d,\"comm\":\"%s\",\"event\":\"mm_vmscan_lru_isolate\",\"nr_scanned\":%d,\"nr_reclaimed\":%d,\"ts_ms\":%llu}\n",
+            $pid, $comm, $nr_scanned, $nr_reclaimed, $ts_ms);
+    }
+
+    @page_scanned_total += $nr_scanned;
+}
+
+tracepoint:vmscan:mm_vmscan_lru_shrink_inactive
 {
     $pid = pid;
     $comm = comm;
     $nr_scanned = args->nr_scanned;
     $nr_reclaimed = args->nr_reclaimed;
     $ts_ms = nsecs / 1000000;
-    
-    // 只记录有意义的回收操作
+
     if ($nr_scanned > 0) {
-        printf("{\"type\":\"page_reclaim\",\"pid\":%d,\"comm\":\"%s\",\"event\":\"%s\",\"nr_scanned\":%d,\"nr_reclaimed\":%d,\"ts_ms\":%llu}\n",
-            $pid, $comm, probefunc, $nr_scanned, $nr_reclaimed, $ts_ms);
+        printf("{\"type\":\"page_reclaim\",\"pid\":%d,\"comm\":\"%s\",\"event\":\"mm_vmscan_lru_shrink_inactive\",\"nr_scanned\":%d,\"nr_reclaimed\":%d,\"ts_ms\":%llu}\n",
+            $pid, $comm, $nr_scanned, $nr_reclaimed, $ts_ms);
     }
-    
+
     @page_scanned_total += $nr_scanned;
     @page_reclaimed_total += $nr_reclaimed;
 }
 
-// 跟踪内存分配失败
-kprobe:__alloc_pages_slowpath
+// active 没有 nr_scanned/nr_reclaimed；nr_taken 是本轮取出扫描的页数，停用不等于回收。
+tracepoint:vmscan:mm_vmscan_lru_shrink_active
 {
     $pid = pid;
     $comm = comm;
-    $order = args->order;
-    $gfp_mask = args->gfp_mask;
+    $nr_scanned = args->nr_taken;
+    $nr_reclaimed = 0;
+    $ts_ms = nsecs / 1000000;
+
+    if ($nr_scanned > 0) {
+        printf("{\"type\":\"page_reclaim\",\"pid\":%d,\"comm\":\"%s\",\"event\":\"mm_vmscan_lru_shrink_active\",\"nr_scanned\":%d,\"nr_reclaimed\":%d,\"ts_ms\":%llu}\n",
+            $pid, $comm, $nr_scanned, $nr_reclaimed, $ts_ms);
+    }
+
+    @page_scanned_total += $nr_scanned;
+}
+
+// 跟踪内存分配失败 (适配 6.6 Kylin: __alloc_pages_slowpath 不可用，使用 __alloc_pages_noprof 等价)
+kprobe:__alloc_pages_noprof
+{
+    $pid = pid;
+    $comm = comm;
+    // __alloc_pages_noprof 探针签名：arg0=gfp_mask, arg1=order
+    $gfp_mask = arg0;
+    $order = arg1;
     
     @alloc_start[$pid] = nsecs;
     @alloc_order[$pid] = $order;
     @alloc_comm[$pid] = $comm;
 }
 
-kretprobe:__alloc_pages_slowpath
+kretprobe:__alloc_pages_noprof
 /@alloc_start[pid] != 0/
 {
     $pid = pid;
@@ -105,7 +153,7 @@ kretprobe:__alloc_pages_slowpath
     $order = @alloc_order[$pid];
     $duration_us = (nsecs - @alloc_start[$pid]) / 1000;
     $ts_ms = nsecs / 1000000;
-    $ret = args->ret;
+    $ret = retval;
     
     // 记录慢内存分配 (>10ms) 或失败
     if ($duration_us > 10000 || $ret == 0) {
@@ -118,8 +166,8 @@ kretprobe:__alloc_pages_slowpath
     delete(@alloc_comm[$pid]);
 }
 
-// 跟踪 slab 分配器延迟
-kprobe:kmem_cache_alloc
+// 跟踪 slab 分配器延迟；目标 6.6 Kylin 的 kmem_cache_alloc 不可跟踪，使用 noprof 变体。
+kprobe:kmem_cache_alloc_noprof
 {
     $pid = pid;
     $comm = comm;
@@ -128,7 +176,7 @@ kprobe:kmem_cache_alloc
     @slab_comm[$pid] = $comm;
 }
 
-kretprobe:kmem_cache_alloc
+kretprobe:kmem_cache_alloc_noprof
 /@slab_start[pid] != 0/
 {
     $pid = pid;
@@ -166,8 +214,8 @@ interval:s:15
     printf("{\"type\":\"stats\",\"ts_ms\":%llu}\n", $ts_ms);
     
     // 打印 OOM 统计
-    print(@oom_kill_count, 5);
-    print(@oom_victims, 5);
+    print(@oom_trigger_count, 5);
+    print(@oom_triggers, 5);
     
     // 打印内存压力统计
     print(@memory_pressure_count, 5);
@@ -176,8 +224,8 @@ interval:s:15
     printf("{\"page_scanned_total\":%llu,\"page_reclaimed_total\":%llu}\n",
         @page_scanned_total, @page_reclaimed_total);
     
-    clear(@oom_kill_count);
-    clear(@oom_victims);
+    clear(@oom_trigger_count);
+    clear(@oom_triggers);
     clear(@memory_pressure_count);
     clear(@page_scanned_total);
     clear(@page_reclaimed_total);

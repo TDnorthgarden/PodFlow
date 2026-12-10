@@ -56,7 +56,7 @@ kretprobe:tcp_v6_connect
     $comm = @connect_comm[$tid, $pid];
     $start_time = @connect_start[$tid, $pid];
     $duration_us = (nsecs - $start_time) / 1000;
-    $ret = args->ret;
+    $ret = retval;
     
     // 检查返回值，负数表示错误
     if ($ret < 0) {
@@ -69,8 +69,10 @@ kretprobe:tcp_v6_connect
 }
 
 // 跟踪收到 SYN-ACK（服务器响应）
+// 6.6 内核 tcp_rcv_state_process 的 arg1 是 skb 指针，不能用作状态过滤；
+// 改为通过 ((struct sock*)arg0)->__sk_common.skc_state 判断。
 kprobe:tcp_rcv_state_process
-/(@connect_start[tid, pid] != 0) && (arg1 == 1 || arg1 == 6 || arg1 == 7)/  // TCP_SYN_SENT, TCP_SYN_RECV, TCP_ESTABLISHED states
+/(@connect_start[tid, pid] != 0) && (((struct sock*)arg0)->__sk_common.skc_state == 2)/  // TCP_SYN_SENT
 {
     $tid = tid;
     $pid = pid;

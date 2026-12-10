@@ -631,7 +631,11 @@ pub fn resolve_script_path(relative_path: &str) -> String {
         return system_path;
     }
 
-    // 都不存在时仍返回相对路径，让上层产生更准确的错误
+    // 都不存在时回退到相对路径并告警；daemon 模式下调用方应检查绝对路径。
+    tracing::warn!(
+        "bpftrace script not found as absolute path, falling back to relative path: {}",
+        relative_path
+    );
     relative_path.to_string()
 }
 

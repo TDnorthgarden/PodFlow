@@ -65,6 +65,41 @@ pub struct NriV3ConfigSection {
     pub capacity: NriV3CapacityConfig,
 }
 
+impl NriV3ConfigSection {
+    /// 将配置段映射到 NRI V3 运行时配置。
+    ///
+    /// `master_enabled` 通常传入 `config.nri.enabled`；当主开关或持久化关闭时，
+    /// 强制禁用持久化，避免在 NRI 未启用时创建 DB 文件。
+    pub fn to_runtime_config(&self, master_enabled: bool) -> crate::collector::nri_v3::NriV3Config {
+        let enable_persistence = master_enabled && self.enabled && self.persistence.enabled;
+
+        crate::collector::nri_v3::NriV3Config {
+            persistence: crate::collector::nri_persist::PersistConfig {
+                db_path: self.persistence.db_path.clone(),
+                snapshot_interval_secs: self.persistence.snapshot_interval_secs,
+                flush_async: true,
+                cache_capacity_mb: 128,
+            },
+            batch: crate::collector::nri_batch::BatchProcessorConfig {
+                batch_size: self.batch.batch_size,
+                max_buffer_ms: self.batch.max_buffer_ms,
+                max_queue_depth: self.batch.max_queue_depth,
+                worker_threads: self.batch.worker_threads,
+                enable_priority: self.batch.enable_priority,
+                delete_priority_boost: self.batch.delete_priority_boost,
+            },
+            enable_persistence,
+            enable_metrics: self.enable_metrics,
+            capacity: crate::collector::nri_v3::CapacityConfig {
+                pods: self.capacity.pods,
+                containers: self.capacity.containers,
+                cgroups: self.capacity.cgroups,
+                pids: self.capacity.pids,
+            },
+        }
+    }
+}
+
 /// NRI V3 持久化配置
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 pub struct NriV3PersistConfig {
@@ -509,6 +544,13 @@ pub struct CollectorConfig {
     /// Daemon 不可用时回退策略：none、in_process
     #[serde(default = "default_collector_fallback")]
     pub fallback: String,
+    /// cgroup 文件系统根目录
+    #[serde(default = "default_cgroup_root")]
+    pub cgroup_root: String,
+}
+
+fn default_cgroup_root() -> String {
+    "/sys/fs/cgroup".to_string()
 }
 
 fn default_collector_mode() -> String {
@@ -534,6 +576,7 @@ impl Default for CollectorConfig {
             socket_path: default_collector_socket_path(),
             allow_dev_mode: default_allow_dev_mode(),
             fallback: default_collector_fallback(),
+            cgroup_root: default_cgroup_root(),
         }
     }
 }

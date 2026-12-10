@@ -52,6 +52,7 @@ tracepoint:irq:softirq_entry
     }
 
     @softirq_count_per_cpu[$cpu] = count();
+    @softirq_cpu_set[$cpu] = 1;
 }
 
 tracepoint:irq:softirq_exit
@@ -178,12 +179,12 @@ kprobe:__netif_receive_skb_core
 interval:s:5
 {
     $ts_ms = nsecs / 1000000;
-    $net_rx_total = count(@net_rx_count);
-    $net_tx_total = count(@net_tx_count);
+    $net_rx_total = @net_rx_count;
+    $net_tx_total = @net_tx_count;
     $net_rx_rate = $net_rx_total / 5.0;   // 每秒速率
     $net_tx_rate = $net_tx_total / 5.0;
-    $skb_drop_total = count(@skb_drops);
-    $ksoftirqd_switches = count(@ksoftirqd_switch_in);
+    $skb_drop_total = @skb_drops;
+    $ksoftirqd_switches = @ksoftirqd_switch_in;
 
     // 计算每个 CPU 的软中断数量
     $max_cpu_count = 0;
@@ -192,7 +193,7 @@ interval:s:5
     // 收集所有 CPU 的计数用于计算分布
     $max_cpu_count = max(@softirq_count_per_cpu);
     $total_cpu_count = sum(@softirq_count_per_cpu);
-    $cpu_count = count(@softirq_count_per_cpu);
+    $cpu_count = sum(@softirq_cpu_set);
 
     // 计算分布标准差（简单符号：max/avg 比值衡量不均匀度）
     $avg_per_cpu = $cpu_count > 0 ? $total_cpu_count / $cpu_count : 0;
@@ -207,6 +208,7 @@ interval:s:5
     zero(@skb_drops);
     zero(@ksoftirqd_switch_in);
     zero(@softirq_count_per_cpu);
+    zero(@softirq_cpu_set);
 }
 
 // ============================================================

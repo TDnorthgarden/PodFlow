@@ -172,6 +172,7 @@ pub fn parse_syscall_collect_output(
 
     let mut syscall_stats: HashMap<String, Vec<u64>> = HashMap::new();
     let mut errors: Vec<CollectionError> = Vec::new();
+    let mut saw_control_line = false;
 
     for line in String::from_utf8_lossy(&raw.stdout).lines() {
         if line.trim().is_empty() {
@@ -179,6 +180,7 @@ pub fn parse_syscall_collect_output(
         }
         if let Ok(event) = serde_json::from_str::<BpftraceSyscallEvent>(line) {
             if crate::collector::bpftrace_adapter::is_control_event_type(&event.event_type) {
+                saw_control_line = true;
                 continue;
             }
             if event.event_type.as_str() == "syscall_exit" {
@@ -193,7 +195,9 @@ pub fn parse_syscall_collect_output(
         }
     }
 
-    if raw.timed_out {
+    // 窗口到期且已有数据/控制行时属于正常终止，不再记录 COLLECTION_TIMEOUT。
+    let has_data = !syscall_stats.is_empty();
+    if raw.timed_out && !has_data && !saw_control_line {
         errors.push(CollectionError {
             code: "COLLECTION_TIMEOUT".into(),
             message: "Collection timed out".into(),
@@ -597,6 +601,20 @@ mod tests {
         };
         let evidence = parse_syscall_collect_output(make_test_config(), raw).unwrap();
         assert_eq!(evidence.collection.collection_status, "success");
+    }
+
+    #[test]
+    fn test_parse_syscall_timed_out_control_only_is_success() {
+        let raw = CollectorRawOutput {
+            stdout: b"{\"type\":\"start\"}\n{\"type\":\"stats\"}".to_vec(),
+            stderr: Vec::new(),
+            status: "success".to_string(),
+            duration_ms: 1000,
+            timed_out: true,
+        };
+        let evidence = parse_syscall_collect_output(make_test_config(), raw).unwrap();
+        assert_eq!(evidence.collection.collection_status, "success");
+        assert!(evidence.collection.errors.is_empty());
     }
 
     #[test]

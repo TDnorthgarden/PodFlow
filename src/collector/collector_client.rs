@@ -47,9 +47,9 @@ impl From<tonic::Status> for CollectorClientError {
     fn from(status: tonic::Status) -> Self {
         match status.code() {
             tonic::Code::DeadlineExceeded => CollectorClientError::Timeout,
-            tonic::Code::Unavailable | tonic::Code::NotFound => {
-                CollectorClientError::DaemonUnavailable
-            }
+            tonic::Code::Unavailable => CollectorClientError::DaemonUnavailable,
+            // 服务已可达时，NotFound 通常表示脚本等资源不存在，不应误报 daemon 不可用。
+            tonic::Code::NotFound => CollectorClientError::Other(status.message().to_string()),
             tonic::Code::PermissionDenied => {
                 CollectorClientError::PermissionDenied(status.message().to_string())
             }
@@ -96,7 +96,9 @@ impl CollectorClientWrapper {
                 ))
             })?;
 
-        let client = CollectorClient::new(channel);
+        let client = CollectorClient::new(channel)
+            .max_decoding_message_size(64 * 1024 * 1024)
+            .max_encoding_message_size(64 * 1024 * 1024);
 
         info!("Connected to collector daemon at {}", socket_path);
 
@@ -292,6 +294,7 @@ impl CollectorClientWrapper {
 /// 语义对齐：
 /// - daemon status `success` 且 bytes_collected > 0 → `success`。
 /// - daemon status `success` 但 bytes_collected == 0 → `BPFTRACE_NO_OUTPUT`（失败）。
+/// - daemon status `truncated` → 保留截断输出及 `truncated` 状态（部分结果）。
 /// - daemon status `error` → `DAEMON_ERROR`（失败）。
 /// - daemon status `cancelled` → `DAEMON_CANCELLED`（失败）。
 /// - daemon status `timeout` → `timeout`。
@@ -315,16 +318,22 @@ pub fn map_response_to_raw(response: CollectResponse) -> crate::collector::Colle
                 )
             }
         }
+        "truncated" => (
+            "truncated".to_string(),
+            response.raw_output,
+            response.error_msg.unwrap_or_default().into_bytes(),
+            false,
+        ),
         "error" => (
             "DAEMON_ERROR".to_string(),
-            response.error_msg.unwrap_or_default().into_bytes(),
             Vec::new(),
+            response.error_msg.unwrap_or_default().into_bytes(),
             false,
         ),
         "cancelled" => (
             "DAEMON_CANCELLED".to_string(),
-            response.error_msg.unwrap_or_default().into_bytes(),
             Vec::new(),
+            response.error_msg.unwrap_or_default().into_bytes(),
             false,
         ),
         "timeout" => (
@@ -357,6 +366,19 @@ mod tests {
     fn test_collector_error_display() {
         let err = CollectorClientError::PermissionDenied("test".to_string());
         assert_eq!(err.to_string(), "Permission denied: test");
+    }
+
+    #[test]
+    fn test_not_found_preserves_resource_error_message() {
+        let error = CollectorClientError::from(tonic::Status::not_found(
+            "Script not found under scripts_dir",
+        ));
+        match error {
+            CollectorClientError::Other(message) => {
+                assert_eq!(message, "Script not found under scripts_dir")
+            }
+            other => panic!("NotFound should be a resource error, got {:?}", other),
+        }
     }
 
     fn make_response(
@@ -392,11 +414,25 @@ mod tests {
     }
 
     #[test]
+    fn test_map_response_to_raw_truncated_preserves_output() {
+        let resp = make_response("truncated", 4, Some("stdout limit reached"));
+        let raw = map_response_to_raw(resp);
+        assert_eq!(raw.status, "truncated");
+        assert_eq!(raw.stdout, b"line");
+        assert_eq!(raw.stderr, b"stdout limit reached");
+        assert!(!raw.timed_out);
+    }
+
+    #[test]
     fn test_map_response_to_raw_error() {
         let resp = make_response("error", 0, Some("daemon crashed"));
         let raw = map_response_to_raw(resp);
         assert_eq!(raw.status, "DAEMON_ERROR");
-        assert_eq!(raw.stdout, b"daemon crashed");
+        assert!(
+            raw.stdout.is_empty(),
+            "daemon error 的 error_msg 不应放入 stdout"
+        );
+        assert_eq!(raw.stderr, b"daemon crashed");
     }
 
     #[test]
@@ -404,7 +440,11 @@ mod tests {
         let resp = make_response("cancelled", 0, Some("user cancelled"));
         let raw = map_response_to_raw(resp);
         assert_eq!(raw.status, "DAEMON_CANCELLED");
-        assert_eq!(raw.stdout, b"user cancelled");
+        assert!(
+            raw.stdout.is_empty(),
+            "daemon cancelled 的 error_msg 不应放入 stdout"
+        );
+        assert_eq!(raw.stderr, b"user cancelled");
     }
 
     #[test]

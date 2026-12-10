@@ -78,6 +78,7 @@ pub struct CollectorRuntimeConfig {
     pub socket_path: String,
     pub allow_dev_mode: bool,
     pub fallback: CollectorFallback,
+    pub cgroup_root: String,
 }
 
 impl Default for CollectorRuntimeConfig {
@@ -87,6 +88,7 @@ impl Default for CollectorRuntimeConfig {
             socket_path: "/run/podflow/collector.sock".to_string(),
             allow_dev_mode: cfg!(debug_assertions),
             fallback: CollectorFallback::InProcess,
+            cgroup_root: "/sys/fs/cgroup".to_string(),
         }
     }
 }
@@ -372,7 +374,7 @@ impl CollectorRuntime {
         target_pids: Option<&[u32]>,
         time_window: &TimeWindow,
     ) -> Result<crate::collector::CollectorRawOutput, PodflowError> {
-        let script_path = script_path_for_evidence_type(evidence_type);
+        let script_path = script_path_for_evidence_type(evidence_type)?;
         let duration_secs = duration_secs_from_window(time_window);
         let task_id = uuid::Uuid::new_v4().to_string();
         use crate::collector::collector_client::CollectorClientError;
@@ -406,7 +408,9 @@ impl CollectorRuntime {
 /// 根据证据类型返回对应的 bpftrace 脚本路径。
 /// 使用与进程内一致的 `resolve_script_path`，部署时回退到 /usr/share/podflow/bpftrace。
 #[cfg(feature = "collector-client")]
-fn script_path_for_evidence_type(evidence_type: &str) -> String {
+fn script_path_for_evidence_type(evidence_type: &str) -> Result<String, PodflowError> {
+    use std::path::Path;
+
     let relative = match evidence_type {
         "network" => "scripts/bpftrace/network/tcp_connect.bt",
         "block_io" => "scripts/bpftrace/block_io/io_latency.bt",
@@ -414,7 +418,18 @@ fn script_path_for_evidence_type(evidence_type: &str) -> String {
         "fs_stall" => "scripts/bpftrace/templates/fs_stall.bt",
         _ => "scripts/bpftrace/templates/syscall_latency.bt",
     };
-    crate::collector::bpftrace_adapter::resolve_script_path(relative)
+    let script_path = crate::collector::bpftrace_adapter::resolve_script_path(relative);
+
+    // daemon 模式要求脚本路径已解析为绝对路径；若仍为相对路径则说明脚本不存在。
+    let path = Path::new(&script_path);
+    if !path.is_absolute() || !path.exists() {
+        return Err(PodflowError::NotFound(format!(
+            "bpftrace script not resolved for evidence type '{}': {}",
+            evidence_type, script_path
+        )));
+    }
+
+    Ok(script_path)
 }
 
 /// 从 TimeWindow 计算下发给 daemon 的采集时长，与进程内一致为 (window_ms/1000).clamp(1,60)。

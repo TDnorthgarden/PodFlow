@@ -179,6 +179,7 @@ pub fn parse_block_io_collect_output(
     let mut timeout_count: u64 = 0;
     let mut events: Vec<BpftraceBlockIoEvent> = Vec::new();
     let mut errors: Vec<CollectionError> = Vec::new();
+    let mut saw_control_line = false;
 
     for line in String::from_utf8_lossy(&raw.stdout).lines() {
         if line.trim().is_empty() {
@@ -186,6 +187,7 @@ pub fn parse_block_io_collect_output(
         }
         if let Ok(event) = serde_json::from_str::<BpftraceBlockIoEvent>(line) {
             if crate::collector::bpftrace_adapter::is_control_event_type(&event.event_type) {
+                saw_control_line = true;
                 continue;
             }
             match event.event_type.as_str() {
@@ -208,7 +210,8 @@ pub fn parse_block_io_collect_output(
         }
     }
 
-    if raw.timed_out {
+    // 窗口到期且已有数据/控制行时属于正常终止，不再记录 COLLECTION_TIMEOUT。
+    if raw.timed_out && events.is_empty() && !saw_control_line {
         errors.push(CollectionError {
             code: "COLLECTION_TIMEOUT".into(),
             message: "Collection timed out".into(),
@@ -581,6 +584,20 @@ mod tests {
         };
         let evidence = parse_block_io_collect_output(make_test_cfg(), raw).unwrap();
         assert_eq!(evidence.collection.collection_status, "success");
+    }
+
+    #[test]
+    fn test_parse_block_io_timed_out_control_only_is_success() {
+        let raw = CollectorRawOutput {
+            stdout: b"{\"type\":\"start\"}\n{\"type\":\"stats\"}".to_vec(),
+            stderr: Vec::new(),
+            status: "success".to_string(),
+            duration_ms: 1000,
+            timed_out: true,
+        };
+        let evidence = parse_block_io_collect_output(make_test_cfg(), raw).unwrap();
+        assert_eq!(evidence.collection.collection_status, "success");
+        assert!(evidence.collection.errors.is_empty());
     }
 
     #[test]

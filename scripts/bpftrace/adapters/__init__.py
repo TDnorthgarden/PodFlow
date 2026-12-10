@@ -54,7 +54,7 @@ class BpftraceValidator:
         'start', 'end', 'stats', 'error',
         'tcp_connect', 'tcp_retransmit', 'tcp_reset',
         'io_complete', 'io_timeout',
-        'cpu_throttle', 'oom_victim', 'memory_reclaim',
+        'cpu_throttle', 'iowait_delay', 'oom_victim', 'memory_reclaim',
         'syscall_exit', 'wait_syscall', 'fs_syscall'
     }
     

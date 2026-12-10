@@ -207,6 +207,7 @@ async fn run_server() {
         socket_path: config_read.collector.socket_path.clone(),
         allow_dev_mode: config_read.collector.allow_dev_mode,
         fallback: collector_fallback,
+        cgroup_root: config_read.collector.cgroup_root.clone(),
     };
     let collector_runtime = Arc::new(CollectorRuntime::new(collector_config).await);
     let collector_mode_str = collector_runtime.config.mode.as_str().to_string();

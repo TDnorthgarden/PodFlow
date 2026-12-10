@@ -18,65 +18,41 @@ BEGIN
         nsecs / 1000000);
 }
 
-// 跟踪文件系统操作入口
-kprobe:vfs_read,
-kprobe:vfs_write,
-kprobe:vfs_open,
-kprobe:vfs_openat,
-kprobe:vfs_create,
-kprobe:vfs_unlink,
-kprobe:vfs_sync,
-kprobe:vfs_fsync
+// 跟踪文件系统操作入口（在入口处直接记录操作类型字符串，避免 bpftrace 0.19 中 func 为 ksym 无法比较）
+kprobe:vfs_read       { @fs_start[tid] = nsecs; @fs_op[tid] = "read";  @fs_pid[tid] = pid; @fs_comm[tid] = comm; }
+kprobe:vfs_write      { @fs_start[tid] = nsecs; @fs_op[tid] = "write"; @fs_pid[tid] = pid; @fs_comm[tid] = comm; }
+// openat 从系统调用入口计时到退出，覆盖路径解析及 VFS 内部等待，而非仅 vfs_open 片段。
+tracepoint:syscalls:sys_enter_openat
 {
-    $pid = pid;
-    $tid = tid;
-    $comm = comm;
-    
-    @fs_start[$tid] = nsecs;
-    @fs_op[$tid] = probefunc;
-    @fs_pid[$tid] = $pid;
-    @fs_comm[$tid] = $comm;
+    @fs_start[tid] = nsecs;
+    @fs_op[tid] = "open";
+    @fs_pid[tid] = pid;
+    @fs_comm[tid] = comm;
 }
+kprobe:vfs_create     { @fs_start[tid] = nsecs; @fs_op[tid] = "create"; @fs_pid[tid] = pid; @fs_comm[tid] = comm; }
+kprobe:vfs_unlink     { @fs_start[tid] = nsecs; @fs_op[tid] = "unlink"; @fs_pid[tid] = pid; @fs_comm[tid] = comm; }
+kprobe:vfs_fsync      { @fs_start[tid] = nsecs; @fs_op[tid] = "sync";  @fs_pid[tid] = pid; @fs_comm[tid] = comm; }
 
 // 跟踪文件系统操作出口
 kretprobe:vfs_read,
 kretprobe:vfs_write,
-kretprobe:vfs_open,
-kretprobe:vfs_openat,
 kretprobe:vfs_create,
 kretprobe:vfs_unlink,
-kretprobe:vfs_sync,
 kretprobe:vfs_fsync
 /@fs_start[tid] != 0/
 {
     $tid = tid;
     $pid = @fs_pid[$tid];
     $comm = @fs_comm[$tid];
-    $fs_op = @fs_op[$tid];
+    $op_type = @fs_op[$tid];
     $duration_us = (nsecs - @fs_start[$tid]) / 1000;
     $ts_ms = nsecs / 1000000;
-    $ret = args->ret;
-    
-    // 提取操作类型
-    $op_type = "unknown";
-    if ($fs_op == "vfs_read") {
-        $op_type = "read";
-    } else if ($fs_op == "vfs_write") {
-        $op_type = "write";
-    } else if ($fs_op == "vfs_open" || $fs_op == "vfs_openat") {
-        $op_type = "open";
-    } else if ($fs_op == "vfs_create") {
-        $op_type = "create";
-    } else if ($fs_op == "vfs_unlink") {
-        $op_type = "unlink";
-    } else if ($fs_op == "vfs_sync" || $fs_op == "vfs_fsync") {
-        $op_type = "sync";
-    }
+    $ret = retval;
     
     // 只记录慢文件系统操作 (>1ms)
     if ($duration_us > 1000) {
         printf("{\"type\":\"fs_stall\",\"pid\":%d,\"comm\":\"%s\",\"fs_op\":\"%s\",\"syscall_name\":\"%s\",\"duration_us\":%llu,\"ret\":%d,\"ts_ms\":%llu}\n",
-            $pid, $comm, $op_type, $fs_op, $duration_us, $ret, $ts_ms);
+            $pid, $comm, $op_type, $op_type, $duration_us, $ret, $ts_ms);
         
         // 按操作类型聚合
         @fs_stall_count[$op_type] = count();
@@ -89,7 +65,33 @@ kretprobe:vfs_fsync
     delete(@fs_comm[$tid]);
 }
 
-// 跟踪 I/O 调度延迟
+// sys_exit_openat 的 args->ret 与 kretprobe 的 retval 对应；JSON 字段保持 fs_stall 解析契约不变。
+tracepoint:syscalls:sys_exit_openat
+/@fs_start[tid] != 0/
+{
+    $tid = tid;
+    $pid = @fs_pid[$tid];
+    $comm = @fs_comm[$tid];
+    $op_type = @fs_op[$tid];
+    $duration_us = (nsecs - @fs_start[$tid]) / 1000;
+    $ts_ms = nsecs / 1000000;
+    $ret = args->ret;
+
+    if ($duration_us > 1000) {
+        printf("{\"type\":\"fs_stall\",\"pid\":%d,\"comm\":\"%s\",\"fs_op\":\"%s\",\"syscall_name\":\"%s\",\"duration_us\":%llu,\"ret\":%d,\"ts_ms\":%llu}\n",
+            $pid, $comm, $op_type, $op_type, $duration_us, $ret, $ts_ms);
+
+        @fs_stall_count[$op_type] = count();
+        @fs_latency_hist = hist($duration_us);
+    }
+
+    delete(@fs_start[$tid]);
+    delete(@fs_op[$tid]);
+    delete(@fs_pid[$tid]);
+    delete(@fs_comm[$tid]);
+}
+
+// 跟踪 I/O 调度延迟 (适配 6.6 Kylin: blk_account_io_done 不可用，使用 blk_account_io_completion 等价)
 kprobe:blk_mq_start_request
 {
     $pid = pid;
@@ -99,7 +101,7 @@ kprobe:blk_mq_start_request
     @io_comm[$pid] = $comm;
 }
 
-kprobe:blk_account_io_done
+kprobe:blk_account_io_completion
 /@io_start[pid] != 0/
 {
     $pid = pid;
@@ -116,14 +118,14 @@ kprobe:blk_account_io_done
     delete(@io_comm[$pid]);
 }
 
-// 跟踪文件锁等待
-kprobe:locks_lock_inode
+// 跟踪文件锁等待 (适配 6.6 Kylin: locks_lock_inode 不可用，使用 locks_lock_inode_wait 等价)
+kprobe:locks_lock_inode_wait
 {
     $tid = tid;
     @lock_start[$tid] = nsecs;
 }
 
-kretprobe:locks_lock_inode
+kretprobe:locks_lock_inode_wait
 /@lock_start[tid] != 0/
 {
     $tid = tid;
@@ -140,14 +142,14 @@ kretprobe:locks_lock_inode
     delete(@lock_start[$tid]);
 }
 
-// 跟踪页缓存延迟
-kprobe:add_to_page_cache_locked
+// 跟踪页缓存延迟 (适配 6.6 Kylin: add_to_page_cache_locked 不可用，使用 add_to_page_cache_lru 等价)
+kprobe:add_to_page_cache_lru
 {
     $pid = pid;
     @cache_start[$pid] = nsecs;
 }
 
-kretprobe:add_to_page_cache_locked
+kretprobe:add_to_page_cache_lru
 /@cache_start[pid] != 0/
 {
     $pid = pid;

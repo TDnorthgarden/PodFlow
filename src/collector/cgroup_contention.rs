@@ -29,6 +29,8 @@ pub struct CgroupContentionConfig {
     pub requested_events: Vec<String>,
     /// NRI 映射表引用
     pub nri_table: Option<Arc<NriMappingTableV2>>,
+    /// cgroup 文件系统根目录
+    pub cgroup_root: String,
 }
 
 /// cgroup 资源争抢统计（用于诊断展示）
@@ -219,16 +221,36 @@ fn read_memory_stats(cgroup_path: &Path) -> Option<MemoryContentionStats> {
     let memory_stat_path = cgroup_path.join("memory.stat");
     let memory_pressure_path = cgroup_path.join("memory.pressure");
 
-    if !memory_current_path.exists() {
+    // 读取当前内存使用；根 cgroup 可能缺失 memory.current，此时从 memory.stat 估算
+    let memory_usage = if memory_current_path.exists() {
+        fs::read_to_string(&memory_current_path)
+            .ok()?
+            .trim()
+            .parse::<u64>()
+            .unwrap_or(0)
+    } else if memory_stat_path.exists() {
+        // cgroup v2 memory.stat 的 file 已包含 shmem；仅用 anon+file 估算，避免重复计数。
+        // 该近似不包含 slab、sock 等其他内存项，不能视作完整 memory.current。
+        if let Ok(content) = fs::read_to_string(&memory_stat_path) {
+            let mut total = 0u64;
+            for line in content.lines() {
+                let parts: Vec<&str> = line.split_whitespace().collect();
+                if parts.len() >= 2 {
+                    match parts[0] {
+                        "anon" | "file" => {
+                            total += parts[1].parse::<u64>().unwrap_or(0);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            total
+        } else {
+            0
+        }
+    } else {
         return None;
-    }
-
-    // 读取当前内存使用
-    let memory_usage = fs::read_to_string(&memory_current_path)
-        .ok()?
-        .trim()
-        .parse::<u64>()
-        .unwrap_or(0);
+    };
 
     // 读取内存限制
     let memory_limit = if memory_max_path.exists() {
@@ -1111,7 +1133,11 @@ fn build_evidence_from_stats(
     if let Some(ref io) = io_stats {
         metric_summary.insert("io_wait_time_ms".into(), io.io_wait_time_us as f64 / 1000.0);
     }
-    metric_summary.insert("contention_score".into(), contention_score);
+    // 仅在真正读到 cpu/memory/io 任一统计时才写入 contention_score，
+    // 避免 CGROUP_ID_NOT_RESOLVED 早退路径伪造指标。
+    if cpu_stats.is_some() || memory_stats.is_some() || io_stats.is_some() {
+        metric_summary.insert("contention_score".into(), contention_score);
+    }
 
     let mut events_topology = vec![];
     if let Some(ref cpu) = cpu_stats {
@@ -1198,7 +1224,7 @@ fn build_evidence_from_stats(
 pub async fn run_cgroup_contention_collect_poc(
     cfg: &CgroupContentionConfig,
 ) -> Result<Evidence, CollectionError> {
-    collect_from_base_path(cfg, Path::new("/sys/fs/cgroup"))
+    collect_from_base_path(cfg, Path::new(&cfg.cgroup_root))
 }
 
 #[cfg(test)]
@@ -1338,6 +1364,7 @@ mod tests {
             requested_metrics: vec![],
             requested_events: vec![],
             nri_table: None,
+            cgroup_root: "/sys/fs/cgroup".to_string(),
         };
 
         let evidence = collect_from_base_path(&cfg, cgroup_root).unwrap();
@@ -1407,6 +1434,7 @@ mod tests {
             requested_metrics: vec![],
             requested_events: vec![],
             nri_table: None,
+            cgroup_root: "/sys/fs/cgroup".to_string(),
         };
 
         let evidence = collect_from_base_path(&cfg, cgroup_root).unwrap();
@@ -1440,11 +1468,13 @@ mod tests {
             requested_metrics: vec![],
             requested_events: vec![],
             nri_table: None,
+            cgroup_root: "/sys/fs/cgroup".to_string(),
         };
 
         let evidence = collect_from_base_path(&cfg, cgroup_root).unwrap();
         assert_eq!(evidence.evidence_type, "cgroup_contention");
-        assert!(evidence.metric_summary.contains_key("contention_score"));
+        // 无 cgroup_id 且未读到实际 cpu/memory/io 时，不应伪造 contention_score。
+        assert!(!evidence.metric_summary.contains_key("contention_score"));
         assert_eq!(evidence.collection.collection_status, "partial");
         assert!(evidence
             .collection
@@ -1471,6 +1501,7 @@ mod tests {
             requested_metrics: vec![],
             requested_events: vec![],
             nri_table: None,
+            cgroup_root: "/sys/fs/cgroup".to_string(),
         };
 
         let evidence = collect_from_base_path(&cfg, cgroup_root).unwrap();
@@ -1528,6 +1559,7 @@ mod tests {
             requested_metrics: vec![],
             requested_events: vec![],
             nri_table: None,
+            cgroup_root: "/sys/fs/cgroup".to_string(),
         };
 
         let evidence = collect_from_base_path(&cfg, cgroup_root).unwrap();
@@ -1656,11 +1688,56 @@ mod tests {
             requested_metrics: vec![],
             requested_events: vec![],
             nri_table: None,
+            cgroup_root: "/sys/fs/cgroup".to_string(),
         };
 
         let evidence = collect_from_base_path(&cfg, cgroup_root).unwrap();
         assert_eq!(evidence.evidence_type, "cgroup_contention");
         assert!(evidence.metric_summary.contains_key("memory_usage_percent"));
         assert!(evidence.metric_summary.contains_key("io_wait_time_ms"));
+    }
+
+    #[test]
+    fn test_root_memory_stat_does_not_double_count_shmem() {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::write(tmp.path().join("memory.max"), "1000").unwrap();
+        fs::write(
+            tmp.path().join("memory.stat"),
+            "anon 100\nfile 200\nshmem 300\nslab 400\nsock 50\n",
+        )
+        .unwrap();
+
+        let stats = read_memory_stats(tmp.path()).unwrap();
+        assert_eq!(stats.memory_usage_bytes, 300);
+        assert!((stats.usage_percent - 30.0).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn test_cgroup_contention_no_id_no_fake_contention_score() {
+        // 没有 cgroup_id 且无法解析时，metric_summary 不应出现伪造的 contention_score。
+        let cfg = CgroupContentionConfig {
+            task_id: "test-task".to_string(),
+            time_window: TimeWindow {
+                start_time_ms: 1000,
+                end_time_ms: 1010,
+                collection_interval_ms: None,
+            },
+            pod: None,
+            container_id: None,
+            cgroup_id: None,
+            requested_metrics: vec![],
+            requested_events: vec![],
+            nri_table: None,
+            cgroup_root: "/sys/fs/cgroup".to_string(),
+        };
+
+        let evidence = tokio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(run_cgroup_contention_collect_poc(&cfg))
+            .unwrap();
+        assert!(
+            !evidence.metric_summary.contains_key("contention_score"),
+            "CGROUP_ID_NOT_RESOLVED 时不应伪造 contention_score"
+        );
     }
 }
