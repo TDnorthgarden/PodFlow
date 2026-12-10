@@ -15,7 +15,7 @@
 //! - 资源限制（cgroup）
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -162,11 +162,16 @@ impl Collector for CollectorService {
 
         // 1. 验证脚本路径（返回 canonical 后的合法路径）
         let validated_path = match self.is_script_allowed(&req.script_path) {
-            Some(path) => path,
-            None => {
-                error!("Script not in whitelist: {}", req.script_path);
+            Ok(path) => path,
+            Err(ScriptValidationError::NotFound) => {
+                error!("Script not found under scripts_dir: {}", req.script_path);
+                return Err(Status::not_found("Script not found under scripts_dir"));
+            }
+            Err(ScriptValidationError::OutsideScriptsDir)
+            | Err(ScriptValidationError::NotInWhitelist) => {
+                error!("Script not allowed: {}", req.script_path);
                 return Err(Status::permission_denied(format!(
-                    "Script not in whitelist: {}",
+                    "Script not allowed: {}",
                     req.script_path
                 )));
             }
@@ -214,18 +219,24 @@ impl Collector for CollectorService {
 
         // 5. 构建响应
         let response = match result {
-            Ok((output, event_count)) => {
+            Ok((output, event_count, truncated)) => {
                 let bytes_collected = output.len() as u64;
                 info!(
-                    "Collection {} completed: {} events, {} bytes",
-                    collection_id, event_count, bytes_collected
+                    "Collection {} completed: {} events, {} bytes, truncated={}",
+                    collection_id, event_count, bytes_collected, truncated
                 );
                 CollectResponse {
                     collection_id,
                     raw_output: output.into_bytes(),
                     duration_ms,
-                    status: "success".to_string(),
-                    error_msg: None,
+                    status: if truncated {
+                        "truncated".to_string()
+                    } else {
+                        "success".to_string()
+                    },
+                    error_msg: truncated.then(|| {
+                        "bpftrace stdout exceeded 64 MiB; output was truncated".to_string()
+                    }),
                     event_count,
                     bytes_collected,
                 }
@@ -407,11 +418,13 @@ impl std::fmt::Display for ScriptValidationError {
 /// 校验请求的脚本路径是否合法。
 ///
 /// 规则：
-/// - 相对路径会相对于 `scripts_dir` 解析；
-/// - 对请求路径和 `scripts_dir` 均做 canonicalize；
+/// - 绝对路径直接 canonicalize；
+/// - 相对路径会相对于 `scripts_dir` 解析，并同时尝试原始形式与 trim 掉
+///   `scripts/bpftrace/` 前缀后的形式，二者都必须落在 `scripts_dir` 内；
 /// - 要求 canonical 后的请求路径位于 `scripts_dir` 之下（starts_with，分量级）；
-/// - 相对于 `scripts_dir` 的路径必须与白名单条目逐项等值比较；
-/// - 删除原来的双向 ends_with 匹配，防止后缀/前缀绕过。
+/// - 白名单比较使用 canonical 路径与 `scripts_dir.join(entry).canonicalize`
+///   等值比较，防止后缀/前缀绕过；
+/// - 删除原来的双向 ends_with 匹配。
 pub fn validate_script_path(
     scripts_dir: &std::path::Path,
     requested_path: &str,
@@ -419,33 +432,53 @@ pub fn validate_script_path(
 ) -> Result<std::path::PathBuf, ScriptValidationError> {
     use std::path::Path;
 
-    let requested = Path::new(requested_path);
-    let resolved = if requested.is_absolute() {
-        requested.to_path_buf()
-    } else {
-        scripts_dir.join(requested)
-    };
-
-    let canonical = resolved
-        .canonicalize()
-        .map_err(|_| ScriptValidationError::NotFound)?;
     let canonical_dir = scripts_dir
         .canonicalize()
         .map_err(|_| ScriptValidationError::NotFound)?;
+    let candidates = if Path::new(requested_path).is_absolute() {
+        vec![PathBuf::from(requested_path)]
+    } else {
+        let trimmed = requested_path.trim_start_matches("scripts/bpftrace/");
+        if trimmed == requested_path {
+            vec![scripts_dir.join(requested_path)]
+        } else {
+            vec![scripts_dir.join(requested_path), scripts_dir.join(trimmed)]
+        }
+    };
 
-    if !canonical.starts_with(&canonical_dir) {
-        return Err(ScriptValidationError::OutsideScriptsDir);
+    // 白名单比较使用 canonical 路径等值，阻止后缀/前缀伪装。
+    let whitelist_canonical: Vec<PathBuf> = whitelist
+        .iter()
+        .filter_map(|entry| canonical_dir.join(entry).canonicalize().ok())
+        .collect();
+
+    // 原始形式与 trim 形式都可能存在；不能让首个非白名单候选遮蔽后续合法候选。
+    let mut matched = None;
+    let mut found_inside = false;
+    for candidate in candidates {
+        let candidate = match candidate.canonicalize() {
+            Ok(path) => path,
+            Err(_) => continue,
+        };
+        if !candidate.starts_with(&canonical_dir) {
+            return Err(ScriptValidationError::OutsideScriptsDir);
+        }
+        found_inside = true;
+        if matched.is_none()
+            && whitelist_canonical
+                .iter()
+                .any(|allowed| allowed == &candidate)
+        {
+            matched = Some(candidate);
+        }
     }
 
-    let rel = canonical
-        .strip_prefix(&canonical_dir)
-        .map_err(|_| ScriptValidationError::OutsideScriptsDir)?;
-    let rel_str = rel.to_string_lossy();
-
-    if whitelist.iter().any(|w| w == &rel_str) {
-        Ok(canonical)
-    } else {
+    if let Some(path) = matched {
+        Ok(path)
+    } else if found_inside {
         Err(ScriptValidationError::NotInWhitelist)
+    } else {
+        Err(ScriptValidationError::NotFound)
     }
 }
 
@@ -458,9 +491,12 @@ impl CollectorService {
     }
 
     /// 检查脚本是否在白名单中
-    fn is_script_allowed(&self, script_path: &str) -> Option<std::path::PathBuf> {
+    fn is_script_allowed(
+        &self,
+        script_path: &str,
+    ) -> Result<std::path::PathBuf, ScriptValidationError> {
         if self.config.allow_any_script {
-            return Some(std::path::PathBuf::from(script_path));
+            return Ok(std::path::PathBuf::from(script_path));
         }
 
         validate_script_path(
@@ -468,20 +504,19 @@ impl CollectorService {
             script_path,
             &self.config.script_whitelist,
         )
-        .ok()
     }
 
     /// 更新统计信息
     async fn update_stats(
         &self,
-        result: &Result<(String, u32), (String, String)>,
+        result: &Result<(String, u32, bool), (String, String)>,
         evidence_type: &str,
     ) {
         let mut stats = self.state.stats.write().await;
         stats.total_requests += 1;
 
         match result {
-            Ok((output, _)) => {
+            Ok((output, _, _)) => {
                 stats.success_count += 1;
                 stats.bytes_collected_total += output.len() as u64;
                 *stats
@@ -523,7 +558,7 @@ async fn run_bpftrace(
     _collection_id: &str,
     max_duration_secs: u64,
     script_path: &str,
-) -> Result<(String, u32), (String, String)> {
+) -> Result<(String, u32, bool), (String, String)> {
     // 检查脚本文件是否存在（防御性校验，白名单步骤已 canonicalize）
     if !Path::new(script_path).exists() {
         return Err((
@@ -559,16 +594,16 @@ async fn run_bpftrace(
     run_bpftrace_child(child, max_duration_secs, req.duration_secs).await
 }
 
-/// 读取 stderr/stdout，等待子进程退出，并校验退出码。
+/// 有界读取 stdout/stderr，并区分窗口到期主动停止与 deadline 前自行退出。
 ///
-/// 正常读取到 stdout EOF 后，调用 wait()；若退出码非 0 则返回 status="error"
-/// 并携带 stderr 尾部。超时路径保持现有 timeout 语义。
+/// 只有采集窗口到期后的主动 kill 才允许信号退出仍按成功处理；子进程提前以
+/// 非零状态或信号退出时，即使已经产生事件也返回 error，并附带 stderr 尾部。
+/// 成功元组的布尔值表示 stdout 是否因超过 64 MiB 而截断。
 async fn run_bpftrace_child(
     mut child: tokio::process::Child,
     max_duration_secs: u64,
     requested_duration_secs: u64,
-) -> Result<(String, u32), (String, String)> {
-    // 获取 stdout/stderr
+) -> Result<(String, u32, bool), (String, String)> {
     let stdout = child
         .stdout
         .take()
@@ -578,52 +613,68 @@ async fn run_bpftrace_child(
         .take()
         .ok_or(("error".to_string(), "Failed to capture stderr".to_string()))?;
 
-    // 并行读取 stderr 到 bounded buffer，避免管道写端阻塞导致死锁
+    // 两个管道均持续 drain，但只保留有界内容，避免写端阻塞及内存无限增长。
     let stderr_handle = tokio::spawn(async move {
         read_to_end_limited(stderr, 64 * 1024)
+            .await
+            .map(|(bytes, _)| bytes)
+            .unwrap_or_default()
+    });
+    let read_handle = tokio::spawn(async move {
+        read_to_end_limited(stdout, 64 * 1024 * 1024)
             .await
             .unwrap_or_default()
     });
 
-    // 在超时内读取 stdout
     let timeout = Duration::from_secs(max_duration_secs.min(requested_duration_secs));
-    let read_future = tokio::time::timeout(timeout, read_to_end(stdout));
-    let output_result = read_future.await;
+    let deadline = tokio::time::sleep(timeout);
+    tokio::pin!(deadline);
 
-    match output_result {
-        Ok(Ok(output)) => {
-            let stderr_bytes = stderr_handle.await.unwrap_or_default();
-            let stderr_text = String::from_utf8_lossy(&stderr_bytes);
-            let tail = tail_str(&stderr_text, 2048);
+    // wait 先于 deadline 完成即记录为提前退出；不能用已有输出掩盖其异常状态。
+    let exit_before_deadline = tokio::select! {
+        result = child.wait() => Some(result),
+        _ = &mut deadline => None,
+    };
+    let stopped_at_deadline = exit_before_deadline.is_none();
+    if stopped_at_deadline {
+        let _ = child.kill().await;
+    }
+    let wait_result = match exit_before_deadline {
+        Some(result) => result,
+        None => child.wait().await,
+    };
 
-            // wait() 后校验退出码；正常被 kill 的超时路径不会走到这里
-            match child.wait().await {
-                Ok(status) if status.success() => {
-                    let output_str = String::from_utf8_lossy(&output);
-                    let event_count = output_str.lines().count() as u32;
-                    Ok((output_str.to_string(), event_count))
-                }
-                Ok(status) => Err((
-                    "error".to_string(),
-                    format!(
-                        "bpftrace exited with status {}: stderr tail: {}",
-                        status, tail
-                    ),
-                )),
-                Err(e) => Err((
-                    "error".to_string(),
-                    format!("Failed to wait for bpftrace: {}; stderr tail: {}", e, tail),
-                )),
-            }
+    let (output, truncated) = read_handle.await.map_err(|e| {
+        (
+            "error".to_string(),
+            format!("stdout reader task failed: {}", e),
+        )
+    })?;
+    let stderr_bytes = stderr_handle.await.unwrap_or_default();
+    let stderr_text = String::from_utf8_lossy(&stderr_bytes);
+    let tail = tail_str(&stderr_text, 2048);
+    let output_str = String::from_utf8_lossy(&output);
+    let event_count = output_str.lines().count() as u32;
+
+    match wait_result {
+        Ok(status) if (stopped_at_deadline || status.success()) && event_count > 0 => {
+            Ok((output_str.to_string(), event_count, truncated))
         }
-        Ok(Err(e)) => Err(("error".to_string(), format!("Failed to read output: {}", e))),
-        Err(_) => {
-            // 超时：child 被 drop，kill_on_drop 会同步 kill 子进程
-            Err((
-                "timeout".to_string(),
-                format!("Collection timed out after {}s", max_duration_secs),
-            ))
-        }
+        Ok(status) if status.success() => Err((
+            "no_output".to_string(),
+            "bpftrace produced no output".to_string(),
+        )),
+        Ok(status) => Err((
+            "error".to_string(),
+            format!(
+                "bpftrace exited with status {}: stderr tail: {}",
+                status, tail
+            ),
+        )),
+        Err(e) => Err((
+            "error".to_string(),
+            format!("Failed to wait for bpftrace: {}; stderr tail: {}", e, tail),
+        )),
     }
 }
 
@@ -639,28 +690,26 @@ fn tail_str(s: &str, max_bytes: usize) -> &str {
     &s[pos..]
 }
 
-/// 与 `read_to_end` 类似，但最多读取 max_bytes 字节，防止超大 stderr 阻塞。
+/// 最多保留 max_bytes 字节，同时 drain 剩余输入，避免子进程因管道写满而阻塞。
+/// 返回保留内容及是否发生截断。
 async fn read_to_end_limited<R: tokio::io::AsyncRead + Unpin>(
     mut reader: R,
     max_bytes: usize,
-) -> std::io::Result<Vec<u8>> {
+) -> std::io::Result<(Vec<u8>, bool)> {
     use tokio::io::AsyncReadExt;
     let mut buffer = Vec::new();
     let mut chunk = [0u8; 4096];
-    let mut total = 0usize;
+    let mut truncated = false;
     loop {
         let n = reader.read(&mut chunk).await?;
         if n == 0 {
             break;
         }
-        let to_copy = n.min(max_bytes.saturating_sub(total));
+        let to_copy = n.min(max_bytes.saturating_sub(buffer.len()));
         buffer.extend_from_slice(&chunk[..to_copy]);
-        total += to_copy;
-        if total >= max_bytes {
-            break;
-        }
+        truncated |= to_copy < n;
     }
-    Ok(buffer)
+    Ok((buffer, truncated))
 }
 
 /// 安全地读取 /proc 路径
@@ -681,14 +730,6 @@ fn is_safe_proc_path(path: &str, allowed_files: &[&str]) -> bool {
     // 检查文件是否在白名单中
     let file_name = parts[parts.len() - 1];
     allowed_files.contains(&file_name)
-}
-
-/// 读取命令输出
-async fn read_to_end<R: tokio::io::AsyncRead + Unpin>(mut reader: R) -> std::io::Result<Vec<u8>> {
-    use tokio::io::AsyncReadExt;
-    let mut buffer = Vec::new();
-    reader.read_to_end(&mut buffer).await?;
-    Ok(buffer)
 }
 
 /// 检查当前进程的 capabilities
@@ -792,6 +833,30 @@ fn chown_socket_to_group(path: &str, group: &str) -> Result<(), Box<dyn std::err
     Ok(())
 }
 
+/// 启动时确认脚本目录存在，并警示非 root 用户可修改探针的部署风险。
+fn validate_scripts_dir(path: &Path) -> Result<(), String> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    let metadata = std::fs::metadata(path)
+        .map_err(|e| format!("Scripts directory {} is unavailable: {}", path.display(), e))?;
+    if !metadata.is_dir() {
+        return Err(format!(
+            "Scripts directory {} is not a directory",
+            path.display()
+        ));
+    }
+
+    let mode = metadata.permissions().mode();
+    let non_root_writable = mode & 0o022 != 0 || (metadata.uid() != 0 && mode & 0o200 != 0);
+    if non_root_writable {
+        warn!(
+            "Scripts directory {} is writable by non-root users; privileged script execution is unsafe",
+            path.display()
+        );
+    }
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // 初始化日志
@@ -830,6 +895,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let scripts_dir = std::path::PathBuf::from(&args.scripts_dir);
+    if let Err(e) = validate_scripts_dir(&scripts_dir) {
+        error!("{}", e);
+        eprintln!("Error: {}", e);
+        std::process::exit(1);
+    }
+
     let config = DaemonConfig {
         socket_path: socket_path.clone(),
         allowed_uids: allowed_uids.clone(),
@@ -873,7 +944,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
 
     Server::builder()
-        .add_service(CollectorServer::new(service))
+        .add_service(
+            CollectorServer::new(service)
+                .max_decoding_message_size(1024 * 1024)
+                .max_encoding_message_size(64 * 1024 * 1024),
+        )
         .serve_with_incoming(incoming)
         .await?;
 
@@ -944,6 +1019,75 @@ mod tests {
     }
 
     #[test]
+    fn test_validate_script_path_with_scripts_bpftrace_prefix() {
+        let (_dir, root) = temp_scripts_dir();
+        let whitelist = vec!["network/tcp_connect.bt".to_string()];
+        // 请求路径带 scripts/bpftrace/ 前缀时，应能 trim 后正确解析到 scripts_dir 下。
+        let result =
+            validate_script_path(&root, "scripts/bpftrace/network/tcp_connect.bt", &whitelist);
+        assert!(
+            result.is_ok(),
+            "带 scripts/bpftrace/ 前缀的相对路径应该被正确归一"
+        );
+        assert_eq!(
+            result.unwrap().file_name().unwrap().to_str().unwrap(),
+            "tcp_connect.bt"
+        );
+    }
+
+    #[test]
+    fn test_validate_script_path_dotdot_checks_every_candidate() {
+        let (_dir, root) = temp_scripts_dir();
+        std::fs::create_dir_all(root.join("scripts/bpftrace/network")).unwrap();
+        std::fs::write(root.join("scripts/bpftrace/network/tcp_connect.bt"), "raw").unwrap();
+        std::fs::write(root.join("scripts/bpftrace/network/secret.bt"), "secret").unwrap();
+        let whitelist = vec!["network/tcp_connect.bt".to_string()];
+
+        // 第一个候选存在但不在白名单，规范化后的第二个候选才是允许项。
+        let result = validate_script_path(
+            &root,
+            "scripts/bpftrace/../bpftrace/network/tcp_connect.bt",
+            &whitelist,
+        );
+        assert!(result.is_ok(), "所有有效候选都应逐一比较白名单");
+        assert_eq!(result.unwrap(), root.join("network/tcp_connect.bt"));
+
+        let secret = validate_script_path(
+            &root,
+            "scripts/bpftrace/../bpftrace/network/secret.bt",
+            &whitelist,
+        );
+        assert!(matches!(secret, Err(ScriptValidationError::NotInWhitelist)));
+    }
+
+    #[test]
+    fn test_validate_script_path_repo_root_scripts_dir() {
+        // 模拟仓库根目录作为 scripts_dir，其下包含 scripts/bpftrace 目录。
+        let dir = tempfile::tempdir().unwrap();
+        let repo_root = dir.path();
+        let scripts_dir = repo_root;
+        std::fs::create_dir_all(repo_root.join("scripts").join("bpftrace").join("network"))
+            .unwrap();
+        std::fs::write(
+            repo_root.join("scripts/bpftrace/network/tcp_connect.bt"),
+            "test",
+        )
+        .unwrap();
+
+        let whitelist = vec!["scripts/bpftrace/network/tcp_connect.bt".to_string()];
+        // 当 scripts_dir 是仓库根时，请求 scripts/bpftrace/... 可直接解析到对应文件。
+        let result = validate_script_path(
+            scripts_dir,
+            "scripts/bpftrace/network/tcp_connect.bt",
+            &whitelist,
+        );
+        assert!(
+            result.is_ok(),
+            "仓库根 scripts-dir 下应能解析 scripts/bpftrace/ 前缀请求"
+        );
+    }
+
+    #[test]
     fn test_validate_script_path_traversal() {
         let (_dir, root) = temp_scripts_dir();
         let whitelist = vec!["network/tcp_connect.bt".to_string()];
@@ -969,6 +1113,59 @@ mod tests {
             matches!(result, Err(ScriptValidationError::OutsideScriptsDir)),
             "指向 scripts_dir 外部的 symlink 应该被拒绝"
         );
+    }
+
+    #[test]
+    fn test_validate_scripts_dir_rejects_missing_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let result = validate_scripts_dir(&dir.path().join("missing"));
+        assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn test_read_to_end_limited_marks_truncation() {
+        let (bytes, truncated) = read_to_end_limited(&b"abcdef"[..], 3).await.unwrap();
+        assert_eq!(bytes, b"abc");
+        assert!(truncated);
+
+        let (bytes, truncated) = read_to_end_limited(&b"abc"[..], 3).await.unwrap();
+        assert_eq!(bytes, b"abc");
+        assert!(!truncated);
+    }
+
+    #[tokio::test]
+    async fn test_run_bpftrace_child_early_nonzero_with_output_is_error() {
+        let child = tokio::process::Command::new("sh")
+            .arg("-c")
+            .arg("echo '{\"type\":\"start\"}'; echo premature >&2; exit 1")
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+
+        let result = run_bpftrace_child(child, 5, 5).await;
+        let (status, message) = result.expect_err("提前 exit 1 不能被已有输出掩盖");
+        assert_eq!(status, "error");
+        assert!(message.contains("exit status: 1"), "{message}");
+        assert!(message.contains("stderr tail: premature"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn test_run_bpftrace_child_window_kill_with_output_is_success() {
+        let child = tokio::process::Command::new("sh")
+            .arg("-c")
+            .arg("echo '{\"type\":\"start\"}'; while :; do :; done")
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+
+        let (output, event_count, truncated) = run_bpftrace_child(child, 1, 1)
+            .await
+            .expect("窗口到期主动停止应保留已有输出");
+        assert!(output.contains("\"type\":\"start\""));
+        assert_eq!(event_count, 1);
+        assert!(!truncated);
     }
 
     #[tokio::test]
