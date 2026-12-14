@@ -67,11 +67,15 @@ PodFlow 是一个面向容器环境的智能故障诊断插件，基于 eBPF/bpf
 
 | 指标 | 值 |
 |------|-----|
-| 单元测试 | 255 passed, 0 failed, 1 ignored (需真实 SMTP) |
-| 集成测试 | 53 通过 / 0 失败 / 4 ignored(CI 默认 8 个集成测试文件,非 root 环境;另 collector-client feature 附加 collector_runtime_test 4/4、uid_validation 12 过+1 ignored、daemon bin 白名单测试 13/13) |
+| 单元测试 (默认) | 259 passed, 0 failed, 1 ignored (需真实 SMTP) |
+| 单元测试 (nri-official) | 274 passed |
+| 单元测试 (nri-grpc) | 265 passed |
+| 单元测试 (双 feature) | 280 passed |
+| 集成测试 | 53 通过 / 0 失败 / 4 ignored(CI 默认 8 个集成测试文件,非 root 环境;另 collector-client feature 附加 collector_runtime_test 4/4、uid_validation 12 过+1 ignored、daemon bin 白名单测试 13/13) + nri_official_test 1/1 |
 |            | - advanced_rules_integration_test: 5/5 |
 |            | - ai_async_pipeline_test: 6/6 |
 |            | - nri_integration_test: 4/4 |
+|            | - nri_official_test: 1/1 (离线 mock runtime，反向 mux) |
 |            | - api_integration_test: 6 通过 + 3 ignored (requires root/bpftrace)
 |            | - fault_injection_test: 3 通过 + 1 ignored (耗时套件)
 |            | - python_adapters_test: 8/8
@@ -82,10 +86,11 @@ PodFlow 是一个面向容器环境的智能故障诊断插件，基于 eBPF/bpf
 | clippy | 0 警告 (CI 门禁 -D warnings) |
 | cargo fmt | 全量格式化通过 (CI 门禁 --check) |
 | 工具链 | Rust 1.90.0 固定 (rust-toolchain.toml) |
-| 构建 | cargo check --locked 默认/api/nri-grpc/k8s-integration 四组合全通过 |
+| 构建 | cargo check --locked 默认/api/nri-official/nri-grpc/k8s-integration 多组合全通过 |
 
 > **测试环境**: 非 root、无 K8s/containerd 实测环境
 > **远程验证**: 已在 Kylin V11 SP1 aarch64 / 内核 6.6 / bpftrace 0.19.1 root 真实环境完成离线构建与 daemon 特权分离 e2e 验证 (5 类证据真实采集: network/block_io/syscall_latency/fs_stall/cgroup_contention)
+> **真实 containerd e2e**: Kylin V11 aarch64 / containerd 1.7.23 独立实例已完成官方 NRI 适配器端到端验证 (注册/Configure/Synchronize、crictl runp/create/start/stop/rm/stopp/rmp 全生命周期映射断言、Stop 后容器保留 PID 清空、断连重连对账)
 > **bpftrace 脚本兼容性**: 脚本内探针与内核版本相关，请参考各脚本注释中的内核版本要求
 > **CI 门禁策略**: clippy -D warnings (退出码非 0 则失败)、fmt --check (退出码非 0 则失败)
 
@@ -350,6 +355,37 @@ PodFlow 支持以下环境变量（`PODFLOW_*` 优先，`NUTS_*` 旧名兼容但
 > **说明**: 以上仅为代码中实际读取的环境变量。collector 模式 (`config.collector.mode` / `config.collector.daemon_socket` 等) 与告警规则 (`config.alert.rules` / `config.alert.rules_file`) 均为 YAML 配置项，不是环境变量。
 
 > **迁移提示**: 旧 `NUTS_*` 环境变量仍可使用，但会输出一次性 deprecation warning。详见 [MIGRATION.md](MIGRATION.md)。
+
+### NRI 集成
+
+PodFlow 支持两种 NRI 协议模式：
+
+| 模式 | 配置值 | 说明 |
+|------|--------|------|
+| **官方协议** (默认) | `protocol: official` | containerd NRI v0.6.1 官方 ttrpc 协议，需 `nri-official` feature |
+| **遗留协议** | `protocol: legacy` | 自定义 nri.plugin.v1 + tonic gRPC，兼容保留 |
+
+**配置示例**:
+
+```yaml
+nri:
+  enabled: true
+  protocol: official  # 默认 official，需 nri-official feature
+  runtime_socket_path: "/var/run/nri/nri.sock"  # containerd NRI socket
+```
+
+**Feature 要求**:
+- 默认构建**不含** `nri-official` feature
+- 启用官方协议: `cargo build --features nri-official`
+- 未编译 nri-official 但编译 nri-grpc 时自动回退 legacy 模式 + warn
+- official 模式下不使用 `socket_path`/`auto_register`（插件主动 dial runtime，不监听）
+
+**已知限制**:
+- 官方适配器需 nri-official feature（默认构建不含）
+- k8s DaemonSet 部署样例尚未更新 official 模式说明
+- labels/annotations 已透传至映射层但 API 响应暂未透出
+
+详细接入方式见 [docs/CONTAINERD_NRI_INTEGRATION.md](docs/CONTAINERD_NRI_INTEGRATION.md)。
 ```
 
 ## 📖 使用指南

@@ -23,8 +23,11 @@ tests/
 
 ### 1. 单元测试 (cargo test --lib)
 
-- **结果**: 255 passed, 0 failed, 1 ignored (需真实 SMTP)
-- **运行命令**: `cargo test --locked --lib`
+- **默认构建**: 259 passed, 0 failed, 1 ignored (需真实 SMTP)
+- **nri-official feature**: 274 passed
+- **nri-grpc feature**: 265 passed
+- **双 feature (nri-official + nri-grpc)**: 280 passed
+- **运行命令**: `cargo test --locked --lib` 或 `cargo test --locked --lib --features nri-official`
 - **无需特殊权限**
 
 ### 2. 集成测试 (CI 选中 8 个文件)
@@ -34,12 +37,13 @@ tests/
 | advanced_rules_integration_test | 5 | 0 | 0 | 高级规则 API 测试 |
 | ai_async_pipeline_test | 6 | 0 | 0 | AI 异步流水线测试 |
 | nri_integration_test | 4 | 0 | 0 | NRI 事件接收 |
+| nri_official_test | 1 | 0 | 0 | 官方 NRI 协议离线测试 (反向 mux,六阶段+容器级对账) |
 | api_integration_test | 6 | 0 | 3 | 需 root/bpftrace 环境 |
 | fault_injection_test | 3 | 0 | 1 | 耗时套件 |
 | python_adapters_test | 8 | 0 | 0 | Python 适配器 |
 | uid_validation_test | 11 | 0 | 0 | UID 权限验证 (非 root,collector-client 时+1) |
 | containerd_nri_integration_example | 10 | 0 | 0 | Containerd NRI 示例 |
-| **合计 (CI 默认)** | **53** | **0** | **4** | - |
+| **合计 (CI 默认)** | **53** | **0** | **4** | + nri_official_test 1/1 |
 
 #### Feature 附加测试
 
@@ -83,6 +87,9 @@ cargo test --locked --test ai_async_pipeline_test
 
 # NRI 集成测试
 cargo test --locked --test nri_integration_test
+
+# 官方 NRI 协议集成测试 (反向 mux mock,六阶段+容器级对账扩展)
+cargo test --locked --test nri_official_test
 
 # API 集成测试（部分需要 root）
 cargo test --locked --test api_integration_test
@@ -145,6 +152,9 @@ GitHub Actions CI (`.github/workflows/ci.yml`) 配置：
 - `cargo test --locked --features collector-client --test collector_runtime_test`
 - `cargo test --locked --features daemon --test test_daemon_observer_e2e` (shell 脚本)
 - `cargo test --locked --features daemon --test test_privilege_separation` (shell 脚本)
+- `cargo test --locked --features nri-official --lib` (官方 NRI 协议单元测试)
+- `cargo test --locked --features nri-official --test nri_official_test` (官方 NRI 协议集成测试)
+- `cargo test --locked --features nri-official,nri-grpc --lib` (双 feature 组合测试)
 
 ### 3. 需要额外环境
 
@@ -171,9 +181,14 @@ GitHub Actions CI (`.github/workflows/ci.yml`) 配置：
 
 | 测试类型 | 通过 | 失败 | Ignored | 环境要求 |
 |---------|------|------|---------|----------|
-| 单元测试 (lib) | 255 | 0 | 1 | (ignored 项需真实 SMTP) |
+| 单元测试 (默认) | 259 | 0 | 1 | (ignored 项需真实 SMTP) |
+| 单元测试 (nri-official) | 274 | 0 | 0 | nri-official feature |
+| 单元测试 (nri-grpc) | 265 | 0 | 0 | nri-grpc feature |
+| 单元测试 (双 feature) | 280 | 0 | 0 | nri-official + nri-grpc |
 
-### 远程真实环境验证 (Kylin V11 SP1 aarch64 / 内核 6.6 / bpftrace 0.19.1 root)
+### 远程真实环境验证
+
+#### Kylin V11 SP1 aarch64 / 内核 6.6 / bpftrace 0.19.1 root
 
 | 测试套件 | 通过 | 失败 | 说明 |
 |----------|------|------|------|
@@ -183,7 +198,17 @@ GitHub Actions CI (`.github/workflows/ci.yml`) 配置：
 | uid --ignored | 1 | 0 | 需 root + collector-client feature |
 | fault 全量 | 3 | 3 | 移除 SocketDisconnect 桩，3 真实场景 |
 
-> **远程验证内容**: vendor 依赖离线构建成功 + Rust 1.90.0 aarch64 + protoc 21.12 离线构建成功 + 严格白名单 daemon 模式 5 类证据真实采集成功 (含根 cgroup 与 /user.slice 真实指标) + UID 拒绝/白名单拒绝/symlink 逃逸拒绝生效 + nri.enabled=false 确认不写 /var/lib/podflow + NRI webhook 路径正常 + 9 个 bpftrace 脚本真实内核 smoke 全 PASS
+#### Kylin V11 aarch64 / containerd 1.7.23 真实环境 (官方 NRI 适配器)
+
+| 测试套件 | 通过 | 失败 | 说明 |
+|----------|------|------|------|
+| 官方 NRI 协议接入 | 1 | 0 | 注册/Configure/Synchronize 流程 |
+| crictl 生命周期映射 | 1 | 0 | runp/create/start/stop/rm/stopp/rmp 全映射断言 (cgroups_path/pid/labels) |
+| Stop 语义验证 | 1 | 0 | Stop 后容器保留 PID 清空 |
+| 断连重连对账 | 1 | 0 | 指数退避重连 + Synchronize 全量对账 |
+| 系统 containerd 零接触 | 1 | 0 | 测后全部清理 |
+
+> **远程验证内容**: vendor 依赖离线构建成功 + Rust 1.90.0 aarch64 + protoc 21.12 离线构建成功 + 严格白名单 daemon 模式 5 类证据真实采集成功 (含根 cgroup 与 /user.slice 真实指标) + UID 拒绝/白名单拒绝/symlink 逃逸拒绝生效 + nri.enabled=false 确认不写 /var/lib/podflow + NRI webhook 路径正常 + 9 个 bpftrace 脚本真实内核 smoke 全 PASS + **官方 NRI 适配器端到端全通过**
 
 > **测试数据来源**: 非 root、无 K8s/containerd 环境实测 (本地); Kylin V11 SP1 aarch64 root 真实环境 (远程)
 > **CI 门禁**: clippy -D warnings (退出码非 0 则失败)、fmt --check (退出码非 0 则失败)

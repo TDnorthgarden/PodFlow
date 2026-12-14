@@ -17,6 +17,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **官方 NRI 协议适配器**: 新增 containerd NRI v0.6.1 官方协议适配器 (feature: `nri-official`)
+  - 插件主动 dial runtime nri.sock → RegisterPlugin → Configure(events=0 全订阅) → Synchronize
+  - CreateContainer/UpdateContainer/StopContainer/StateChange 全生命周期映射
+  - **Stop 保留容器但清 PID，删除只在 StateChange(REMOVE_CONTAINER/REMOVE_POD_SANDBOX)**
+  - 单 Unix 连接双向逻辑流: 自研 NRI mux 使用 8 字节大端 ConnID 帧
+  - 断连指数退避重连 (100ms×2 至 1.6s 后 30s) + Synchronize 全量对账 (Pod 级 prune + 容器级 RemoveContainer)
+  - 只读观察者模式，不调整容器
+- **NRI 协议配置**: 新增 `config.nri.protocol` 配置项 (`official` | `legacy`)
+  - 默认 `official` (需 nri-official feature)
+  - 未编译 nri-official 但编译 nri-grpc 时回退 legacy + warn
+  - `official` 模式下不使用 socket_path/auto_register (插件不监听)
+- **健康检查增强**: `/health` 新增 `components.nri_ready` 字段 (official 模式: configured && synchronized)
+- **NriContainerInfo 增强**: 新增 labels/annotations 透传字段与 clear_pids 标志 (pid==0 非保证字段不误清 PID)
+- **映射表修复**: 容器更新清理旧 cgroup/失效 PID 反查、共享 cgroup 保守不误删
+- **RPM 构建增强**: `%build features` 新增 `nri-official` feature
+- **CI 测试步骤**: 新增 nri-official 与 nri-official,nri-grpc 组合的 check/clippy/lib 测试步骤
+- **集成测试**: 新增 `nri_official_test` 离线 mock runtime 集成测试 (反向 mux，六阶段+容器级对账扩展)
 - **CI/CD**: 新增 GitHub Actions CI workflow (`.github/workflows/ci.yml`)
   - 自动运行单元测试 + 8 个集成测试
   - clippy 阻塞门禁 (退出码非 0 则失败，`-D warnings`)
@@ -148,6 +165,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 #### 第二轮修复 (待提交)
 
 - **cgroup_id 校验修正**: 允许 `/kubepods` 前导斜杠、拒绝 `..` 路径
+- **stale PID 反查修复**: 容器更新时清理失效 PID 反查，避免 stale 映射
+- **容器级对账增强**: Synchronize 时执行容器级 RemoveContainer 对账
+- **pid==0 语义修正**: 明确 pid==0 为非保证字段，清 PID 时使用 clear_pids 标志保护
+- **cgroup 变更清理**: 容器更新时清理旧 cgroup 映射
+- **快照可靠投递**: 修复 NRI 事件快照投递可靠性
 - **bpftrace 生命周期管理**:
   - 统一脚本路径解析 (CWD → `/usr/share/podflow/bpftrace/`)
   - SIGINT 优雅停止
@@ -222,6 +244,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - **采集语义**: cgroup_contention 从 POC 数据改为真实采集，语义更精确
+- **NRI 协议默认**: `config.nri.protocol` 默认值从 legacy 改为 `official` (需 nri-official feature)
+- **回退策略**: 当未编译 nri-official 但编译 nri-grpc 时，自动回退 legacy 模式并输出警告
+- **RPM features 更新**: `%build features` 包含 `nri-official`
 - **测试策略**: 
   - 删除过期测试结果
   - 更新为当前实测数据 (非 root 环境)
@@ -243,7 +268,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 8. **concurrent_stress 吞吐阈值测试在低性能环境失败**: 环境限制，不在 CI (高并发压力测试需高性能机器)
 9. **oom_events.bt 依赖厂商内核符号**: 需内核开启 `sched_schedstats=1` 和厂商特定符号
 10. **bpftrace 脚本探针与内核版本相关**: 脚本内已注释注明各探针依赖的内核版本
-11. **真实 containerd NRI gRPC e2e 未跑**: containerd 未启用 NRI，webhook 路径已验证
+11. **官方适配器需 nri-official feature**: 默认构建不含此 feature，需显式编译 (`cargo build --features nri-official`)
+12. **k8s DaemonSet 部署样例未更新**: deploy/ 目录的 DaemonSet 配置尚未更新为 official 模式说明
+13. **labels/annotations API 透传**: 已透传至映射层，但 NRI API 响应暂未透出这些字段
 
 ## [0.1.0] - 2024-01-XX (Initial Release)
 

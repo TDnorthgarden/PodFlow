@@ -516,9 +516,64 @@ collector:
    output_dir: "/tmp/podflow"  # 开发环境使用
    ```
 
+---]
+
+## 十六、NRI 协议配置变更
+
+### 16.1 协议默认值变更
+
+- **旧行为**: 无 `protocol` 配置项，默认使用遗留协议 (nri-grpc)
+- **新行为**: `config.nri.protocol` 默认值为 `official`，需 `nri-official` feature
+
+### 16.2 配置迁移
+
+**旧配置 (无需变更，仍兼容)**:
+```yaml
+nri:
+  enabled: true
+  socket_path: "/var/run/nri/podflow.sock"
+  auto_register: true
+```
+
+**新配置 (官方协议，默认)**:
+```yaml
+nri:
+  enabled: true
+  protocol: official  # 默认为 official
+  runtime_socket_path: "/var/run/nri/nri.sock"
+  plugin_name: "podflow"
+  plugin_idx: "00"
+```
+
+**显式使用遗留协议**:
+```yaml
+nri:
+  enabled: true
+  protocol: legacy  # 显式指定遗留协议
+  socket_path: "/var/run/nri/podflow.sock"
+  auto_register: true
+```
+
+### 16.3 official 模式特性
+
+- **插件主动 dial**: official 模式下插件不监听 socket，而是主动连接 runtime 的 nri.sock
+- **不使用 socket_path/auto_register**: 这些配置仅 legacy 模式生效
+- **需编译 feature**: 默认构建不含 `nri-official` feature
+
+### 16.4 回退策略
+
+如果未编译 `nri-official` feature 但编译了 `nri-grpc` feature：
+- 自动回退到 legacy 模式
+- 输出警告日志: "NRI protocol 'official' requires nri-official feature, falling back to 'legacy'"
+
+### 16.5 RPM/自行构建注意
+
+- **RPM 构建**: `%build features` 已新增 `nri-official` feature
+- **自行构建**: 如需官方协议支持，需显式编译: `cargo build --features nri-official`
+
 ---
 
-## 十六、RPM 升级注意
+## 十七、RPM 升级注意
 
 ### 16.1 collector 子包依赖
 
@@ -552,6 +607,8 @@ sudo dnf upgrade podflow
 - [ ] 测试告警渠道: 验证 webhook/dingtalk/wechat/email 正常接收
 - [ ] 确认高级规则: correlation/statistical/trend API 已开放 (HTTP 201)，支持增量同步
 - [ ] 如使用 AI: 了解 should_push_alerts 语义变化（仅 Ok 推送）
+- [ ] NRI 协议配置: 官方协议 (official) 需 `nri-official` feature，未启用则自动回退 legacy
+- [ ] 如需官方协议支持: 编译时添加 `--features nri-official`
 - [ ] RPM 升级: 确保同时升级 podflow 和 podflow-collector
 
 ---
