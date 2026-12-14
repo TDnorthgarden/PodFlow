@@ -23,13 +23,14 @@ use podflow::collector::runtime::{
 use podflow::diagnosis::case_library::CaseLibrary;
 use podflow::diagnosis::rule_manager::RuleManager;
 
-// Containerd NRI 官方协议支持 (仅在启用 nri-grpc feature 时可用)
 use podflow::ai::async_bridge::{start_ai_system, AiResultStore, AiWorker, AiWorkerConfig};
 use podflow::ai::{AiAdapter, EvidenceCheckConfig};
 #[cfg(feature = "nri-grpc")]
 use podflow::collector::nri_containerd::ContainerdNriConfig;
-#[cfg(feature = "nri-grpc")]
+#[cfg(any(feature = "nri-grpc", feature = "nri-official"))]
 use podflow::collector::nri_mapping_v2::NriEvent;
+#[cfg(feature = "nri-official")]
+use podflow::collector::nri_official::{OfficialNriAdapter, OfficialNriConfig};
 use podflow::config::Config;
 use podflow::diagnosis::alert_engine::AlertRuleEngine;
 use podflow::publisher::alert_adapter::{create_adapter, AlertRouter, RetryingAlertPusher};
@@ -145,57 +146,123 @@ async fn run_server() {
         (None, Arc::new(NriMappingTableV2::new()))
     };
 
-    // 启动 Containerd NRI Plugin 服务 (官方协议)，仅在 NRI 启用时生效
-    #[cfg(feature = "nri-grpc")]
+    #[cfg(not(any(feature = "nri-grpc", feature = "nri-official")))]
+    if nri_enabled {
+        tracing::warn!(
+            "NRI is enabled, but neither nri-official nor nri-grpc is compiled; NRI plugin not started"
+        );
+    }
+
+    // 按配置启动 official 或 legacy NRI 插件；两种协议共享同一事件流水线。
+    #[cfg(feature = "nri-official")]
+    let mut official_nri_adapter = None;
+    #[cfg(any(feature = "nri-grpc", feature = "nri-official"))]
     if nri_enabled {
         let (nri_event_tx, mut nri_event_rx) = mpsc::channel::<NriEvent>(5000);
-
-        // 从环境变量加载 NRI 配置（带验证）
         let nri_cfg = config_read.nri.clone();
-        let containerd_nri_config = ContainerdNriConfig::from_nri_config(&nri_cfg);
-        let containerd_socket_path = containerd_nri_config.socket_path.clone();
+        let requested_protocol = nri_cfg.protocol.as_str();
 
-        // 记录最终配置
-        tracing::info!(
-            "[ContainerdNri] Config: socket={}, plugin={}.{}, auto_register={}",
-            containerd_nri_config.socket_path,
-            containerd_nri_config.plugin_name,
-            containerd_nri_config.plugin_idx,
-            containerd_nri_config.auto_register
-        );
+        // 仅编译 legacy 时保留既有部署的可运行性，并明确记录协议回退。
+        #[cfg(all(feature = "nri-grpc", not(feature = "nri-official")))]
+        let selected_protocol = if requested_protocol == "official" {
+            tracing::warn!(
+                "NRI protocol 'official' requested, but the nri-official feature is not compiled; falling back to legacy"
+            );
+            "legacy"
+        } else {
+            requested_protocol
+        };
+        #[cfg(any(feature = "nri-official", not(feature = "nri-grpc")))]
+        let selected_protocol = requested_protocol;
 
-        // 使用共享的映射表实例
-        let nri_v3_table = Arc::clone(&nri_table);
-        let containerd_nri = podflow::collector::nri_containerd::ContainerdNriPlugin::new(
-            containerd_nri_config,
-            nri_v3_table,
-            nri_event_tx,
-        );
-
-        // 在后台任务中启动 NRI 服务
-        tokio::spawn(async move {
-            if let Err(e) = containerd_nri.start().await {
-                tracing::error!("[ContainerdNri] Service error: {}", e);
+        match selected_protocol {
+            "official" => {
+                #[cfg(feature = "nri-official")]
+                {
+                    let official_config = OfficialNriConfig {
+                        runtime_socket_path: nri_cfg.runtime_socket_path.clone(),
+                        plugin_name: nri_cfg.plugin_name.clone(),
+                        plugin_idx: nri_cfg.plugin_idx.clone(),
+                    };
+                    let runtime_socket_path = official_config.runtime_socket_path.clone();
+                    tracing::info!(
+                        "[NriOfficial] Config: protocol=official, runtime_socket={}, plugin={}.{}; socket_path and auto_register are ignored (registration is mandatory)",
+                        official_config.runtime_socket_path,
+                        official_config.plugin_name,
+                        official_config.plugin_idx
+                    );
+                    let adapter = OfficialNriAdapter::new(
+                        official_config,
+                        nri_event_tx.clone(),
+                        Arc::clone(&nri_table),
+                        nri_v3_opt.clone(),
+                    );
+                    official_nri_adapter = Some(adapter.clone());
+                    tokio::spawn(async move {
+                        adapter.start().await;
+                    });
+                    tracing::info!(
+                        "Official NRI adapter started (protocol=official, runtime socket={})",
+                        runtime_socket_path
+                    );
+                }
+                #[cfg(not(feature = "nri-official"))]
+                tracing::warn!(
+                    "NRI protocol 'official' requested, but nri-official is not compiled; NRI plugin not started"
+                );
             }
-        });
+            "legacy" => {
+                #[cfg(feature = "nri-grpc")]
+                {
+                    let containerd_nri_config = ContainerdNriConfig::from_nri_config(&nri_cfg);
+                    let containerd_socket_path = containerd_nri_config.socket_path.clone();
+                    tracing::info!(
+                        "[ContainerdNri] Config: protocol=legacy, socket={}, runtime_socket={}, plugin={}.{}, auto_register={}",
+                        containerd_nri_config.socket_path,
+                        containerd_nri_config.runtime_socket_path,
+                        containerd_nri_config.plugin_name,
+                        containerd_nri_config.plugin_idx,
+                        containerd_nri_config.auto_register
+                    );
 
-        // 处理从 containerd 接收的事件，通过 V3 批量处理器提交
+                    let containerd_nri =
+                        podflow::collector::nri_containerd::ContainerdNriPlugin::new(
+                            containerd_nri_config,
+                            Arc::clone(&nri_table),
+                            nri_event_tx,
+                        );
+                    tokio::spawn(async move {
+                        if let Err(e) = containerd_nri.start().await {
+                            tracing::error!("[ContainerdNri] Service error: {}", e);
+                        }
+                    });
+                    tracing::info!(
+                        "Containerd NRI Plugin service started (protocol=legacy, socket={})",
+                        containerd_socket_path
+                    );
+                }
+                #[cfg(not(feature = "nri-grpc"))]
+                tracing::warn!(
+                    "NRI protocol 'legacy' requested, but nri-grpc is not compiled; NRI plugin not started"
+                );
+            }
+            other => {
+                tracing::warn!(
+                    "Unsupported NRI protocol '{}'; expected 'official' or 'legacy', NRI plugin not started",
+                    other
+                );
+            }
+        }
+
+        // 唯一的共享消费者：协议适配器只产生事件，V3 批量处理器统一更新映射表。
         let nri_v3_for_events = Arc::clone(nri_v3_opt.as_ref().unwrap());
         tokio::spawn(async move {
             while let Some(event) = nri_event_rx.recv().await {
                 if let Err(e) = nri_v3_for_events.submit_event(event).await {
-                    tracing::warn!(
-                        "[ContainerdNri] Failed to submit event to V3 batch processor: {}",
-                        e
-                    );
+                    tracing::warn!("[NRI] Failed to submit event to V3 batch processor: {}", e);
                 }
             }
         });
-
-        tracing::info!(
-            "Containerd NRI Plugin service started (socket: {})",
-            containerd_socket_path
-        );
     }
 
     // 初始化共享 RuleManager（条件触发器与规则 API 共用）
@@ -495,10 +562,10 @@ async fn run_server() {
         tracing::info!("AI async enhancement system started with incremental publisher notifications (enabled=true)");
 
         // 创建应用状态
-        let app_state = Arc::new(AppState::new(
-            Arc::clone(&nri_table),
-            collector_mode_str.clone(),
-        ));
+        let app_state = AppState::new(Arc::clone(&nri_table), collector_mode_str.clone());
+        #[cfg(feature = "nri-official")]
+        let app_state = app_state.with_official_nri(official_nri_adapter.clone());
+        let app_state = Arc::new(app_state);
 
         // 创建 AI 适配器（带证据充分性检查配置）
         let evidence_check_config = EvidenceCheckConfig::default();
@@ -547,10 +614,10 @@ async fn run_server() {
         let store = Arc::new(AiResultStore::new());
 
         // 创建应用状态
-        let app_state = Arc::new(AppState::new(
-            Arc::clone(&nri_table),
-            collector_mode_str.clone(),
-        ));
+        let app_state = AppState::new(Arc::clone(&nri_table), collector_mode_str.clone());
+        #[cfg(feature = "nri-official")]
+        let app_state = app_state.with_official_nri(official_nri_adapter.clone());
+        let app_state = Arc::new(app_state);
 
         // 构建基础路由（含诊断查询，但 AI 未启用时返回空）
         let trigger_state = TriggerState {

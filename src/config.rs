@@ -16,7 +16,10 @@ pub struct NriConfig {
     /// 是否启用 containerd NRI 插件
     #[serde(default = "default_nri_enabled")]
     pub enabled: bool,
-    /// 插件监听的 Unix Socket 路径
+    /// NRI 接入协议：official（官方 ttrpc）或 legacy（原 gRPC）
+    #[serde(default = "default_nri_protocol")]
+    pub protocol: String,
+    /// 插件监听的 Unix Socket 路径（仅 legacy 使用）
     #[serde(default = "default_nri_socket_path")]
     pub socket_path: String,
     /// 插件名称
@@ -163,6 +166,9 @@ pub struct NriV3CapacityConfig {
 fn default_nri_enabled() -> bool {
     true
 }
+fn default_nri_protocol() -> String {
+    "official".to_string()
+}
 fn default_nri_socket_path() -> String {
     "/var/run/nri/podflow.sock".to_string()
 }
@@ -292,6 +298,7 @@ impl Default for NriConfig {
     fn default() -> Self {
         Self {
             enabled: default_nri_enabled(),
+            protocol: default_nri_protocol(),
             socket_path: default_nri_socket_path(),
             plugin_name: default_nri_plugin_name(),
             plugin_idx: default_nri_plugin_idx(),
@@ -930,6 +937,7 @@ mod tests {
         assert_eq!(config.server.port, 8080);
         assert!(!config.ai.enabled);
         assert!(!config.alert.enabled);
+        assert_eq!(config.nri.protocol, "official");
     }
 
     #[test]

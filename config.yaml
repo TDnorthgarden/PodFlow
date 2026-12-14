@@ -119,7 +119,9 @@ condition_triggers: []
 nri:
   # 是否启用 containerd NRI 插件
   enabled: true
-  # 插件监听的 Unix Socket 路径
+  # 接入协议：official（官方 ttrpc，默认）或 legacy（原 gRPC）
+  protocol: "official"
+  # 插件监听的 Unix Socket 路径（仅 legacy 使用；official 不监听该 socket）
   socket_path: "/var/run/nri/podflow.sock"
   # 插件名称
   plugin_name: "podflow"
@@ -127,7 +129,7 @@ nri:
   plugin_idx: "00"
   # NRI 协议版本
   nri_version: "1.0.0"
-  # 是否向 containerd 自动注册
+  # 是否向 containerd 自动注册（仅 legacy 使用；official 始终注册）
   auto_register: true
   # containerd NRI Runtime Socket 路径
   runtime_socket_path: "/var/run/nri/nri.sock"

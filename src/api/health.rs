@@ -8,6 +8,8 @@ use std::sync::Arc;
 use std::time::SystemTime;
 
 use crate::collector::nri_mapping_v2::NriMappingTableV2;
+#[cfg(feature = "nri-official")]
+use crate::collector::nri_official::OfficialNriAdapter;
 
 /// 应用状态（共享）
 #[derive(Clone)]
@@ -20,6 +22,9 @@ pub struct AppState {
     pub version: String,
     /// 采集器模式字符串
     pub collector_mode: String,
+    /// Official NRI session state; absent for legacy or disabled NRI.
+    #[cfg(feature = "nri-official")]
+    pub official_nri: Option<OfficialNriAdapter>,
 }
 
 impl AppState {
@@ -29,7 +34,15 @@ impl AppState {
             nri_table,
             version: env!("CARGO_PKG_VERSION").to_string(),
             collector_mode,
+            #[cfg(feature = "nri-official")]
+            official_nri: None,
         }
+    }
+
+    #[cfg(feature = "nri-official")]
+    pub fn with_official_nri(mut self, adapter: Option<OfficialNriAdapter>) -> Self {
+        self.official_nri = adapter;
+        self
     }
 }
 
@@ -57,6 +70,9 @@ pub struct ComponentStatus {
     pub oom_listener: String,
     /// 采集器模式
     pub collector_mode: String,
+    /// Official NRI is configured and has completed an authoritative snapshot.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub nri_ready: Option<bool>,
 }
 
 /// 就绪检查响应
@@ -116,6 +132,13 @@ async fn health_handler(State(state): State<Arc<AppState>>) -> Json<HealthRespon
     };
 
     let collector_mode = state.collector_mode.clone();
+    #[cfg(feature = "nri-official")]
+    let nri_ready = state
+        .official_nri
+        .as_ref()
+        .map(|adapter| adapter.is_configured() && adapter.is_synchronized());
+    #[cfg(not(feature = "nri-official"))]
+    let nri_ready = None;
 
     Json(HealthResponse {
         status: "healthy".to_string(),
@@ -126,6 +149,7 @@ async fn health_handler(State(state): State<Arc<AppState>>) -> Json<HealthRespon
             nri_mapping: nri_mapping_status,
             oom_listener: "enabled".to_string(),
             collector_mode,
+            nri_ready,
         },
     })
 }
@@ -197,6 +221,63 @@ mod tests {
             .unwrap();
 
         assert_eq!(response.status(), 200);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert!(body["components"].get("nri_ready").is_none());
+    }
+
+    #[cfg(feature = "nri-official")]
+    #[tokio::test]
+    async fn test_official_nri_ready_requires_configure_and_synchronize() {
+        use crate::collector::nri_official::api::{ConfigureRequest, Plugin, SynchronizeRequest};
+        use crate::collector::nri_official::OfficialNriConfig;
+        use tokio::sync::mpsc;
+        use ttrpc::r#async::TtrpcContext;
+
+        let table = Arc::new(NriMappingTableV2::new());
+        let (event_tx, _event_rx) = mpsc::channel(1);
+        let adapter = OfficialNriAdapter::new(
+            OfficialNriConfig {
+                runtime_socket_path: "/tmp/unused-health-nri.sock".to_string(),
+                plugin_name: "podflow-health-test".to_string(),
+                plugin_idx: "00".to_string(),
+            },
+            event_tx,
+            Arc::clone(&table),
+            None,
+        );
+        let state = Arc::new(
+            AppState::new(table, "in_process".to_string()).with_official_nri(Some(adapter.clone())),
+        );
+
+        assert_eq!(
+            health_handler(State(Arc::clone(&state)))
+                .await
+                .components
+                .nri_ready,
+            Some(false)
+        );
+        adapter
+            .configure(&TtrpcContext::default(), ConfigureRequest::default())
+            .await
+            .unwrap();
+        assert_eq!(
+            health_handler(State(Arc::clone(&state)))
+                .await
+                .components
+                .nri_ready,
+            Some(false)
+        );
+        adapter
+            .synchronize(&TtrpcContext::default(), SynchronizeRequest::default())
+            .await
+            .unwrap();
+        assert_eq!(
+            health_handler(State(state)).await.components.nri_ready,
+            Some(true)
+        );
     }
 
     #[tokio::test]
