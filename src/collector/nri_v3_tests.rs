@@ -37,6 +37,7 @@ mod tests {
                 container_id: container_id.to_string(),
                 cgroup_ids: vec![format!("/kubepods/{}", container_id)],
                 pids: vec![1001],
+                ..Default::default()
             }],
         })
     }
@@ -292,11 +293,13 @@ mod tests {
                     container_id: "ctr-1".to_string(),
                     cgroup_ids: vec!["/kubepods/ctr-1".to_string()],
                     pids: vec![1001],
+                    ..Default::default()
                 },
                 NriContainerInfo {
                     container_id: "ctr-2".to_string(),
                     cgroup_ids: vec!["/kubepods/ctr-2".to_string()],
                     pids: vec![1002],
+                    ..Default::default()
                 },
             ],
         });
@@ -329,6 +332,7 @@ mod tests {
                 container_id: "attr-ctr".to_string(),
                 cgroup_ids: vec!["/kubepods/attribution-cgroup".to_string()],
                 pids: vec![12345],
+                ..Default::default()
             }],
         });
         table.update_from_nri(event).unwrap();

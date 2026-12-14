@@ -5,6 +5,8 @@ pub mod nri_batch;
 #[cfg(feature = "nri-grpc")]
 pub mod nri_grpc;
 pub mod nri_mapping_v2;
+#[cfg(feature = "nri-official")]
+pub mod nri_official;
 pub mod nri_persist;
 pub mod nri_socket;
 pub mod nri_v3;

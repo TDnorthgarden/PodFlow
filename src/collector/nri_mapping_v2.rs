@@ -7,6 +7,7 @@
 
 use dashmap::DashMap;
 use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicI64, Ordering};
 
 /// Pod 信息
@@ -120,11 +121,19 @@ pub struct NriPodEvent {
 }
 
 /// NRI 容器信息
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct NriContainerInfo {
     pub container_id: String,
     pub cgroup_ids: Vec<String>,
     pub pids: Vec<u32>,
+    /// OCI metadata is retained for event consumers; attribution still uses
+    /// container/cgroup/PID identifiers only.
+    pub labels: HashMap<String, String>,
+    pub annotations: HashMap<String, String>,
+    /// Explicitly withdraw PID mappings (official NRI StopContainer only).
+    /// An absent PID in ordinary updates is not proof that a container stopped.
+    #[serde(skip)]
+    pub clear_pids: bool,
 }
 
 /// 归属错误类型
@@ -289,6 +298,70 @@ impl NriMappingTableV2 {
 
         // 更新 container_map 和 cgroup_map（并发安全）
         for container in &event.containers {
+            let previous_cgroups = self
+                .container_map
+                .get(&container.container_id)
+                .map(|previous| previous.cgroup_ids.clone())
+                .unwrap_or_default();
+            let preserve_pids = container.pids.is_empty() && !container.clear_pids;
+            let replace_pids = container.clear_pids || !container.pids.is_empty();
+            let mut retained_pids = Vec::new();
+
+            if preserve_pids && !previous_cgroups.is_empty() {
+                tracing::debug!(
+                    "[NriMapping] Container {} update omitted PIDs; retaining existing PID mappings",
+                    container.container_id
+                );
+            }
+
+            for cgroup_id in previous_cgroups {
+                // A shared cgroup may since have been claimed by another
+                // container. In that case its PID ownership is ambiguous, so
+                // conservatively leave both the cgroup and its PIDs alone.
+                let previous_cgroup = self
+                    .cgroup_map
+                    .get(&cgroup_id)
+                    .filter(|cgroup| {
+                        cgroup.container_id.as_deref() == Some(container.container_id.as_str())
+                    })
+                    .map(|cgroup| cgroup.clone());
+
+                if let Some(previous_cgroup) = previous_cgroup {
+                    for pid in &previous_cgroup.pids {
+                        if preserve_pids && !retained_pids.contains(pid) {
+                            retained_pids.push(*pid);
+                        }
+                        if replace_pids && !container.pids.contains(pid) {
+                            self.pid_map.remove_if(pid, |_, mapping| {
+                                mapping.cgroup_id.as_str() == cgroup_id.as_str()
+                            });
+                        }
+                    }
+                }
+
+                // Remove secondary indexes for cgroups withdrawn from this
+                // container, but never remove a cgroup now owned by another.
+                if !container.cgroup_ids.contains(&cgroup_id) {
+                    if let Some((_, removed)) =
+                        self.cgroup_map.remove_if(&cgroup_id, |_, cgroup| {
+                            cgroup.container_id.as_deref() == Some(container.container_id.as_str())
+                        })
+                    {
+                        for pid in removed.pids {
+                            self.pid_map.remove_if(&pid, |_, mapping| {
+                                mapping.cgroup_id.as_str() == cgroup_id.as_str()
+                            });
+                        }
+                    }
+                }
+            }
+
+            let effective_pids = if preserve_pids {
+                retained_pids
+            } else {
+                container.pids.clone()
+            };
+
             // 更新 container_map
             self.container_map.insert(
                 container.container_id.clone(),
@@ -307,12 +380,12 @@ impl NriMappingTableV2 {
                         cgroup_id: cgroup_id.clone(),
                         pod_uid: Some(event.pod_uid.clone()),
                         container_id: Some(container.container_id.clone()),
-                        pids: container.pids.clone(),
+                        pids: effective_pids.clone(),
                     },
                 );
 
                 // 更新 pid_map
-                for pid in &container.pids {
+                for pid in &effective_pids {
                     self.pid_map.insert(
                         *pid,
                         PidMapping {
@@ -388,6 +461,37 @@ impl NriMappingTableV2 {
         self.last_update_ms.store(now, Ordering::Release);
 
         Ok(())
+    }
+
+    /// Return the Pod UIDs currently present in the mapping table.
+    pub fn existing_pod_uids(&self) -> HashSet<String> {
+        self.pod_map
+            .iter()
+            .map(|entry| entry.key().clone())
+            .collect()
+    }
+
+    /// Remove Pods absent from an authoritative runtime snapshot.
+    ///
+    /// Deletion goes through `handle_delete` so container, cgroup and PID
+    /// secondary indexes are cleaned together with the Pod entry.
+    pub fn prune_missing_pods(&self, known_pod_uids: &HashSet<String>) -> usize {
+        let stale: Vec<String> = self
+            .existing_pod_uids()
+            .into_iter()
+            .filter(|pod_uid| !known_pod_uids.contains(pod_uid))
+            .collect();
+        let pruned = stale.len();
+        for pod_uid in stale {
+            if let Err(error) = self.handle_delete(&pod_uid) {
+                tracing::warn!(
+                    "[NriMapping] Failed to prune Pod {} after NRI synchronize: {}",
+                    pod_uid,
+                    error
+                );
+            }
+        }
+        pruned
     }
 
     /// 查询归属信息（高性能无锁读）
@@ -654,3 +758,140 @@ pub struct NriMappingStats {
 }
 
 // Note: Arc::new(table) can be used directly, standard library provides From<T> for Arc<T>
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn container_event(
+        container_id: &str,
+        cgroup_ids: &[&str],
+        pids: Vec<u32>,
+        clear_pids: bool,
+    ) -> NriEvent {
+        NriEvent::AddOrUpdate(NriPodEvent {
+            pod_uid: "pod-uid".to_string(),
+            pod_name: "pod".to_string(),
+            namespace: "default".to_string(),
+            containers: vec![NriContainerInfo {
+                container_id: container_id.to_string(),
+                cgroup_ids: cgroup_ids.iter().map(|id| (*id).to_string()).collect(),
+                pids,
+                clear_pids,
+                ..Default::default()
+            }],
+        })
+    }
+
+    #[test]
+    fn update_without_pid_retains_existing_pid_attribution() {
+        let table = NriMappingTableV2::new();
+        table
+            .update_from_nri(container_event(
+                "container-1",
+                &["/cg-1"],
+                vec![4242],
+                false,
+            ))
+            .unwrap();
+
+        table
+            .update_from_nri(container_event("container-1", &["/cg-1"], vec![], false))
+            .unwrap();
+
+        let (_, cgroups) = table.get_container_details("container-1").unwrap();
+        assert_eq!(cgroups[0].pids, [4242]);
+        let attribution = table
+            .resolve_attribution(None, None, Some(4242))
+            .expect("an omitted PID must not withdraw the old mapping");
+        assert_eq!(attribution.container_id.as_deref(), Some("container-1"));
+        assert_eq!(table.pid_count(), 1);
+    }
+
+    #[test]
+    fn explicit_stop_clears_pid_but_retains_container_and_cgroup() {
+        let table = NriMappingTableV2::new();
+        table
+            .update_from_nri(container_event(
+                "container-1",
+                &["/cg-1"],
+                vec![4242],
+                false,
+            ))
+            .unwrap();
+
+        table
+            .update_from_nri(container_event("container-1", &["/cg-1"], vec![], true))
+            .unwrap();
+
+        let (_, cgroups) = table.get_container_details("container-1").unwrap();
+        assert!(cgroups[0].pids.is_empty());
+        assert!(table.resolve_attribution(None, Some("/cg-1"), None).is_ok());
+        assert!(table.resolve_attribution(None, None, Some(4242)).is_err());
+        assert_eq!(table.pid_count(), 0);
+    }
+
+    #[test]
+    fn cgroup_change_removes_withdrawn_cgroup_and_stale_pid_indexes() {
+        let table = NriMappingTableV2::new();
+        table
+            .update_from_nri(container_event(
+                "container-1",
+                &["/old-cg"],
+                vec![1001],
+                false,
+            ))
+            .unwrap();
+
+        table
+            .update_from_nri(container_event(
+                "container-1",
+                &["/new-cg"],
+                vec![1002],
+                false,
+            ))
+            .unwrap();
+
+        assert_eq!(table.cgroup_count(), 1);
+        assert!(table
+            .resolve_attribution(None, Some("/old-cg"), None)
+            .is_err());
+        assert!(table.resolve_attribution(None, None, Some(1001)).is_err());
+        let attribution = table.resolve_attribution(None, None, Some(1002)).unwrap();
+        assert_eq!(attribution.cgroup_id, "/new-cg");
+        assert_eq!(attribution.container_id.as_deref(), Some("container-1"));
+    }
+
+    #[test]
+    fn stopping_one_container_conservatively_keeps_shared_cgroup_pids() {
+        let table = NriMappingTableV2::new();
+        table
+            .update_from_nri(container_event(
+                "container-1",
+                &["/shared"],
+                vec![1001],
+                false,
+            ))
+            .unwrap();
+        table
+            .update_from_nri(container_event(
+                "container-2",
+                &["/shared"],
+                vec![1002],
+                false,
+            ))
+            .unwrap();
+
+        table
+            .update_from_nri(container_event("container-1", &["/shared"], vec![], true))
+            .unwrap();
+
+        // The single-owner cgroup index cannot prove which shared-cgroup PID
+        // belongs to C1 once C2 claimed it. Keep both PID entries rather than
+        // risking deletion of C2's live PID; REMOVE_CONTAINER remains the
+        // authoritative container cleanup boundary.
+        assert_eq!(table.pid_count(), 2);
+        assert!(table.resolve_attribution(None, None, Some(1001)).is_ok());
+        assert!(table.resolve_attribution(None, None, Some(1002)).is_ok());
+    }
+}

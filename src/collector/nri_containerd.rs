@@ -945,6 +945,7 @@ impl ContainerdNriPlugin {
             container_id: container.container_id.clone(),
             cgroup_ids,
             pids,
+            ..Default::default()
         }
     }
 

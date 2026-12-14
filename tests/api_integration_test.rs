@@ -197,6 +197,7 @@ async fn test_nri_webhook_delete_event() {
             container_id: "container-del".to_string(),
             cgroup_ids: vec!["cgroup-del".to_string()],
             pids: vec![2001],
+            ..Default::default()
         }],
     };
     nri_table
@@ -382,6 +383,7 @@ async fn test_nri_mapping_query() {
             container_id: "ctr-web".to_string(),
             cgroup_ids: vec!["/kubepods/pod-001/ctr-web".to_string()],
             pids: vec![1001, 1002],
+            ..Default::default()
         }],
     };
 
@@ -393,6 +395,7 @@ async fn test_nri_mapping_query() {
             container_id: "ctr-db".to_string(),
             cgroup_ids: vec!["/kubepods/pod-002/ctr-db".to_string()],
             pids: vec![2001, 2002],
+            ..Default::default()
         }],
     };
 
@@ -447,6 +450,7 @@ async fn test_nri_mapping_in_diagnosis() {
             container_id: "test-container".to_string(),
             cgroup_ids: vec!["test-cgroup-123".to_string()],
             pids: vec![1234],
+            ..Default::default()
         }],
     };
     nri_table

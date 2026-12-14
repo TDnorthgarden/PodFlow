@@ -25,7 +25,7 @@ use std::sync::Arc;
 
 use tokio::sync::Mutex;
 
-use super::nri_batch::{BatchProcessorConfig, NriBatchProcessor};
+use super::nri_batch::{BatchError, BatchProcessorConfig, NriBatchProcessor};
 use super::nri_mapping_v2::NriEvent;
 use super::nri_mapping_v2::{NriMappingStats, NriMappingTableV2};
 use super::nri_persist::{restore_from_store, NriPersistStore, PersistConfig};
@@ -415,6 +415,14 @@ impl NriV3 {
         self.batch_processor.flush().await;
     }
 
+    /// Flush buffered events and report whether the queue drained before the deadline.
+    pub async fn flush_with_timeout(
+        &self,
+        duration: tokio::time::Duration,
+    ) -> Result<(), BatchError> {
+        self.batch_processor.flush_with_timeout(duration).await
+    }
+
     /// 优雅关闭
     pub async fn shutdown(&self) {
         tracing::info!("[NriV3] Shutting down...");
@@ -530,6 +538,7 @@ mod tests {
                 container_id: "container-1".to_string(),
                 cgroup_ids: vec!["cg-1".to_string()],
                 pids: vec![1234],
+                ..Default::default()
             }],
         });
 

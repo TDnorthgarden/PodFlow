@@ -83,6 +83,7 @@ mod nri_integration_tests {
                 container_id: test_container_id.to_string(),
                 cgroup_ids: vec![format!("/kubepods/{}", test_container_id)],
                 pids: vec![12345, 12346],
+                ..Default::default()
             }],
         });
 
@@ -217,6 +218,7 @@ mod nri_integration_tests {
                     container_id: format!("batch-container-{:03}", i),
                     cgroup_ids: vec![format!("/kubepods/batch-container-{:03}", i)],
                     pids: vec![(10000 + i) as u32],
+                    ..Default::default()
                 }],
             });
 
@@ -300,6 +302,7 @@ mod nri_integration_tests {
                 container_id: "persistence-test-container".to_string(),
                 cgroup_ids: vec!["/kubepods/persistence-test-container".to_string()],
                 pids: vec![54321],
+                ..Default::default()
             }],
         });
 
@@ -373,6 +376,7 @@ mod nri_integration_tests {
                 container_id: test_container_id.to_string(),
                 cgroup_ids: vec![test_cgroup_id.to_string()],
                 pids: vec![test_pid],
+                ..Default::default()
             }],
         });
 

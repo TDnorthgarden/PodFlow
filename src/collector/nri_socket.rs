@@ -243,6 +243,7 @@ fn parse_nri_frame(data: &[u8]) -> Result<Vec<NriEvent>, String> {
                         container_id: c.container_id,
                         cgroup_ids: c.cgroup_ids,
                         pids: c.pids,
+                        ..Default::default()
                     })
                     .collect();
 

@@ -145,6 +145,7 @@ impl FaultInjectionTestSuite {
                     container_id: format!("fault-test-container-{}", i),
                     cgroup_ids: vec![format!("fault-test-cgroup-{}", i)],
                     pids: vec![20000 + i as u32],
+                    ..Default::default()
                 }],
             };
 

@@ -29,6 +29,7 @@ mod containerd_nri_integration_tests {
                 container_id: container_id.to_string(),
                 cgroup_ids: cgroup_ids.iter().map(|s| s.to_string()).collect(),
                 pids: vec![],
+                ..Default::default()
             }],
         })
     }
@@ -46,6 +47,7 @@ mod containerd_nri_integration_tests {
                 container_id: id.to_string(),
                 cgroup_ids: cgroups.iter().map(|s| s.to_string()).collect(),
                 pids: vec![],
+                ..Default::default()
             })
             .collect();
 

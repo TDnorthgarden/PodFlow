@@ -116,6 +116,7 @@ async fn nri_event_handler(
             container_id: c.container_id,
             cgroup_ids: c.cgroup_ids,
             pids: c.pids.unwrap_or_default(),
+            ..Default::default()
         })
         .collect();
 
@@ -343,6 +344,7 @@ mod tests {
                 container_id: "container-001".to_string(),
                 cgroup_ids: vec!["cgroup-001".to_string()],
                 pids: vec![1001, 1002],
+                ..Default::default()
             }],
         };
 

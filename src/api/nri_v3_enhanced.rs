@@ -156,6 +156,7 @@ async fn submit_batch_events(
                 container_id: c.container_id,
                 cgroup_ids: c.cgroup_ids,
                 pids: c.pids,
+                ..Default::default()
             })
             .collect();
 

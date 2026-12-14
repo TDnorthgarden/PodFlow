@@ -44,6 +44,7 @@ fn create_test_nri_table() -> Arc<NriMappingTableV2> {
             container_id: "e2e-test-container-001".to_string(),
             cgroup_ids: vec!["e2e-test-cgroup-001".to_string()],
             pids: vec![12345],
+            ..Default::default()
         }],
     };
 

@@ -252,6 +252,7 @@ impl K8sE2ETestSuite {
                                     container_id: container_id.clone(),
                                     cgroup_ids: vec![format!("cgroup-{}-{}", pod_name, i)],
                                     pids: vec![10000 + i as u32], // 模拟 PID
+                                    ..Default::default()
                                 }
                             })
                         })

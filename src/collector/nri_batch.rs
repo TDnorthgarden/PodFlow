@@ -609,6 +609,7 @@ mod tests {
                     container_id: format!("container-{}", i),
                     cgroup_ids: vec![format!("cg-{}", i)],
                     pids: vec![1000 + i as u32],
+                    ..Default::default()
                 }],
             });
 

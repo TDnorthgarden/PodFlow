@@ -60,6 +60,8 @@ tonic = { version = "0.12", features = ["tls"], optional = true }
 prost = { version = "0.13", optional = true }
 tokio-stream = { version = "0.1", features = ["net"], optional = true }
 hyper-util = { version = "0.1", features = ["tokio"], optional = true }
+ttrpc = { version = "=0.10.1", default-features = false, features = ["async", "prost"], optional = true }
+futures-core = { version = "0.3", optional = true }
 
 # Kubernetes integration dependencies
 k8s-openapi = { version = "0.21", features = ["v1_29"], optional = true }
@@ -72,6 +74,7 @@ lettre = { version = "=0.11.25", default-features = false, features = ["smtp-tra
 
 [build-dependencies]
 tonic-build = "0.12"
+ttrpc-codegen-prost = "=0.1.0"
 
 [dev-dependencies]
 tower = { version = "=0.4.13", features = ["util"] }
@@ -86,6 +89,8 @@ default = []
 collector-client = ["tonic", "prost", "tokio-stream", "hyper-util"]
 # Standard NRI protocol support for containerd integration
 nri-grpc = ["tonic", "prost", "tokio-stream", "hyper-util"]
+# Official containerd NRI v0.6.1 ttrpc transport and service
+nri-official = ["dep:ttrpc", "dep:futures-core", "prost"]
 # Kubernetes integration for E2E testing
 k8s-integration = ["k8s-openapi", "kube", "kube-derive"]
 # Security audit tests

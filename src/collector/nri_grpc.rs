@@ -210,6 +210,7 @@ impl NriGrpcService {
                             container_id: c.container_id.clone(),
                             cgroup_ids: c.cgroup_ids.clone(),
                             pids: vec![], // 从 container 提取或使用默认值
+                            ..Default::default()
                         })
                         .collect();
 
@@ -287,6 +288,7 @@ impl NriGrpcService {
                         container_id: c.container_id.clone(),
                         cgroup_ids: c.cgroup_ids.clone(),
                         pids: vec![],
+                        ..Default::default()
                     })
                     .collect(),
             }))
@@ -317,6 +319,7 @@ impl NriGrpcService {
                             container_id: c.container_id.clone(),
                             cgroup_ids: c.cgroup_ids.clone(),
                             pids: vec![],
+                            ..Default::default()
                         })
                         .collect(),
                 }))
