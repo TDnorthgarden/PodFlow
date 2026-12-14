@@ -39,6 +39,12 @@ jobs:
       - name: cargo check (nri-grpc feature)
         run: cargo check --locked --all-targets --features nri-grpc
 
+      - name: cargo check (nri-official feature)
+        run: cargo check --locked --all-targets --features nri-official
+
+      - name: cargo check (nri-official and nri-grpc features)
+        run: cargo check --locked --all-targets --features nri-official,nri-grpc
+
       - name: cargo check (k8s-integration feature)
         run: cargo check --locked --all-targets --features k8s-integration
 
@@ -87,6 +93,12 @@ jobs:
       - name: cargo clippy (nri-grpc)
         run: cargo clippy --locked --all-targets --no-deps --features nri-grpc -- -D warnings
 
+      - name: cargo clippy (nri-official)
+        run: cargo clippy --locked --all-targets --no-deps --features nri-official -- -D warnings
+
+      - name: cargo clippy (nri-official and nri-grpc)
+        run: cargo clippy --locked --all-targets --no-deps --features nri-official,nri-grpc -- -D warnings
+
       - name: cargo clippy (k8s-integration)
         run: cargo clippy --locked --all-targets --no-deps --features k8s-integration -- -D warnings
 
@@ -116,6 +128,15 @@ jobs:
 
       - name: cargo test --lib
         run: cargo test --locked --lib
+
+      - name: cargo test --lib (nri-official)
+        run: cargo test --locked --lib --features nri-official
+
+      - name: cargo test --lib (nri-official and nri-grpc)
+        run: cargo test --locked --lib --features nri-official,nri-grpc
+
+      - name: cargo test official NRI integration
+        run: cargo test --locked --features nri-official --test nri_official_test
 
       - name: cargo test integration tests
         run: |

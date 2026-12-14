@@ -82,7 +82,7 @@ if [ ! -f proto/collector.proto ]; then
 fi
 
 %build
-cargo build --release --features nri-grpc,collector-client
+cargo build --release --features nri-grpc,collector-client,nri-official
 
 %install
 # ---- 创建目录结构 ----
