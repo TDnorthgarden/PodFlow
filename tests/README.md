@@ -49,11 +49,18 @@ tests/
 
 | 测试文件 | 通过 | 失败 | Ignored | 说明 |
 |---------|------|------|---------|------|
-| collector_runtime_test | 4 | 0 | 0 | collector-client feature |
+| collector_runtime_test | 10 | 0 | 0 | collector-client feature |
 | uid_validation_test (+1) | 12 | 0 | 1 | collector-client feature 额外 1 个 |
 | daemon bin 白名单测试 | 13 | 0 | 0 | daemon feature (shell 脚本) |
 
 > **注**: k8s_e2e_test 需要 k8s-integration feature，不在 CI 默认选中
+
+#### 本轮新增测试类别
+
+- **collector daemon 重连测试**: 测试懒重连、退避策略、传输错误失效、请求错误不失效、Auto 模式回退
+- **NRI 元数据限长测试**: 测试 key>512B 跳过、单值>4KiB 截断、合计限长 16KiB、空 metadata 省略字段
+- **SMS 渠道测试**: 测试模板占位符 JSON 转义、重试策略 (429/5xx/超时可重试、4xx 不可重试)
+- **旧快照兼容测试**: 测试 Stop 后容器保留 PID 清空的向后兼容
 
 ### 3. Ignored 测试用例
 
@@ -181,9 +188,9 @@ GitHub Actions CI (`.github/workflows/ci.yml`) 配置：
 
 | 测试类型 | 通过 | 失败 | Ignored | 环境要求 |
 |---------|------|------|---------|----------|
-| 单元测试 (默认) | 259 | 0 | 1 | (ignored 项需真实 SMTP) |
-| 单元测试 (nri-official) | 274 | 0 | 0 | nri-official feature |
-| 单元测试 (nri-grpc) | 265 | 0 | 0 | nri-grpc feature |
+| 单元测试 (默认) | 273 | 0 | 1 | (ignored 项需真实 SMTP) |
+| 单元测试 (nri-official) | 288 | 0 | 0 | nri-official feature |
+| 单元测试 (nri-grpc) | 279 | 0 | 0 | nri-grpc feature |
 | 单元测试 (双 feature) | 280 | 0 | 0 | nri-official + nri-grpc |
 
 ### 远程真实环境验证

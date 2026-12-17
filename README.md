@@ -67,9 +67,9 @@ PodFlow 是一个面向容器环境的智能故障诊断插件，基于 eBPF/bpf
 
 | 指标 | 值 |
 |------|-----|
-| 单元测试 (默认) | 259 passed, 0 failed, 1 ignored (需真实 SMTP) |
-| 单元测试 (nri-official) | 274 passed |
-| 单元测试 (nri-grpc) | 265 passed |
+| 单元测试 (默认) | 273 passed, 0 failed, 1 ignored (需真实 SMTP) |
+| 单元测试 (nri-official) | 288 passed |
+| 单元测试 (nri-grpc) | 279 passed |
 | 单元测试 (双 feature) | 280 passed |
 | 集成测试 | 53 通过 / 0 失败 / 4 ignored(CI 默认 8 个集成测试文件,非 root 环境;另 collector-client feature 附加 collector_runtime_test 4/4、uid_validation 12 过+1 ignored、daemon bin 白名单测试 13/13) + nri_official_test 1/1 |
 |            | - advanced_rules_integration_test: 5/5 |
@@ -81,7 +81,7 @@ PodFlow 是一个面向容器环境的智能故障诊断插件，基于 eBPF/bpf
 |            | - python_adapters_test: 8/8
 |            | - uid_validation_test: 11 通过(默认 feature;collector-client 时 12 过+1 ignored)
 |            | - containerd_nri_integration_example: 10/10
-|            | - collector_runtime_test: 4/4 (collector-client feature 附加)
+|            | - collector_runtime_test: 10/10 (collector-client feature 附加)
 |            | - daemon bin 白名单测试: 13/13 (daemon feature 附加) |
 | clippy | 0 警告 (CI 门禁 -D warnings) |
 | cargo fmt | 全量格式化通过 (CI 门禁 --check) |
@@ -380,10 +380,23 @@ nri:
 - 未编译 nri-official 但编译 nri-grpc 时自动回退 legacy 模式 + warn
 - official 模式下不使用 `socket_path`/`auto_register`（插件主动 dial runtime，不监听）
 
+**元数据查询**:
+- 详情接口 (`/v1/nri/pods/:uid`、 `/api/v3/nri/pod`) 返回完整 labels/annotations
+- 列表接口 (`/v1/nri/pods`、 `/v1/nri/pods/search`) 默认不返回 metadata
+- 如需在列表中返回 metadata，请添加查询参数 `?include_metadata=true`
+- 入库侧有限长规则: key>512B 跳过、单值>4KiB 截断、合计限长 16KiB
+
+**DaemonSet 部署**: 详细部署方式见 [docs/CONTAINERD_NRI_INTEGRATION.md](docs/CONTAINERD_NRI_INTEGRATION.md)。
+- 推荐使用 official 模式 (需 `--features nri-official` 编译)
+- 需配置 API Key 鉴权 (生产环境必须替换占位值)
+- 配置文件通过 ConfigMap 挂载，环境变量 `PODFLOW_CONFIG=/etc/podflow/config.yaml`
+- `/var/run/nri` 需 hostPath 挂载
+
 **已知限制**:
 - 官方适配器需 nri-official feature（默认构建不含）
-- k8s DaemonSet 部署样例尚未更新 official 模式说明
-- labels/annotations 已透传至映射层但 API 响应暂未透出
+- k8s DaemonSet 部署样例已在 docs/CONTAINERD_NRI_INTEGRATION.md 更新
+- labels/annotations 已透传至映射层并可通过 API 查询
+- Kafka 告警渠道暂未实现 (需 librdkafka C 依赖，aarch64 需专门验证构建)
 
 详细接入方式见 [docs/CONTAINERD_NRI_INTEGRATION.md](docs/CONTAINERD_NRI_INTEGRATION.md)。
 ```

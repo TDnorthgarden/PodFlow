@@ -108,6 +108,19 @@ sudo systemctl restart containerd
 }
 ```
 
+### 8. 元数据透出
+
+- **全链路透出**: NRI labels/annotations 从 official/legacy 事件→映射表→持久化→HTTP API
+- **详情接口**: `/v1/nri/pods/:uid` 和 `/api/v3/nri/pod` 返回完整 labels/annotations
+- **列表接口**: `/v1/nri/pods` 和 `/v1/nri/pods/search` 默认不返回 metadata
+- **查询参数**: 如需在列表中返回 metadata，添加 `?include_metadata=true`
+- **入库限长规则**:
+  - 跳过 `kubectl.kubernetes.io/last-applied-configuration` annotation
+  - key>512B 跳过
+  - 单值>4KiB 截断加 marker
+  - 合计限长 16KiB
+- **空 metadata**: 响应中省略字段
+
 ## 遗留协议（兼容）
 
 遗留协议 (`protocol: legacy`) 保留用于兼容旧部署：
@@ -217,15 +230,24 @@ cargo build --release --features nri-grpc
 # 复制二进制文件
 sudo cp target/release/podflow /usr/bin/
 
-# 创建 NRI 配置目录
+# 创建 NRI 配置目录 (旧路径)
 sudo mkdir -p /etc/nri/conf.d
 
-# 复制 NRI 插件配置
+# 复制 NRI 插件配置 (仅 legacy 模式使用)
 sudo cp deploy/nri/podflow-nri.toml /etc/nri/conf.d/
 
 # 启动服务 (需指定 legacy 协议)
 sudo podflow --config /etc/podflow/config.yaml
 ```
+
+**RPM 安装路径变更**:
+- **旧路径**: `/etc/nri/conf.d/podflow-nri.toml`
+- **新路径**: `/usr/share/podflow/nri/`
+- 99-podflow-nri.conf 需合并到 `/etc/containerd/config.toml` (不是 drop-in)
+
+**Legacy 参考文件**:
+- `podflow-nri.toml`: 仅 legacy 模式使用
+- `99-podflow-nri.conf`: 官方 NRI 配置文件，需合并到 containerd 配置
 
 ### 方式 3: Systemd 服务部署
 
@@ -252,7 +274,14 @@ kubectl get pods -n kube-system -l app=podflow-nri
 kubectl logs -n kube-system -l app=podflow-nri
 ```
 
-> **注意**: k8s DaemonSet 部署样例尚未更新为 official 模式说明。
+**DaemonSet official 部署要点**:
+- ConfigMap 配置: `nri {enabled:true, protocol:"official", runtime_socket_path:/var/run/nri/nri.sock, plugin_name:podflow, plugin_idx:"00"}`
+- 环境变量: `PODFLOW_CONFIG=/etc/podflow/config.yaml`
+- 鉴权配置: 需配置 `server.api_key` 和 `api_key_header` (生产环境必须替换占位值)
+- `/var/run/nri` 需 hostPath 挂载
+- 镜像需 `--features nri-official` 编译
+- 99-podflow-nri.conf 需合并进 `/etc/containerd/config.toml` (不是 drop-in)
+- podflow-nri.toml 标为 legacy 专用
 
 ## Containerd 配置
 

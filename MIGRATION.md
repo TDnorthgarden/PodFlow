@@ -304,8 +304,8 @@ rules:
 | DingTalk | ✅ 已实现 | 可选 HmacSHA256 加签 |
 | WeChat | ✅ 已实现 | 企业微信 |
 | Email | ✅ 已实现 | 支持 none/starttls/tls，密码优先 config 否则 env PODFLOW_SMTP_PASSWORD |
-| Kafka | ❌ 延后 | 返回 UNSUPPORTED_CHANNEL |
-| SMS | ❌ 延后 | 返回 UNSUPPORTED_CHANNEL |
+| SMS | ✅ 已实现 | 通用 HTTP，模板占位符 {title}{severity}{description}{dedup_key} |
+| Kafka | ❌ 延后 | 需 librdkafka C 依赖，aarch64 需专门验证构建 |
 
 ### 3.1 Email 渠道配置示例
 
@@ -325,6 +325,36 @@ alert:
       - "oncall@example.com"
     # password 优先从 config.yaml 获取，否则从环境变量 PODFLOW_SMTP_PASSWORD 读取
 ```
+
+### 3.2 SMS 渠道配置示例
+
+```yaml
+alert:
+  enabled: true
+  endpoint: "https://your-sms-gateway.com/api/send"
+  channels:
+    - sms
+  sms:
+    url: "https://your-sms-gateway.com/api/send"  # SMS API 地址
+    method: "POST"  # POST/GET
+    template: "【PodFlow】{title}\n严重程度: {severity}\n描述: {description}\n告警 ID: {dedup_key}"  # 模板必须为字符串
+    headers:  # 可选请求头
+      Content-Type: "application/json"
+      Authorization: "Bearer your-token"
+    authorization: "Bearer your-token"  # 可选 Authorization 头
+    timeout_secs: 10  # 请求超时秒数
+    content_type: "json"  # json 或 text
+```
+
+**模板占位符说明**:
+- `{title}`: 告警标题
+- `{severity}`: 严重程度 (Critical/High/Medium/Low/Info)
+- `{description}`: 告警描述
+- `{dedup_key}`: 去重键
+
+**重试策略**:
+- 429/5xx/超时: 可重试
+- 4xx: 不可重试
 
 ---
 
@@ -498,6 +528,23 @@ collector:
 1. 从 config.yaml 中删除 `permission` 配置段
 2. 如需查询采集器模式，通过 `/health` 响应中的 `collector_mode` 字段
 
+### 14.3 collector daemon 自动重连
+
+- **懒重连**: daemon 连接断开后自动重连，无需手动重启服务
+- **退避策略**: 2s 退避 (启动首次不做退避)
+- **传输错误**: 传输类错误 (Unknown/Internal) 连续 3 次失效才断开连接
+- **请求错误**: 请求级错误 (NotFound/PermissionDenied/Timeout) 不失效连接
+- **错误码**: daemon 不可用时统一返回 HTTP 503 (NetworkError)
+
+### 14.4 DaemonSet 鉴权配置
+
+生产环境部署 DaemonSet 时必须配置 API Key 鉴权：
+```yaml
+server:
+  api_key: "your-secret-api-key"  # 生产环境必须替换占位值
+  api_key_header: "X-API-Key"  # 自定义请求头名称
+```
+
 ---
 
 ## 十五、output_dir 默认值变更
@@ -570,18 +617,37 @@ nri:
 
 - **RPM 构建**: `%build features` 已新增 `nri-official` feature
 - **自行构建**: 如需官方协议支持，需显式编译: `cargo build --features nri-official`
+- **RPM 配置安装路径**: 从 `/etc/nri/conf.d` 改为 `/usr/share/podflow/nri/`
+
+### 16.6 NRI API 元数据查询
+
+- **详情接口**: `/v1/nri/pods/:uid` 和 `/api/v3/nri/pod` 返回完整 labels/annotations
+- **列表接口**: `/v1/nri/pods` 和 `/v1/nri/pods/search` 默认不返回 metadata
+- **如需元数据**: 在列表接口添加 `?include_metadata=true` 查询参数
+- **限长规则**:
+  - 跳过 `kubectl.kubernetes.io/last-applied-configuration` annotation
+  - key>512B 跳过
+  - 单值>4KiB 截断加 marker
+  - 合计限长 16KiB
+- **空 metadata**: 响应中省略字段
 
 ---
 
 ## 十七、RPM 升级注意
 
-### 16.1 collector 子包依赖
+### 17.1 collector 子包依赖
 
 升级 RPM 时注意：
 - `podflow-collector` 子包 now Requires `podflow` 主包
 - 如果使用 collector 模式，需同时安装/升级两个包
 
-### 16.2 升级步骤
+### 17.2 配置文件路径变更
+
+- **旧路径**: `/etc/nri/conf.d/podflow-nri.toml`
+- **新路径**: `/usr/share/podflow/nri/`
+- 99-podflow-nri.conf 需合并到 `/etc/containerd/config.toml` (不是 drop-in)
+
+### 17.3 升级步骤
 
 ```bash
 # 升级所有 PodFlow 包

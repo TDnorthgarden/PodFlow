@@ -144,6 +144,45 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - 新增 rust-toolchain.toml 固定 1.90.0
 - CI 收紧:clippy -D warnings、新增 fmt --check job、check 增加 --all-targets 与 api/k8s-integration feature(共 4 组合)
 
+**F. NRI 元数据透出与限长**
+- NRI labels/annotations 全链路透出: official 与 legacy 事件→映射表→持久化→HTTP API
+- 详情接口 (`/v1/nri/pods/:uid`、 `/api/v3/nri/pod`) 返回完整 metadata
+- 列表接口 (`/v1/nri/pods`、 `/v1/nri/pods/search`) 默认不返回 metadata，需 `?include_metadata=true`
+- 入库侧限长规则:
+  - 跳过 `kubectl.kubernetes.io/last-applied-configuration` annotation
+  - key>512B 跳过
+  - 单值>4KiB 截断加 marker
+  - 合计限长 16KiB
+- 空 metadata 响应省略字段
+
+**G. DaemonSet official 化**
+- ConfigMap 配置: `nri {enabled:true, protocol:"official", runtime_socket_path:/var/run/nri/nri.sock, plugin_name:podflow, plugin_idx:"00"}`
+- 环境变量: `PODFLOW_CONFIG=/etc/podflow/config.yaml`，删除 legacy env (`PODFLOW_NRI_SOCKET_PATH`/`AUTO_REGISTER`)
+- server.api_key + api_key_header 示例 (Secret 渲染指引,生产必须替换占位值)
+- `/var/run/nri` hostPath 挂载
+- 镜像需 `--features nri-official` 编译
+- 99-podflow-nri.conf 为官方 containerd 片段 (需合并进 `/etc/containerd/config.toml`,不是 drop-in)
+- podflow-nri.toml 标为 legacy 专用
+- RPM 改为安装到 `/usr/share/podflow/nri/` 而非 `/etc/nri/conf.d`
+
+**H. collector daemon 自动重连**
+- 懒重连 + 2s 退避 (启动首次不做退避)
+- 传输类错误失效连接 (Unknown/Internal 连续 3 次失效)
+- 请求级错误 (NotFound/PermissionDenied/Timeout) 不失效
+- `Arc::ptr_eq` 防误删新连接
+- Auto 模式 RPC 传输失败即回退 (满足三条件)
+- daemon 不可用统一 NetworkError (HTTP 503)
+
+**I. SMS 渠道 (通用 HTTP)**
+- url/method/template (占位符 `{title}{severity}{description}{dedup_key}`)/headers JSON/authorization/timeout_secs/content_type json|text
+- json 模式占位符值做 JSON 转义
+- 无模板默认 JSON
+- 429/5xx/超时可重试,4xx 不可重试
+- ChannelConfig Debug 脱敏
+- health_check 校验状态码
+- 错误体截断 1KiB
+- Kafka 仍延后 (需 librdkafka C 依赖,aarch64 需专门验证构建)
+
 ### Fixed
 
 > **注**: 部分修复已随 commit 04ee63d 提交，其余在工作区待提交。本轮遗留事项改进已全部纳入上方 Added 段落。
@@ -189,6 +228,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **告警链路已接通**: webhook/dingtalk/wechat 渠道已实现并接入 ResultPublisher
 - **重命名已完成**: 环境变量 PODFLOW_* 优先，NUTS_* 兼容 fallback+warn
 - **代码质量门禁收紧**: clippy -D warnings，fmt --check，工具链固定 1.90.0
+
+#### 本轮修复
+- **SMS JSON 转义**: json 模式下模板占位符值做 JSON 转义
+- **daemon 错误码**: daemon 不可用统一返回 HTTP 503 (NetworkError)
+- **首次连接退避**: 启动首次连接不做退避，避免启动慢
+- **传输错误兜底**: 传输类错误 (Unknown/Internal) 连续 3 次失效才断开连接
+- **RPM 配置安装路径**: 从 `/etc/nri/conf.d` 改为 `/usr/share/podflow/nri/`
+- **元数据暴露面**: 列表接口默认不返回 metadata，需显式 `?include_metadata=true`
 
 #### 远程真实环境验证与修复 (Kylin V11 SP1 aarch64 / 内核 6.6 / bpftrace 0.19.1 真实环境)
 
@@ -255,22 +302,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **告警配置字段**: config.yaml 的 alert 段从无效字段(webhook_url/throttle_secs)迁移至真实字段(endpoint/channels)
 - **AI 配置字段**: config.yaml 的 ai 段从无效字段(provider/api_base)迁移至真实字段(provider/endpoint/api_key等)
 - **规则持久化**: 新增 rules.persist_path 配置，启动时加载规则，原子持久化(临时文件+rename)
+- **列表接口默认不含 metadata**: `/v1/nri/pods` 和 `/v1/nri/pods/search` 默认不返回 labels/annotations，需 `?include_metadata=true`
+- **错误码语义**: daemon 不可用时统一返回 HTTP 503 (NetworkError)
 
 ### Known Issues
 
-1. **Kafka/SMS 通道延后实现**: Kafka/SMS 通道返回 UNSUPPORTED_CHANNEL
-2. **daemon 无自动重连**: collector daemon 连接断开后需手动重启服务
-3. **scripts-dir 须 root 属主**: TOCTOU 缓解需确保脚本目录由 root 拥有
-4. **k8s DaemonSet 未做特权分离**: 容器环境部署未实现用户态特权分离
-5. **真实 daemon e2e 需 root**: 非 root 环境只能测进程内模式
-6. **MetricThreshold.duration_secs 未实现**: 阈值规则的时间窗口参数尚未支持
-7. **AlertNotification 类型未使用**: 告警通知类型字段已定义但未在推送时填充
-8. **concurrent_stress 吞吐阈值测试在低性能环境失败**: 环境限制，不在 CI (高并发压力测试需高性能机器)
-9. **oom_events.bt 依赖厂商内核符号**: 需内核开启 `sched_schedstats=1` 和厂商特定符号
-10. **bpftrace 脚本探针与内核版本相关**: 脚本内已注释注明各探针依赖的内核版本
-11. **官方适配器需 nri-official feature**: 默认构建不含此 feature，需显式编译 (`cargo build --features nri-official`)
-12. **k8s DaemonSet 部署样例未更新**: deploy/ 目录的 DaemonSet 配置尚未更新为 official 模式说明
-13. **labels/annotations API 透传**: 已透传至映射层，但 NRI API 响应暂未透出这些字段
+1. **Kafka 通道延后**: 需 librdkafka C 依赖，aarch64 需专门验证构建
+2. **scripts-dir 须 root 属主**: TOCTOU 缓解需确保脚本目录由 root 拥有
+3. **k8s DaemonSet 鉴权配置**: API Key 占位符需在生产环境替换为真实值
+4. **真实 daemon e2e 需 root**: 非 root 环境只能测进程内模式
+5. **MetricThreshold.duration_secs 未实现**: 阈值规则的时间窗口参数尚未支持
+6. **AlertNotification 类型未使用**: 告警通知类型字段已定义但未在推送时填充
+7. **concurrent_stress 吞吐阈值测试在低性能环境失败**: 环境限制，不在 CI (高并发压力测试需高性能机器)
+8. **oom_events.bt 依赖厂商内核符号**: 需内核开启 `sched_schedstats=1` 和厂商特定符号
+9. **bpftrace 脚本探针与内核版本相关**: 脚本内已注释注明各探针依赖的内核版本
+10. **官方适配器需 nri-official feature**: 默认构建不含此 feature，需显式编译 (`cargo build --features nri-official`)
+11. **未做真实 K8s 集群部署验证**: DaemonSet 部署样例未在真实 K8s 集群中验证
 
 ## [0.1.0] - 2024-01-XX (Initial Release)
 
