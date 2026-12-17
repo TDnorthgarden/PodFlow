@@ -93,37 +93,228 @@ impl Default for CollectorRuntimeConfig {
     }
 }
 
+#[cfg(feature = "collector-client")]
+type SharedCollectorClient =
+    std::sync::Arc<crate::collector::collector_client::CollectorClientWrapper>;
+
+#[cfg(feature = "collector-client")]
+struct CollectorClientState {
+    client: Option<SharedCollectorClient>,
+    last_failure: Option<std::time::Instant>,
+    ambiguous_failure_count: u8,
+}
+
+/// 持有可替换的 daemon client。正常 RPC 不持有状态锁，只有重连本身会被串行化。
+#[cfg(feature = "collector-client")]
+struct ReconnectableCollectorClient {
+    socket_path: String,
+    state: std::sync::Mutex<CollectorClientState>,
+    reconnect_lock: tokio::sync::Mutex<()>,
+}
+
+#[cfg(feature = "collector-client")]
+impl ReconnectableCollectorClient {
+    const RECONNECT_BACKOFF: std::time::Duration = std::time::Duration::from_secs(2);
+    const AMBIGUOUS_FAILURE_LIMIT: u8 = 3;
+
+    fn new(socket_path: String, client: Option<SharedCollectorClient>) -> Self {
+        Self {
+            socket_path,
+            state: std::sync::Mutex::new(CollectorClientState {
+                client,
+                // A startup probe is not a reconnect failure. The first request
+                // must still be allowed to connect immediately.
+                last_failure: None,
+                ambiguous_failure_count: 0,
+            }),
+            reconnect_lock: tokio::sync::Mutex::new(()),
+        }
+    }
+
+    fn lock_state(&self) -> std::sync::MutexGuard<'_, CollectorClientState> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// 获取当前 client；缺失时按需重连，失败后的退避窗口内不发起新连接。
+    async fn get_or_reconnect(
+        &self,
+    ) -> Result<SharedCollectorClient, crate::collector::collector_client::CollectorClientError>
+    {
+        use crate::collector::collector_client::{CollectorClientError, CollectorClientWrapper};
+
+        if let Some(client) = self.lock_state().client.clone() {
+            return Ok(client);
+        }
+
+        // 此锁只覆盖重连，不覆盖任何业务 RPC。并发调用中只有一个会真正连接，
+        // 其余调用拿到前一个调用建立的 client，或遵循同一个退避窗口。
+        let _reconnect_guard = self.reconnect_lock.lock().await;
+        {
+            let state = self.lock_state();
+            if let Some(client) = state.client.clone() {
+                return Ok(client);
+            }
+            if let Some(last_failure) = state.last_failure {
+                let elapsed = last_failure.elapsed();
+                if elapsed < Self::RECONNECT_BACKOFF {
+                    tracing::debug!(
+                        "Collector daemon reconnect throttled for {} (elapsed {:?})",
+                        self.socket_path,
+                        elapsed
+                    );
+                    return Err(CollectorClientError::DaemonUnavailable);
+                }
+            }
+        }
+
+        match CollectorClientWrapper::connect(&self.socket_path).await {
+            Ok(client) => {
+                let client = std::sync::Arc::new(client);
+                let mut state = self.lock_state();
+                state.client = Some(std::sync::Arc::clone(&client));
+                state.last_failure = None;
+                state.ambiguous_failure_count = 0;
+                tracing::info!("Reconnected to collector daemon at {}", self.socket_path);
+                Ok(client)
+            }
+            Err(error) => {
+                self.lock_state().last_failure = Some(std::time::Instant::now());
+                tracing::warn!(
+                    "Failed to reconnect to collector daemon at {}: {}",
+                    self.socket_path,
+                    error
+                );
+                Err(error)
+            }
+        }
+    }
+
+    /// 仅当状态仍指向本次失败的 client 时将其失效，避免旧 RPC 清除新连接。
+    fn invalidate(&self, failed_client: &SharedCollectorClient) {
+        let mut state = self.lock_state();
+        let is_current = state
+            .client
+            .as_ref()
+            .is_some_and(|client| std::sync::Arc::ptr_eq(client, failed_client));
+        if is_current {
+            state.client = None;
+            state.last_failure = Some(std::time::Instant::now());
+            state.ambiguous_failure_count = 0;
+            tracing::warn!(
+                "Collector daemon connection at {} marked unavailable; reconnect will be lazy",
+                self.socket_path
+            );
+        }
+    }
+
+    fn record_rpc_success(&self, client: &SharedCollectorClient) {
+        let mut state = self.lock_state();
+        if state
+            .client
+            .as_ref()
+            .is_some_and(|current| std::sync::Arc::ptr_eq(current, client))
+        {
+            state.ambiguous_failure_count = 0;
+        }
+    }
+
+    /// Record an RPC failure and return whether it is transport-level. Explicit
+    /// transport failures invalidate immediately; opaque Unknown/Internal
+    /// statuses require three consecutive failures on the same connection.
+    fn record_rpc_failure(
+        &self,
+        client: &SharedCollectorClient,
+        error: &crate::collector::collector_client::CollectorClientError,
+    ) -> bool {
+        if error.is_transport_error() {
+            self.invalidate(client);
+            return true;
+        }
+
+        let mut state = self.lock_state();
+        let is_current = state
+            .client
+            .as_ref()
+            .is_some_and(|current| std::sync::Arc::ptr_eq(current, client));
+        if !is_current {
+            return false;
+        }
+        if !error.is_ambiguous_transport_error() {
+            // A request-level response proves that the daemon is reachable.
+            state.ambiguous_failure_count = 0;
+            return false;
+        }
+
+        state.ambiguous_failure_count = state.ambiguous_failure_count.saturating_add(1);
+        if state.ambiguous_failure_count < Self::AMBIGUOUS_FAILURE_LIMIT {
+            return false;
+        }
+
+        state.client = None;
+        state.last_failure = Some(std::time::Instant::now());
+        state.ambiguous_failure_count = 0;
+        tracing::warn!(
+            "Collector daemon connection at {} invalidated after {} consecutive Unknown/Internal failures",
+            self.socket_path,
+            Self::AMBIGUOUS_FAILURE_LIMIT
+        );
+        true
+    }
+}
+
+#[cfg(feature = "collector-client")]
+enum DaemonCollectError {
+    Transport(PodflowError),
+    Request(PodflowError),
+}
+
+#[cfg(feature = "collector-client")]
+impl DaemonCollectError {
+    fn into_error(self) -> PodflowError {
+        match self {
+            Self::Transport(error) | Self::Request(error) => error,
+        }
+    }
+}
+
 /// 采集器运行时
 #[derive(Clone)]
 pub struct CollectorRuntime {
     pub config: CollectorRuntimeConfig,
     #[cfg(feature = "collector-client")]
-    client: Option<std::sync::Arc<crate::collector::collector_client::CollectorClientWrapper>>,
+    client: Option<std::sync::Arc<ReconnectableCollectorClient>>,
 }
 
 impl CollectorRuntime {
-    /// 创建新的采集器运行时
+    /// 创建新的采集器运行时。
     ///
-    /// 注意：当前仅在启动时尝试连接 daemon 一次，连接失败后不会自动重连；
-    /// 重连机制将在后续批次实现。若 daemon 在运行过程中恢复，需要重启服务才能使用。
+    /// 启动时仍会尝试连接一次；首次 collect 可立即重试，只有实际请求或
+    /// 懒重连失败后才进入退避窗口。
     pub async fn new(config: CollectorRuntimeConfig) -> Self {
         #[cfg(feature = "collector-client")]
         let client = if matches!(config.mode, CollectorMode::Daemon | CollectorMode::Auto) {
-            match crate::collector::collector_client::CollectorClientWrapper::connect(
-                &config.socket_path,
-            )
-            .await
-            {
-                Ok(c) => Some(std::sync::Arc::new(c)),
-                Err(e) => {
-                    tracing::warn!(
-                        "Collector daemon not available at {}: {}",
-                        config.socket_path,
-                        e
-                    );
-                    None
-                }
-            }
+            let initial_client =
+                match crate::collector::collector_client::CollectorClientWrapper::connect(
+                    &config.socket_path,
+                )
+                .await
+                {
+                    Ok(c) => Some(std::sync::Arc::new(c)),
+                    Err(e) => {
+                        tracing::warn!(
+                            "Collector daemon not available at {}: {}",
+                            config.socket_path,
+                            e
+                        );
+                        None
+                    }
+                };
+            Some(std::sync::Arc::new(ReconnectableCollectorClient::new(
+                config.socket_path.clone(),
+                initial_client,
+            )))
         } else {
             None
         };
@@ -217,30 +408,38 @@ impl CollectorRuntime {
         &self,
         cfg: NetworkCollectorConfig,
     ) -> Result<Evidence, PodflowError> {
-        if let Some(client) = &self.client {
-            let raw = self
-                .collect_via_daemon_with_client(
-                    client,
-                    "network",
-                    cfg.target_pids.as_deref(),
-                    &cfg.time_window,
-                )
-                .await?;
-            tokio::task::spawn_blocking(move || parse_network_collect_output(cfg, raw))
-                .await
-                .map_err(|_| PodflowError::internal("spawn_blocking failed"))?
-        } else if self.config.mode == CollectorMode::Auto
-            && self.config.fallback == CollectorFallback::InProcess
-            && self.config.allow_dev_mode
+        let manager = self.client.as_ref().ok_or_else(|| {
+            PodflowError::internal("collector client is not initialized for daemon mode")
+        })?;
+        let client = match manager.get_or_reconnect().await {
+            Ok(client) => client,
+            Err(_) if self.can_fallback_to_in_process() => {
+                return tokio::task::spawn_blocking(move || run_network_collect_poc(cfg))
+                    .await
+                    .map_err(|_| PodflowError::internal("spawn_blocking failed"))?;
+            }
+            Err(_) => return Err(Self::daemon_unavailable_error()),
+        };
+        let raw = match self
+            .collect_via_daemon_with_client(
+                &client,
+                "network",
+                cfg.target_pids.as_deref(),
+                &cfg.time_window,
+            )
+            .await
         {
-            tokio::task::spawn_blocking(move || run_network_collect_poc(cfg))
-                .await
-                .map_err(|_| PodflowError::internal("spawn_blocking failed"))?
-        } else {
-            Err(PodflowError::PermissionError(
-                "Collector daemon unavailable and fallback not allowed".to_string(),
-            ))
-        }
+            Ok(raw) => raw,
+            Err(DaemonCollectError::Transport(_)) if self.can_fallback_to_in_process() => {
+                return tokio::task::spawn_blocking(move || run_network_collect_poc(cfg))
+                    .await
+                    .map_err(|_| PodflowError::internal("spawn_blocking failed"))?;
+            }
+            Err(error) => return Err(error.into_error()),
+        };
+        tokio::task::spawn_blocking(move || parse_network_collect_output(cfg, raw))
+            .await
+            .map_err(|_| PodflowError::internal("spawn_blocking failed"))?
     }
 
     #[cfg(not(feature = "collector-client"))]
@@ -258,30 +457,38 @@ impl CollectorRuntime {
         &self,
         cfg: BlockIoCollectorConfig,
     ) -> Result<Evidence, PodflowError> {
-        if let Some(client) = &self.client {
-            let raw = self
-                .collect_via_daemon_with_client(
-                    client,
-                    "block_io",
-                    cfg.target_pids.as_deref(),
-                    &cfg.time_window,
-                )
-                .await?;
-            tokio::task::spawn_blocking(move || parse_block_io_collect_output(cfg, raw))
-                .await
-                .map_err(|_| PodflowError::internal("spawn_blocking failed"))?
-        } else if self.config.mode == CollectorMode::Auto
-            && self.config.fallback == CollectorFallback::InProcess
-            && self.config.allow_dev_mode
+        let manager = self.client.as_ref().ok_or_else(|| {
+            PodflowError::internal("collector client is not initialized for daemon mode")
+        })?;
+        let client = match manager.get_or_reconnect().await {
+            Ok(client) => client,
+            Err(_) if self.can_fallback_to_in_process() => {
+                return tokio::task::spawn_blocking(move || run_block_io_collect_poc(cfg))
+                    .await
+                    .map_err(|_| PodflowError::internal("spawn_blocking failed"))?;
+            }
+            Err(_) => return Err(Self::daemon_unavailable_error()),
+        };
+        let raw = match self
+            .collect_via_daemon_with_client(
+                &client,
+                "block_io",
+                cfg.target_pids.as_deref(),
+                &cfg.time_window,
+            )
+            .await
         {
-            tokio::task::spawn_blocking(move || run_block_io_collect_poc(cfg))
-                .await
-                .map_err(|_| PodflowError::internal("spawn_blocking failed"))?
-        } else {
-            Err(PodflowError::PermissionError(
-                "Collector daemon unavailable and fallback not allowed".to_string(),
-            ))
-        }
+            Ok(raw) => raw,
+            Err(DaemonCollectError::Transport(_)) if self.can_fallback_to_in_process() => {
+                return tokio::task::spawn_blocking(move || run_block_io_collect_poc(cfg))
+                    .await
+                    .map_err(|_| PodflowError::internal("spawn_blocking failed"))?;
+            }
+            Err(error) => return Err(error.into_error()),
+        };
+        tokio::task::spawn_blocking(move || parse_block_io_collect_output(cfg, raw))
+            .await
+            .map_err(|_| PodflowError::internal("spawn_blocking failed"))?
     }
 
     #[cfg(not(feature = "collector-client"))]
@@ -299,25 +506,33 @@ impl CollectorRuntime {
         &self,
         cfg: SyscallCollectorConfig,
     ) -> Result<Evidence, PodflowError> {
-        if let Some(client) = &self.client {
-            let raw = self
-                .collect_via_daemon_with_client(client, "syscall_latency", None, &cfg.time_window)
-                .await?;
-            tokio::task::spawn_blocking(move || parse_syscall_collect_output(cfg, raw))
-                .await
-                .map_err(|_| PodflowError::internal("spawn_blocking failed"))?
-        } else if self.config.mode == CollectorMode::Auto
-            && self.config.fallback == CollectorFallback::InProcess
-            && self.config.allow_dev_mode
+        let manager = self.client.as_ref().ok_or_else(|| {
+            PodflowError::internal("collector client is not initialized for daemon mode")
+        })?;
+        let client = match manager.get_or_reconnect().await {
+            Ok(client) => client,
+            Err(_) if self.can_fallback_to_in_process() => {
+                return tokio::task::spawn_blocking(move || run_syscall_collect_poc(cfg))
+                    .await
+                    .map_err(|_| PodflowError::internal("spawn_blocking failed"))?;
+            }
+            Err(_) => return Err(Self::daemon_unavailable_error()),
+        };
+        let raw = match self
+            .collect_via_daemon_with_client(&client, "syscall_latency", None, &cfg.time_window)
+            .await
         {
-            tokio::task::spawn_blocking(move || run_syscall_collect_poc(cfg))
-                .await
-                .map_err(|_| PodflowError::internal("spawn_blocking failed"))?
-        } else {
-            Err(PodflowError::PermissionError(
-                "Collector daemon unavailable and fallback not allowed".to_string(),
-            ))
-        }
+            Ok(raw) => raw,
+            Err(DaemonCollectError::Transport(_)) if self.can_fallback_to_in_process() => {
+                return tokio::task::spawn_blocking(move || run_syscall_collect_poc(cfg))
+                    .await
+                    .map_err(|_| PodflowError::internal("spawn_blocking failed"))?;
+            }
+            Err(error) => return Err(error.into_error()),
+        };
+        tokio::task::spawn_blocking(move || parse_syscall_collect_output(cfg, raw))
+            .await
+            .map_err(|_| PodflowError::internal("spawn_blocking failed"))?
     }
 
     #[cfg(not(feature = "collector-client"))]
@@ -335,25 +550,33 @@ impl CollectorRuntime {
         &self,
         cfg: FsStallCollectorConfig,
     ) -> Result<Evidence, PodflowError> {
-        if let Some(client) = &self.client {
-            let raw = self
-                .collect_via_daemon_with_client(client, "fs_stall", None, &cfg.time_window)
-                .await?;
-            tokio::task::spawn_blocking(move || parse_fs_stall_collect_output(cfg, raw))
-                .await
-                .map_err(|_| PodflowError::internal("spawn_blocking failed"))?
-        } else if self.config.mode == CollectorMode::Auto
-            && self.config.fallback == CollectorFallback::InProcess
-            && self.config.allow_dev_mode
+        let manager = self.client.as_ref().ok_or_else(|| {
+            PodflowError::internal("collector client is not initialized for daemon mode")
+        })?;
+        let client = match manager.get_or_reconnect().await {
+            Ok(client) => client,
+            Err(_) if self.can_fallback_to_in_process() => {
+                return tokio::task::spawn_blocking(move || run_fs_stall_collect_poc(cfg))
+                    .await
+                    .map_err(|_| PodflowError::internal("spawn_blocking failed"))?;
+            }
+            Err(_) => return Err(Self::daemon_unavailable_error()),
+        };
+        let raw = match self
+            .collect_via_daemon_with_client(&client, "fs_stall", None, &cfg.time_window)
+            .await
         {
-            tokio::task::spawn_blocking(move || run_fs_stall_collect_poc(cfg))
-                .await
-                .map_err(|_| PodflowError::internal("spawn_blocking failed"))?
-        } else {
-            Err(PodflowError::PermissionError(
-                "Collector daemon unavailable and fallback not allowed".to_string(),
-            ))
-        }
+            Ok(raw) => raw,
+            Err(DaemonCollectError::Transport(_)) if self.can_fallback_to_in_process() => {
+                return tokio::task::spawn_blocking(move || run_fs_stall_collect_poc(cfg))
+                    .await
+                    .map_err(|_| PodflowError::internal("spawn_blocking failed"))?;
+            }
+            Err(error) => return Err(error.into_error()),
+        };
+        tokio::task::spawn_blocking(move || parse_fs_stall_collect_output(cfg, raw))
+            .await
+            .map_err(|_| PodflowError::internal("spawn_blocking failed"))?
     }
 
     #[cfg(not(feature = "collector-client"))]
@@ -367,18 +590,33 @@ impl CollectorRuntime {
     }
 
     #[cfg(feature = "collector-client")]
+    fn can_fallback_to_in_process(&self) -> bool {
+        self.config.mode == CollectorMode::Auto
+            && self.config.fallback == CollectorFallback::InProcess
+            && self.config.allow_dev_mode
+    }
+
+    #[cfg(feature = "collector-client")]
+    fn daemon_unavailable_error() -> PodflowError {
+        PodflowError::NetworkError(
+            "Collector daemon unavailable and fallback not allowed".to_string(),
+        )
+    }
+
+    #[cfg(feature = "collector-client")]
     async fn collect_via_daemon_with_client(
         &self,
-        client: &std::sync::Arc<crate::collector::collector_client::CollectorClientWrapper>,
+        client: &SharedCollectorClient,
         evidence_type: &str,
         target_pids: Option<&[u32]>,
         time_window: &TimeWindow,
-    ) -> Result<crate::collector::CollectorRawOutput, PodflowError> {
-        let script_path = script_path_for_evidence_type(evidence_type)?;
+    ) -> Result<crate::collector::CollectorRawOutput, DaemonCollectError> {
+        let script_path =
+            script_path_for_evidence_type(evidence_type).map_err(DaemonCollectError::Request)?;
         let duration_secs = duration_secs_from_window(time_window);
         let task_id = uuid::Uuid::new_v4().to_string();
         use crate::collector::collector_client::CollectorClientError;
-        let response = client
+        let response = match client
             .collect_bpftrace(
                 task_id.as_str(),
                 &script_path,
@@ -387,18 +625,42 @@ impl CollectorRuntime {
                 evidence_type,
             )
             .await
-            .map_err(|e| match e {
-                CollectorClientError::Timeout => {
-                    PodflowError::NetworkError(format!("daemon collect timed out: {}", e))
+        {
+            Ok(response) => {
+                if let Some(manager) = &self.client {
+                    manager.record_rpc_success(client);
                 }
-                CollectorClientError::DaemonUnavailable => {
-                    PodflowError::NotFound(format!("collector daemon unavailable: {}", e))
-                }
-                CollectorClientError::PermissionDenied(msg) => {
-                    PodflowError::PermissionError(format!("daemon collect denied: {}", msg))
-                }
-                _ => PodflowError::InternalError(format!("daemon collect failed: {}", e)),
-            })?;
+                response
+            }
+            Err(error) => {
+                let transport = self
+                    .client
+                    .as_ref()
+                    .is_some_and(|manager| manager.record_rpc_failure(client, &error));
+                let error = match error {
+                    CollectorClientError::Timeout => {
+                        PodflowError::NetworkError(format!("daemon collect timed out: {}", error))
+                    }
+                    CollectorClientError::DaemonUnavailable
+                    | CollectorClientError::ConnectionError(_) => PodflowError::NetworkError(
+                        format!("collector daemon unavailable: {}", error),
+                    ),
+                    CollectorClientError::PermissionDenied(msg) => {
+                        PodflowError::PermissionError(format!("daemon collect denied: {}", msg))
+                    }
+                    _ if transport => PodflowError::NetworkError(format!(
+                        "collector daemon transport failed: {}",
+                        error
+                    )),
+                    _ => PodflowError::InternalError(format!("daemon collect failed: {}", error)),
+                };
+                return Err(if transport {
+                    DaemonCollectError::Transport(error)
+                } else {
+                    DaemonCollectError::Request(error)
+                });
+            }
+        };
         Ok(crate::collector::collector_client::map_response_to_raw(
             response,
         ))
@@ -442,4 +704,40 @@ fn duration_secs_from_window(time_window: &TimeWindow) -> u64 {
 /// 检查 daemon socket 是否存在
 pub fn daemon_socket_exists(socket_path: &str) -> bool {
     Path::new(socket_path).exists()
+}
+
+#[cfg(all(test, feature = "collector-client"))]
+mod tests {
+    use super::*;
+    use crate::collector::collector_client::CollectorClientWrapper;
+
+    fn lazy_client() -> SharedCollectorClient {
+        std::sync::Arc::new(CollectorClientWrapper::new_lazy_for_test())
+    }
+
+    #[tokio::test]
+    async fn stale_invalidation_cannot_remove_replacement_client() {
+        let old_client = lazy_client();
+        let replacement = lazy_client();
+        let manager = ReconnectableCollectorClient::new(
+            "test.sock".to_string(),
+            Some(std::sync::Arc::clone(&old_client)),
+        );
+        manager.lock_state().client = Some(std::sync::Arc::clone(&replacement));
+
+        manager.invalidate(&old_client);
+        {
+            let state = manager.lock_state();
+            assert!(state
+                .client
+                .as_ref()
+                .is_some_and(|current| std::sync::Arc::ptr_eq(current, &replacement)));
+            assert!(state.last_failure.is_none());
+        }
+
+        manager.invalidate(&replacement);
+        let state = manager.lock_state();
+        assert!(state.client.is_none());
+        assert!(state.last_failure.is_some());
+    }
 }

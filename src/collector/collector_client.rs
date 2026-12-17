@@ -43,6 +43,50 @@ impl std::fmt::Display for CollectorClientError {
 
 impl std::error::Error for CollectorClientError {}
 
+impl CollectorClientError {
+    /// 是否需要丢弃当前 channel 并在后续请求中重连。
+    ///
+    /// NotFound、PermissionDenied 和 Timeout 都是请求级结果，不能让一个
+    /// 业务错误把仍健康的 daemon 连接标记为失效。tonic 对部分传输错误
+    /// 使用 Unknown/Internal，因此保留 Other 的传输错误文本识别。
+    pub fn is_transport_error(&self) -> bool {
+        match self {
+            Self::ConnectionError(_) | Self::DaemonUnavailable => true,
+            Self::Other(message) => {
+                let message = message.to_ascii_lowercase();
+                [
+                    "transport error",
+                    "error trying to connect",
+                    "connection closed",
+                    "connection reset",
+                    "broken pipe",
+                    "h2 protocol error",
+                    "connection error",
+                ]
+                .iter()
+                .any(|needle| message.contains(needle))
+            }
+            Self::PermissionDenied(_) | Self::Timeout => false,
+        }
+    }
+
+    /// Unknown/Internal may be either an application status or an HTTP/2
+    /// transport failure. Without a known transport message, the runtime uses
+    /// consecutive failures instead of discarding a healthy channel at once.
+    pub fn is_ambiguous_transport_error(&self) -> bool {
+        if self.is_transport_error() {
+            return false;
+        }
+        match self {
+            Self::Other(message) => message
+                .strip_prefix("gRPC error: status: ")
+                .and_then(|status| status.split(',').next())
+                .is_some_and(|code| matches!(code, "Unknown" | "Internal")),
+            _ => false,
+        }
+    }
+}
+
 impl From<tonic::Status> for CollectorClientError {
     fn from(status: tonic::Status) -> Self {
         match status.code() {
@@ -287,6 +331,17 @@ impl CollectorClientWrapper {
     pub fn socket_path(&self) -> &str {
         &self.socket_path
     }
+
+    /// Construct a lazy channel for runtime state-machine unit tests. No socket
+    /// connection is made until an RPC is attempted.
+    #[cfg(test)]
+    pub(crate) fn new_lazy_for_test() -> Self {
+        let channel = Endpoint::from_static("http://[::]:50051").connect_lazy();
+        Self {
+            socket_path: "test.sock".to_string(),
+            client: CollectorClient::new(channel),
+        }
+    }
 }
 
 /// 将 daemon 的 CollectResponse 映射为进程内统一的 CollectorRawOutput。
@@ -379,6 +434,37 @@ mod tests {
             }
             other => panic!("NotFound should be a resource error, got {:?}", other),
         }
+    }
+
+    #[test]
+    fn test_transport_error_classification_excludes_request_errors() {
+        assert!(CollectorClientError::DaemonUnavailable.is_transport_error());
+        assert!(CollectorClientError::ConnectionError("closed".to_string()).is_transport_error());
+        assert!(
+            CollectorClientError::from(tonic::Status::unknown("transport error"))
+                .is_transport_error()
+        );
+        assert!(!CollectorClientError::Timeout.is_transport_error());
+        assert!(!CollectorClientError::PermissionDenied("denied".to_string()).is_transport_error());
+        assert!(
+            !CollectorClientError::from(tonic::Status::not_found("missing")).is_transport_error()
+        );
+        assert!(
+            CollectorClientError::from(tonic::Status::unknown("ambiguous"))
+                .is_ambiguous_transport_error()
+        );
+        assert!(
+            CollectorClientError::from(tonic::Status::internal("ambiguous"))
+                .is_ambiguous_transport_error()
+        );
+        assert!(
+            !CollectorClientError::from(tonic::Status::unknown("transport error"))
+                .is_ambiguous_transport_error()
+        );
+        assert!(
+            !CollectorClientError::from(tonic::Status::not_found("missing"))
+                .is_ambiguous_transport_error()
+        );
     }
 
     fn make_response(
