@@ -246,6 +246,8 @@ impl OfficialNriAdapter {
             uid: pod.pod_uid,
             name: pod.pod_name,
             namespace: pod.namespace,
+            labels: pod.labels,
+            annotations: pod.annotations,
             ..Default::default()
         };
         self.cache_pod(&pod);
@@ -278,6 +280,8 @@ impl OfficialNriAdapter {
             pod_uid,
             pod_name: pod.name,
             namespace: pod.namespace,
+            labels: pod.labels,
+            annotations: pod.annotations,
             containers: vec![container_info(container, include_pid)],
         }));
     }
@@ -295,6 +299,8 @@ impl OfficialNriAdapter {
             pod_uid: uid,
             pod_name: pod.name.clone(),
             namespace: pod.namespace.clone(),
+            labels: pod.labels.clone(),
+            annotations: pod.annotations.clone(),
             containers: vec![],
         }));
     }
@@ -445,6 +451,8 @@ impl Plugin for OfficialNriAdapter {
                 pod_uid: pod_uid(&pod),
                 pod_name: pod.name,
                 namespace: pod.namespace,
+                labels: pod.labels,
+                annotations: pod.annotations,
                 containers: pod_containers,
             }))
             .await;
@@ -870,6 +878,7 @@ mod tests {
                     pids: vec![999],
                     ..Default::default()
                 }],
+                ..Default::default()
             }))
             .unwrap();
 
@@ -950,6 +959,7 @@ mod tests {
                         ..Default::default()
                     },
                 ],
+                ..Default::default()
             }))
             .unwrap();
 

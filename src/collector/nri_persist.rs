@@ -10,6 +10,7 @@
 
 use dashmap::DashMap;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -330,6 +331,10 @@ pub struct PodInfoRecord {
     pub pod_uid: String,
     pub pod_name: String,
     pub namespace: String,
+    #[serde(default)]
+    pub labels: HashMap<String, String>,
+    #[serde(default)]
+    pub annotations: HashMap<String, String>,
     pub containers: Vec<super::nri_mapping_v2::ContainerMapping>,
     pub version: u64, // 版本号
     pub updated_at_ms: i64,
@@ -341,6 +346,8 @@ impl From<super::nri_mapping_v2::PodInfo> for PodInfoRecord {
             pod_uid: pod.pod_uid,
             pod_name: pod.pod_name,
             namespace: pod.namespace,
+            labels: pod.labels,
+            annotations: pod.annotations,
             containers: pod.containers,
             version: 0,
             updated_at_ms: chrono::Utc::now().timestamp_millis(),
@@ -354,6 +361,10 @@ pub struct ContainerRecord {
     pub container_id: String,
     pub pod_uid: String,
     pub cgroup_ids: Vec<String>,
+    #[serde(default)]
+    pub labels: HashMap<String, String>,
+    #[serde(default)]
+    pub annotations: HashMap<String, String>,
     pub updated_at_ms: i64,
 }
 
@@ -363,6 +374,8 @@ impl From<super::nri_mapping_v2::ContainerMapping> for ContainerRecord {
             container_id: c.container_id,
             pod_uid: c.pod_uid,
             cgroup_ids: c.cgroup_ids,
+            labels: c.labels,
+            annotations: c.annotations,
             updated_at_ms: chrono::Utc::now().timestamp_millis(),
         }
     }
@@ -677,6 +690,8 @@ fn build_table_from_data(
                 container_id: container.container_id,
                 pod_uid: container.pod_uid,
                 cgroup_ids: container.cgroup_ids,
+                labels: container.labels,
+                annotations: container.annotations,
             },
         );
     }
@@ -713,6 +728,8 @@ fn build_table_from_data(
                 pod_uid: pod.pod_uid,
                 pod_name: pod.pod_name,
                 namespace: pod.namespace,
+                labels: pod.labels,
+                annotations: pod.annotations,
                 containers: pod.containers,
                 updated_at_ms: pod.updated_at_ms,
             },
@@ -786,4 +803,43 @@ pub fn start_snapshot_task(
             }
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_snapshot_without_metadata_restores_with_empty_maps() {
+        let pod: PodInfoRecord = serde_json::from_value(serde_json::json!({
+            "pod_uid": "legacy-pod",
+            "pod_name": "legacy",
+            "namespace": "default",
+            "containers": [{
+                "container_id": "legacy-container",
+                "pod_uid": "legacy-pod",
+                "cgroup_ids": ["/legacy-cgroup"]
+            }],
+            "version": 0,
+            "updated_at_ms": 1234
+        }))
+        .unwrap();
+        let container: ContainerRecord = serde_json::from_value(serde_json::json!({
+            "container_id": "legacy-container",
+            "pod_uid": "legacy-pod",
+            "cgroup_ids": ["/legacy-cgroup"],
+            "updated_at_ms": 1234
+        }))
+        .unwrap();
+
+        let table = build_table_from_data(vec![pod], vec![container], Vec::new(), Vec::new());
+        let (pod, containers) = table.get_pod_details("legacy-pod").unwrap();
+        assert!(pod.labels.is_empty());
+        assert!(pod.annotations.is_empty());
+        assert!(pod.containers[0].labels.is_empty());
+        assert!(pod.containers[0].annotations.is_empty());
+        assert!(containers[0].labels.is_empty());
+        assert!(containers[0].annotations.is_empty());
+        assert_eq!(table.container_count(), 1);
+    }
 }

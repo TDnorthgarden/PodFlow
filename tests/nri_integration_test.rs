@@ -5,6 +5,7 @@
 
 #[cfg(test)]
 mod nri_integration_tests {
+    use std::collections::HashMap;
     use std::sync::Arc;
     use std::time::Duration;
     use tempfile::TempDir;
@@ -85,6 +86,7 @@ mod nri_integration_tests {
                 pids: vec![12345, 12346],
                 ..Default::default()
             }],
+            ..Default::default()
         });
 
         let submit_result = nri_v3.try_submit_event(add_event);
@@ -220,6 +222,7 @@ mod nri_integration_tests {
                     pids: vec![(10000 + i) as u32],
                     ..Default::default()
                 }],
+                ..Default::default()
             });
 
             nri_v3.try_submit_event(event).unwrap();
@@ -298,10 +301,20 @@ mod nri_integration_tests {
             pod_uid: test_pod_uid.to_string(),
             pod_name: "persistence-test-app".to_string(),
             namespace: "persistence-test".to_string(),
+            labels: HashMap::from([("app".to_string(), "persistence".to_string())]),
+            annotations: HashMap::from([(
+                "example.io/pod-owner".to_string(),
+                "podflow".to_string(),
+            )]),
             containers: vec![NriContainerInfo {
                 container_id: "persistence-test-container".to_string(),
                 cgroup_ids: vec!["/kubepods/persistence-test-container".to_string()],
                 pids: vec![54321],
+                labels: HashMap::from([("tier".to_string(), "backend".to_string())]),
+                annotations: HashMap::from([(
+                    "example.io/container-owner".to_string(),
+                    "podflow".to_string(),
+                )]),
                 ..Default::default()
             }],
         });
@@ -334,8 +347,21 @@ mod nri_integration_tests {
 
         let (pod_info, containers) = recovered_details.unwrap();
         assert_eq!(pod_info.pod_name, "persistence-test-app");
+        assert_eq!(pod_info.labels.get("app").unwrap(), "persistence");
+        assert_eq!(
+            pod_info.annotations.get("example.io/pod-owner").unwrap(),
+            "podflow"
+        );
         assert_eq!(containers.len(), 1);
         assert_eq!(containers[0].container_id, "persistence-test-container");
+        assert_eq!(containers[0].labels.get("tier").unwrap(), "backend");
+        assert_eq!(
+            containers[0]
+                .annotations
+                .get("example.io/container-owner")
+                .unwrap(),
+            "podflow"
+        );
 
         nri_v3_2.shutdown().await;
     }
@@ -378,6 +404,7 @@ mod nri_integration_tests {
                 pids: vec![test_pid],
                 ..Default::default()
             }],
+            ..Default::default()
         });
 
         nri_v3.try_submit_event(event).unwrap();

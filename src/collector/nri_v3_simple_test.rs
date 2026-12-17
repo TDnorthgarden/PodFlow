@@ -29,6 +29,7 @@ mod tests {
                     pod_name: "test-pod".to_string(),
                     namespace: "default".to_string(),
                     containers: vec![],
+                    ..Default::default()
                 });
 
                 let submit_result = v3.try_submit_event(event);

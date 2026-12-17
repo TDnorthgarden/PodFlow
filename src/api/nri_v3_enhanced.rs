@@ -15,6 +15,7 @@ use axum::{
     Router,
 };
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 /// API 状态
@@ -55,6 +56,10 @@ pub struct EventRequest {
     pod_uid: String,
     pod_name: String,
     namespace: String,
+    #[serde(default)]
+    labels: HashMap<String, String>,
+    #[serde(default)]
+    annotations: HashMap<String, String>,
     containers: Vec<ContainerRequest>,
 }
 
@@ -63,6 +68,10 @@ pub struct ContainerRequest {
     container_id: String,
     cgroup_ids: Vec<String>,
     pids: Vec<u32>,
+    #[serde(default)]
+    labels: HashMap<String, String>,
+    #[serde(default)]
+    annotations: HashMap<String, String>,
 }
 
 /// 批量提交响应
@@ -156,6 +165,8 @@ async fn submit_batch_events(
                 container_id: c.container_id,
                 cgroup_ids: c.cgroup_ids,
                 pids: c.pids,
+                labels: c.labels,
+                annotations: c.annotations,
                 ..Default::default()
             })
             .collect();
@@ -164,6 +175,8 @@ async fn submit_batch_events(
             pod_uid: event_req.pod_uid,
             pod_name: event_req.pod_name,
             namespace: event_req.namespace,
+            labels: event_req.labels,
+            annotations: event_req.annotations,
             containers,
         });
 

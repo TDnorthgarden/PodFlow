@@ -24,6 +24,7 @@ mod tests {
             pod_name: pod_name.to_string(),
             namespace: "default".to_string(),
             containers: vec![],
+            ..Default::default()
         })
     }
 
@@ -39,6 +40,7 @@ mod tests {
                 pids: vec![1001],
                 ..Default::default()
             }],
+            ..Default::default()
         })
     }
 
@@ -302,6 +304,7 @@ mod tests {
                     ..Default::default()
                 },
             ],
+            ..Default::default()
         });
         table.update_from_nri(add_event).unwrap();
         assert_eq!(table.container_count(), 2);
@@ -334,6 +337,7 @@ mod tests {
                 pids: vec![12345],
                 ..Default::default()
             }],
+            ..Default::default()
         });
         table.update_from_nri(event).unwrap();
 

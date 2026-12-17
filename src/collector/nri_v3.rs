@@ -540,6 +540,7 @@ mod tests {
                 pids: vec![1234],
                 ..Default::default()
             }],
+            ..Default::default()
         });
 
         nri.submit_event(event)
@@ -646,6 +647,7 @@ mod tests {
             pod_name: "shutdown-test".to_string(),
             namespace: "default".to_string(),
             containers: vec![],
+            ..Default::default()
         });
         nri.submit_event(event).await.unwrap();
 

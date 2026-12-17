@@ -147,6 +147,7 @@ impl FaultInjectionTestSuite {
                     pids: vec![20000 + i as u32],
                     ..Default::default()
                 }],
+                ..Default::default()
             };
 
             self.nri_table.update_from_nri(NriEvent::AddOrUpdate(pod))?;

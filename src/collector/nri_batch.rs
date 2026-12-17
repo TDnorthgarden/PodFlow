@@ -611,6 +611,7 @@ mod tests {
                     pids: vec![1000 + i as u32],
                     ..Default::default()
                 }],
+                ..Default::default()
             });
 
             processor.submit(event).await.unwrap();
@@ -651,6 +652,7 @@ mod tests {
                 pod_name: format!("test-{}", i),
                 namespace: "default".to_string(),
                 containers: vec![],
+                ..Default::default()
             });
             processor.submit(event).await.unwrap();
         }
@@ -715,6 +717,7 @@ mod tests {
                 pod_name: format!("test-{}", i),
                 namespace: "default".to_string(),
                 containers: vec![],
+                ..Default::default()
             });
             processor.try_submit(event).unwrap();
         }
@@ -744,6 +747,7 @@ mod tests {
                 pod_name: format!("test-{}", i),
                 namespace: "default".to_string(),
                 containers: vec![],
+                ..Default::default()
             });
             processor.try_submit(event).unwrap();
         }
@@ -780,6 +784,7 @@ mod tests {
                 pod_name: "test-0".to_string(),
                 namespace: "default".to_string(),
                 containers: vec![],
+                ..Default::default()
             }),
             received_at_ms: 0,
             _permit: None,
@@ -825,6 +830,7 @@ mod tests {
                 pod_name: format!("test-{}", i),
                 namespace: "default".to_string(),
                 containers: vec![],
+                ..Default::default()
             });
             processor.try_submit(event).unwrap();
         }
@@ -878,6 +884,7 @@ mod tests {
                 pod_name: format!("test-{}", i),
                 namespace: "default".to_string(),
                 containers: vec![],
+                ..Default::default()
             });
             processor.try_submit(event).unwrap();
         }
@@ -888,6 +895,7 @@ mod tests {
             pod_name: "test-2".to_string(),
             namespace: "default".to_string(),
             containers: vec![],
+            ..Default::default()
         });
         assert!(matches!(
             processor.try_submit(event),

@@ -46,6 +46,7 @@ fn create_test_nri_table() -> Arc<NriMappingTableV2> {
             pids: vec![12345],
             ..Default::default()
         }],
+        ..Default::default()
     };
 
     nri_table

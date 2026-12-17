@@ -135,12 +135,22 @@ async fn test_nri_webhook_add_event() {
                 "container_name": "main",
                 "cgroup_ids": ["cgroup-nri-001"],
                 "pids": [1001, 1002],
-                "runtime": "runc"
+                "runtime": "runc",
+                "labels": {
+                    "app": "test-app",
+                    "tier": "backend"
+                },
+                "annotations": {
+                    "example.io/container-owner": "podflow"
+                }
             }
         ],
         "node_name": "node-1",
         "labels": {
             "app": "test-app"
+        },
+        "annotations": {
+            "example.io/pod-owner": "podflow"
         }
     });
 
@@ -152,7 +162,7 @@ async fn test_nri_webhook_add_event() {
         .unwrap();
 
     // 发送请求
-    let response = app.oneshot(request).await.unwrap();
+    let response = app.clone().oneshot(request).await.unwrap();
 
     // 验证响应
     assert_eq!(response.status(), StatusCode::OK);
@@ -172,6 +182,129 @@ async fn test_nri_webhook_add_event() {
     wait_for(|| nri_v3.table().pod_count() == 1 && nri_v3.table().container_count() == 1).await;
     assert_eq!(nri_v3.table().pod_count(), 1);
     assert_eq!(nri_v3.table().container_count(), 1);
+
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/v1/nri/pods/nri-test-pod-001")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(json["labels"]["app"], "test-app");
+    assert_eq!(json["annotations"]["example.io/pod-owner"], "podflow");
+    assert_eq!(json["containers"][0]["labels"]["tier"], "backend");
+    assert_eq!(
+        json["containers"][0]["annotations"]["example.io/container-owner"],
+        "podflow"
+    );
+
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/v1/nri/pods")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert!(json["pods"][0].get("labels").is_none());
+    assert!(json["pods"][0].get("annotations").is_none());
+
+    let response = app
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/v1/nri/pods?include_metadata=true")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(json["pods"][0]["labels"]["app"], "test-app");
+    assert_eq!(
+        json["pods"][0]["annotations"]["example.io/pod-owner"],
+        "podflow"
+    );
+}
+
+#[tokio::test]
+async fn test_nri_webhook_omits_empty_metadata_from_api_response() {
+    let nri_v3 = Arc::new(
+        NriV3::new(NriV3Config {
+            enable_persistence: false,
+            ..Default::default()
+        })
+        .await
+        .unwrap(),
+    );
+    let app = nri_router(Arc::clone(&nri_v3));
+    let request_body = serde_json::json!({
+        "event_type": "ADD",
+        "pod_uid": "pod-without-metadata",
+        "pod_name": "plain-pod",
+        "namespace": "default",
+        "containers": [{
+            "container_id": "plain-container",
+            "cgroup_ids": ["plain-cgroup"],
+            "pids": []
+        }]
+    });
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/nri/events")
+                .header("Content-Type", "application/json")
+                .body(Body::from(request_body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    nri_v3.flush().await;
+    wait_for(|| nri_v3.table().pod_count() == 1).await;
+
+    let response = app
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/v1/nri/pods/pod-without-metadata")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert!(json.get("labels").is_none());
+    assert!(json.get("annotations").is_none());
+    assert!(json["containers"][0].get("labels").is_none());
+    assert!(json["containers"][0].get("annotations").is_none());
 }
 
 /// 测试 NRI Webhook 端点 - DELETE 事件
@@ -199,6 +332,7 @@ async fn test_nri_webhook_delete_event() {
             pids: vec![2001],
             ..Default::default()
         }],
+        ..Default::default()
     };
     nri_table
         .update_from_nri(NriEvent::AddOrUpdate(add_event))
@@ -385,6 +519,7 @@ async fn test_nri_mapping_query() {
             pids: vec![1001, 1002],
             ..Default::default()
         }],
+        ..Default::default()
     };
 
     let pod2 = NriPodEvent {
@@ -397,6 +532,7 @@ async fn test_nri_mapping_query() {
             pids: vec![2001, 2002],
             ..Default::default()
         }],
+        ..Default::default()
     };
 
     nri_table
@@ -452,6 +588,7 @@ async fn test_nri_mapping_in_diagnosis() {
             pids: vec![1234],
             ..Default::default()
         }],
+        ..Default::default()
     };
     nri_table
         .update_from_nri(NriEvent::AddOrUpdate(pod))

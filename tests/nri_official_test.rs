@@ -5,6 +5,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use axum::body::Body;
+use axum::http::{Request, StatusCode};
+use podflow::api::nri::router as nri_router;
 use podflow::collector::nri_batch::BatchProcessorConfig;
 use podflow::collector::nri_mapping_v2::NriEvent;
 use podflow::collector::nri_official::api::{
@@ -19,6 +22,7 @@ use tokio::net::UnixListener;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio::time::{timeout, Instant};
+use tower::util::ServiceExt;
 use ttrpc::r#async::transport::{Listener, Socket};
 use ttrpc::r#async::{Client, Server, TtrpcContext};
 
@@ -247,7 +251,13 @@ async fn official_ttrpc_lifecycle_pipeline_and_reconnect_reconciliation() {
         .expect("Configure RPC failed");
     assert_eq!(configure.events, 0, "zero subscribes to all NRI events");
 
-    let pod_a = pod("sandbox-a", "uid-a", "pod-a");
+    let mut pod_a = pod("sandbox-a", "uid-a", "pod-a");
+    pod_a
+        .labels
+        .insert("app".to_string(), "official-pod".to_string());
+    pod_a
+        .annotations
+        .insert("example.io/pod-owner".to_string(), "podflow".to_string());
     let pod_b = pod("sandbox-b", "uid-b", "pod-b");
     let container_a = container("container-a", "sandbox-a", 101, "/kubepods/uid-a/a");
     let container_b = container("container-b", "sandbox-b", 202, "/kubepods/uid-b/b");
@@ -274,6 +284,9 @@ async fn official_ttrpc_lifecycle_pipeline_and_reconnect_reconciliation() {
     assert_eq!(container_mapping.pod_uid, "uid-a");
     let (container_mapping, _) = table.get_container_details("container-b").unwrap();
     assert_eq!(container_mapping.pod_uid, "uid-b");
+    let (pod_mapping, _) = table.get_pod_details("uid-a").unwrap();
+    assert_eq!(pod_mapping.labels, pod_a.labels);
+    assert_eq!(pod_mapping.annotations, pod_a.annotations);
 
     let initial_events: Vec<_> = observed
         .lock()
@@ -330,6 +343,8 @@ async fn official_ttrpc_lifecycle_pipeline_and_reconnect_reconciliation() {
     let (container_mapping, cgroups) = table.get_container_details("container-created").unwrap();
     assert_eq!(container_mapping.pod_uid, "uid-a");
     assert_eq!(container_mapping.cgroup_ids, ["/kubepods/uid-a/created"]);
+    assert_eq!(container_mapping.labels, created.labels);
+    assert_eq!(container_mapping.annotations, created.annotations);
     assert_eq!(cgroups.len(), 1);
     assert_eq!(cgroups[0].cgroup_id, "/kubepods/uid-a/created");
     assert_eq!(cgroups[0].pids, [4343]);
@@ -338,6 +353,37 @@ async fn official_ttrpc_lifecycle_pipeline_and_reconnect_reconciliation() {
     assert_eq!(created_event.pids, [4343]);
     assert_eq!(created_event.labels, created.labels);
     assert_eq!(created_event.annotations, created.annotations);
+
+    let response = nri_router(Arc::clone(&nri_v3))
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/v1/nri/pods/uid-a")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .expect("query official NRI metadata through HTTP API");
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(json["labels"]["app"], "official-pod");
+    assert_eq!(json["annotations"]["example.io/pod-owner"], "podflow");
+    let containers = json["containers"].as_array().unwrap();
+    let created_json = containers
+        .iter()
+        .find(|container| container["container_id"] == "container-created")
+        .unwrap();
+    assert_eq!(created_json["labels"]["app"], "official-integration");
+    assert_eq!(created_json["annotations"]["example.io/owner"], "podflow");
+    let initial_json = containers
+        .iter()
+        .find(|container| container["container_id"] == "container-a")
+        .unwrap();
+    assert!(initial_json.get("labels").is_none());
+    assert!(initial_json.get("annotations").is_none());
 
     // 3. StopContainer withdraws PID attribution but does not delete the container.
     session

@@ -31,6 +31,7 @@ mod containerd_nri_integration_tests {
                 pids: vec![],
                 ..Default::default()
             }],
+            ..Default::default()
         })
     }
 
@@ -56,6 +57,7 @@ mod containerd_nri_integration_tests {
             pod_name: pod_name.to_string(),
             namespace: namespace.to_string(),
             containers,
+            ..Default::default()
         })
     }
 
@@ -410,11 +412,23 @@ mod containerd_nri_integration_tests {
                     "pod_uid": "api-test-pod",
                     "pod_name": "api-test-app",
                     "namespace": "default",
+                    "labels": {
+                        "app": "v3-api"
+                    },
+                    "annotations": {
+                        "example.io/pod-owner": "podflow"
+                    },
                     "containers": [
                         {
                             "container_id": "api-container-1",
                             "cgroup_ids": ["api-cgroup-1"],
-                            "pids": []
+                            "pids": [],
+                            "labels": {
+                                "tier": "backend"
+                            },
+                            "annotations": {
+                                "example.io/container-owner": "podflow"
+                            }
                         }
                     ]
                 }
@@ -428,7 +442,7 @@ mod containerd_nri_integration_tests {
             .body(Body::from(body.to_string()))
             .unwrap();
 
-        let response = app.oneshot(request).await.unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
         assert_eq!(response.status(), StatusCode::OK);
 
         // 4. 验证批量提交结果
@@ -445,6 +459,32 @@ mod containerd_nri_integration_tests {
 
         // 6. 验证映射表已更新
         assert_eq!(nri_v3.table().pod_count(), 1);
+
+        let request = Request::builder()
+            .method("GET")
+            .uri("/api/v3/nri/pod")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                serde_json::json!({"pod_uid": "api-test-pod"}).to_string(),
+            ))
+            .unwrap();
+        let response = app.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["found"], true);
+        assert_eq!(json["pod"]["labels"]["app"], "v3-api");
+        assert_eq!(
+            json["pod"]["annotations"]["example.io/pod-owner"],
+            "podflow"
+        );
+        assert_eq!(json["containers"][0]["labels"]["tier"], "backend");
+        assert_eq!(
+            json["containers"][0]["annotations"]["example.io/container-owner"],
+            "podflow"
+        );
 
         // 后台任务随测试运行结束自动终止
     }

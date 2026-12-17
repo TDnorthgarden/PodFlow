@@ -264,6 +264,7 @@ impl K8sE2ETestSuite {
                             pod_name: name.clone(),
                             namespace: self.config.namespace.clone(),
                             containers,
+                            ..Default::default()
                         };
 
                         // 更新 NRI 映射表

@@ -898,6 +898,8 @@ impl ContainerdNriPlugin {
             pod_uid: pod.pod_uid.clone(),
             pod_name: pod.name.clone(),
             namespace: pod.namespace.clone(),
+            labels: pod.labels.clone(),
+            annotations: pod.annotations.clone(),
             containers,
         }
     }
@@ -945,6 +947,8 @@ impl ContainerdNriPlugin {
             container_id: container.container_id.clone(),
             cgroup_ids,
             pids,
+            labels: container.labels.clone(),
+            annotations: container.annotations.clone(),
             ..Default::default()
         }
     }
@@ -962,6 +966,8 @@ impl ContainerdNriPlugin {
             pod_uid: pod.pod_uid.clone(),
             pod_name: pod.name.clone(),
             namespace: pod.namespace.clone(),
+            labels: pod.labels.clone(),
+            annotations: pod.annotations.clone(),
             containers: vec![container_info],
         };
 
@@ -1043,6 +1049,8 @@ impl Plugin for ContainerdNriPlugin {
                 pod_uid: pod.pod_uid.clone(),
                 pod_name: pod.name.clone(),
                 namespace: pod.namespace.clone(),
+                labels: pod.labels.clone(),
+                annotations: pod.annotations.clone(),
                 containers,
             };
             if let Err(e) = self.event_tx.try_send(NriEvent::AddOrUpdate(pod_event)) {
@@ -1057,6 +1065,7 @@ impl Plugin for ContainerdNriPlugin {
                 pod_name: "".to_string(),
                 namespace: "".to_string(),
                 containers,
+                ..Default::default()
             };
             if let Err(e) = self.event_tx.try_send(NriEvent::AddOrUpdate(pod_event)) {
                 warn!(

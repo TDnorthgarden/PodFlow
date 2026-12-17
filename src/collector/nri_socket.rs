@@ -252,6 +252,7 @@ fn parse_nri_frame(data: &[u8]) -> Result<Vec<NriEvent>, String> {
                     pod_name: frame_event.pod_name,
                     namespace: frame_event.namespace,
                     containers,
+                    ..Default::default()
                 })
             }
             "DELETE" | "Delete" => NriEvent::Delete {

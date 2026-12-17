@@ -8,6 +8,7 @@ use axum::{
     Router,
 };
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::collector::nri_mapping_v2::{NriContainerInfo, NriEvent, NriPodEvent};
@@ -62,6 +63,28 @@ pub struct NriContainerRequest {
     /// 容器状态（podflow-adapter 发送的字段）
     #[serde(default)]
     pub state: Option<String>,
+    /// 容器标签（可选）
+    #[serde(default)]
+    pub labels: Option<serde_json::Map<String, serde_json::Value>>,
+    /// 容器注解（可选）
+    #[serde(default)]
+    pub annotations: Option<serde_json::Map<String, serde_json::Value>>,
+}
+
+fn json_metadata(
+    metadata: Option<serde_json::Map<String, serde_json::Value>>,
+) -> HashMap<String, String> {
+    metadata
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(key, value)| {
+            let value = match value {
+                serde_json::Value::String(value) => value,
+                other => other.to_string(),
+            };
+            (key, value)
+        })
+        .collect()
 }
 
 /// NRI 事件响应
@@ -116,6 +139,8 @@ async fn nri_event_handler(
             container_id: c.container_id,
             cgroup_ids: c.cgroup_ids,
             pids: c.pids.unwrap_or_default(),
+            labels: json_metadata(c.labels),
+            annotations: json_metadata(c.annotations),
             ..Default::default()
         })
         .collect();
@@ -125,6 +150,8 @@ async fn nri_event_handler(
             pod_uid: req.pod_uid.clone(),
             pod_name: req.pod_name,
             namespace: req.namespace,
+            labels: json_metadata(req.labels),
+            annotations: json_metadata(req.annotations),
             containers,
         }),
         "DELETE" | "Delete" => NriEvent::Delete {
@@ -201,6 +228,10 @@ pub struct PodSummary {
     pub pod_uid: String,
     pub pod_name: String,
     pub namespace: String,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub labels: HashMap<String, String>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub annotations: HashMap<String, String>,
     pub container_count: usize,
 }
 
@@ -210,6 +241,10 @@ pub struct PodDetailResponse {
     pub pod_uid: String,
     pub pod_name: String,
     pub namespace: String,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub labels: HashMap<String, String>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub annotations: HashMap<String, String>,
     pub containers: Vec<ContainerDetail>,
 }
 
@@ -218,6 +253,17 @@ pub struct PodDetailResponse {
 pub struct ContainerDetail {
     pub container_id: String,
     pub cgroup_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub labels: HashMap<String, String>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub annotations: HashMap<String, String>,
+}
+
+/// Pod 列表查询参数。元数据默认省略，避免大列表响应膨胀和注解泄露。
+#[derive(Debug, Default, Deserialize)]
+pub struct PodListQuery {
+    #[serde(default)]
+    pub include_metadata: bool,
 }
 
 /// Pod搜索查询参数
@@ -229,20 +275,41 @@ pub struct PodSearchQuery {
     pub name: Option<String>,
     /// 命名空间
     pub namespace: Option<String>,
+    /// 显式请求 labels/annotations；详情接口始终保留已限长的元数据。
+    #[serde(default)]
+    pub include_metadata: bool,
+}
+
+fn pod_summary(
+    pod: crate::collector::nri_mapping_v2::PodInfo,
+    include_metadata: bool,
+) -> PodSummary {
+    let container_count = pod.containers.len();
+    let (labels, annotations) = if include_metadata {
+        (pod.labels, pod.annotations)
+    } else {
+        (HashMap::new(), HashMap::new())
+    };
+    PodSummary {
+        pod_uid: pod.pod_uid,
+        pod_name: pod.pod_name,
+        namespace: pod.namespace,
+        labels,
+        annotations,
+        container_count,
+    }
 }
 
 /// 列出所有Pod
-async fn list_pods_handler(State(nri_v3): State<Arc<NriV3>>) -> Json<PodListResponse> {
+async fn list_pods_handler(
+    State(nri_v3): State<Arc<NriV3>>,
+    Query(query): Query<PodListQuery>,
+) -> Json<PodListResponse> {
     let table = nri_v3.table();
     let pods = table.list_all_pods();
     let summaries: Vec<PodSummary> = pods
         .into_iter()
-        .map(|pod| PodSummary {
-            pod_uid: pod.pod_uid,
-            pod_name: pod.pod_name,
-            namespace: pod.namespace,
-            container_count: pod.containers.len(),
-        })
+        .map(|pod| pod_summary(pod, query.include_metadata))
         .collect();
 
     Json(PodListResponse {
@@ -286,12 +353,7 @@ async fn search_pods_handler(
 
     let summaries: Vec<PodSummary> = pods
         .into_iter()
-        .map(|pod| PodSummary {
-            pod_uid: pod.pod_uid.clone(),
-            pod_name: pod.pod_name,
-            namespace: pod.namespace,
-            container_count: pod.containers.len(),
-        })
+        .map(|pod| pod_summary(pod, query.include_metadata))
         .collect();
 
     Json(PodListResponse {
@@ -315,6 +377,8 @@ async fn get_pod_handler(
         .map(|c| ContainerDetail {
             container_id: c.container_id,
             cgroup_ids: c.cgroup_ids,
+            labels: c.labels,
+            annotations: c.annotations,
         })
         .collect();
 
@@ -322,6 +386,8 @@ async fn get_pod_handler(
         pod_uid: pod.pod_uid,
         pod_name: pod.pod_name,
         namespace: pod.namespace,
+        labels: pod.labels,
+        annotations: pod.annotations,
         containers: container_details,
     }))
 }
@@ -346,6 +412,7 @@ mod tests {
                 pids: vec![1001, 1002],
                 ..Default::default()
             }],
+            ..Default::default()
         };
 
         nri_table

@@ -219,6 +219,7 @@ impl NriGrpcService {
                         pod_name: pod.pod_name.clone(),
                         namespace: pod.namespace.clone(),
                         containers,
+                        ..Default::default()
                     })
                 })
             }
@@ -274,6 +275,8 @@ impl NriGrpcService {
                         container_id: container.container_id.clone(),
                         pod_uid: pod_uid.to_string(),
                         cgroup_ids: extract_cgroup_ids(&container.linux),
+                        labels: Default::default(),
+                        annotations: Default::default(),
                     });
             }
 
@@ -281,6 +284,8 @@ impl NriGrpcService {
                 pod_uid: pod.pod_uid,
                 pod_name: pod.pod_name,
                 namespace: pod.namespace,
+                labels: pod.labels,
+                annotations: pod.annotations,
                 containers: pod
                     .containers
                     .iter()
@@ -288,6 +293,8 @@ impl NriGrpcService {
                         container_id: c.container_id.clone(),
                         cgroup_ids: c.cgroup_ids.clone(),
                         pids: vec![],
+                        labels: c.labels.clone(),
+                        annotations: c.annotations.clone(),
                         ..Default::default()
                     })
                     .collect(),
@@ -312,6 +319,8 @@ impl NriGrpcService {
                     pod_uid: pod.pod_uid,
                     pod_name: pod.pod_name,
                     namespace: pod.namespace,
+                    labels: pod.labels,
+                    annotations: pod.annotations,
                     containers: pod
                         .containers
                         .iter()
@@ -319,6 +328,8 @@ impl NriGrpcService {
                             container_id: c.container_id.clone(),
                             cgroup_ids: c.cgroup_ids.clone(),
                             pids: vec![],
+                            labels: c.labels.clone(),
+                            annotations: c.annotations.clone(),
                             ..Default::default()
                         })
                         .collect(),

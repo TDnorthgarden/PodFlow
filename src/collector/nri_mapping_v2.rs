@@ -10,12 +10,22 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicI64, Ordering};
 
+const MAX_METADATA_KEY_BYTES: usize = 512;
+const MAX_METADATA_VALUE_BYTES: usize = 4 * 1024;
+const MAX_METADATA_TOTAL_BYTES: usize = 16 * 1024;
+const METADATA_TRUNCATION_MARKER: &str = "...[truncated]";
+const LAST_APPLIED_CONFIGURATION_KEY: &str = "kubectl.kubernetes.io/last-applied-configuration";
+
 /// Pod 信息
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PodInfo {
     pub pod_uid: String,
     pub pod_name: String,
     pub namespace: String,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub labels: HashMap<String, String>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub annotations: HashMap<String, String>,
     pub containers: Vec<ContainerMapping>,
     /// 最后更新时间（毫秒时间戳），用于过期检测
     #[serde(default)]
@@ -28,6 +38,10 @@ pub struct ContainerMapping {
     pub container_id: String,
     pub pod_uid: String,
     pub cgroup_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub labels: HashMap<String, String>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub annotations: HashMap<String, String>,
 }
 
 /// cgroup 映射信息
@@ -112,11 +126,13 @@ pub enum NriEvent {
 }
 
 /// NRI Pod 事件详情
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct NriPodEvent {
     pub pod_uid: String,
     pub pod_name: String,
     pub namespace: String,
+    pub labels: HashMap<String, String>,
+    pub annotations: HashMap<String, String>,
     pub containers: Vec<NriContainerInfo>,
 }
 
@@ -134,6 +150,54 @@ pub struct NriContainerInfo {
     /// An absent PID in ordinary updates is not proof that a container stopped.
     #[serde(skip)]
     pub clear_pids: bool,
+}
+
+fn truncate_metadata_value(value: &str) -> String {
+    if value.len() <= MAX_METADATA_VALUE_BYTES {
+        return value.to_string();
+    }
+
+    let mut end = MAX_METADATA_VALUE_BYTES - METADATA_TRUNCATION_MARKER.len();
+    while !value.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut truncated = String::with_capacity(end + METADATA_TRUNCATION_MARKER.len());
+    truncated.push_str(&value[..end]);
+    truncated.push_str(METADATA_TRUNCATION_MARKER);
+    truncated
+}
+
+fn bound_metadata_map(metadata: &mut HashMap<String, String>, remaining_bytes: &mut usize) {
+    // HashMap iteration order is random. Sorting makes the retained subset stable
+    // when the combined metadata budget is exhausted.
+    let mut entries: Vec<_> = std::mem::take(metadata).into_iter().collect();
+    entries.sort_by(|left, right| left.0.cmp(&right.0));
+
+    for (key, value) in entries {
+        if key == LAST_APPLIED_CONFIGURATION_KEY || key.len() > MAX_METADATA_KEY_BYTES {
+            continue;
+        }
+        let value = truncate_metadata_value(&value);
+        let entry_bytes = key.len().saturating_add(value.len());
+        if entry_bytes > *remaining_bytes {
+            continue;
+        }
+        *remaining_bytes -= entry_bytes;
+        metadata.insert(key, value);
+    }
+}
+
+fn bound_metadata(labels: &mut HashMap<String, String>, annotations: &mut HashMap<String, String>) {
+    let mut remaining_bytes = MAX_METADATA_TOTAL_BYTES;
+    bound_metadata_map(labels, &mut remaining_bytes);
+    bound_metadata_map(annotations, &mut remaining_bytes);
+}
+
+fn bound_event_metadata(event: &mut NriPodEvent) {
+    bound_metadata(&mut event.labels, &mut event.annotations);
+    for container in &mut event.containers {
+        bound_metadata(&mut container.labels, &mut container.annotations);
+    }
 }
 
 /// 归属错误类型
@@ -232,7 +296,11 @@ impl NriMappingTableV2 {
     }
 
     /// 处理 Add/Update 事件（V2 无锁实现，支持容器合并）
-    fn handle_add_or_update(&self, event: NriPodEvent) -> Result<(), AttributionError> {
+    fn handle_add_or_update(&self, mut event: NriPodEvent) -> Result<(), AttributionError> {
+        // Bound metadata once at the storage boundary so every index retains the
+        // same sanitized copy. The budget is per Pod and per container, across
+        // labels and annotations combined.
+        bound_event_metadata(&mut event);
         let now = chrono::Utc::now().timestamp_millis();
 
         // 构建事件中的容器集合（用于合并过滤）
@@ -250,6 +318,8 @@ impl NriMappingTableV2 {
                 container_id: c.container_id.clone(),
                 pod_uid: event.pod_uid.clone(),
                 cgroup_ids: c.cgroup_ids.clone(),
+                labels: c.labels.clone(),
+                annotations: c.annotations.clone(),
             })
             .collect();
 
@@ -270,6 +340,8 @@ impl NriMappingTableV2 {
                     .extend(event_container_mappings.iter().cloned());
                 existing.pod_name = event.pod_name.clone();
                 existing.namespace = event.namespace.clone();
+                existing.labels = event.labels.clone();
+                existing.annotations = event.annotations.clone();
                 existing.updated_at_ms = now;
                 tracing::debug!(
                     "[NriMapping] Merged pod {}: {} existing + {} event = {} total containers",
@@ -284,6 +356,8 @@ impl NriMappingTableV2 {
                     pod_uid: event.pod_uid.clone(),
                     pod_name: event.pod_name.clone(),
                     namespace: event.namespace.clone(),
+                    labels: event.labels.clone(),
+                    annotations: event.annotations.clone(),
                     containers: event_container_mappings.clone(),
                     updated_at_ms: now,
                 };
@@ -369,6 +443,8 @@ impl NriMappingTableV2 {
                     container_id: container.container_id.clone(),
                     pod_uid: event.pod_uid.clone(),
                     cgroup_ids: container.cgroup_ids.clone(),
+                    labels: container.labels.clone(),
+                    annotations: container.annotations.clone(),
                 },
             );
 
@@ -780,6 +856,7 @@ mod tests {
                 clear_pids,
                 ..Default::default()
             }],
+            ..Default::default()
         })
     }
 
@@ -893,5 +970,139 @@ mod tests {
         assert_eq!(table.pid_count(), 2);
         assert!(table.resolve_attribution(None, None, Some(1001)).is_ok());
         assert!(table.resolve_attribution(None, None, Some(1002)).is_ok());
+    }
+
+    #[test]
+    fn pod_and_container_metadata_is_stored_and_queryable() {
+        let table = NriMappingTableV2::new();
+        let pod_labels = HashMap::from([("app".to_string(), "demo".to_string())]);
+        let pod_annotations =
+            HashMap::from([("example.io/pod-owner".to_string(), "podflow".to_string())]);
+        let container_labels = HashMap::from([("tier".to_string(), "backend".to_string())]);
+        let container_annotations = HashMap::from([(
+            "example.io/container-owner".to_string(),
+            "podflow".to_string(),
+        )]);
+
+        table
+            .update_from_nri(NriEvent::AddOrUpdate(NriPodEvent {
+                pod_uid: "metadata-pod".to_string(),
+                pod_name: "metadata-demo".to_string(),
+                namespace: "default".to_string(),
+                labels: pod_labels.clone(),
+                annotations: pod_annotations.clone(),
+                containers: vec![NriContainerInfo {
+                    container_id: "metadata-container".to_string(),
+                    cgroup_ids: vec!["/metadata-cgroup".to_string()],
+                    labels: container_labels.clone(),
+                    annotations: container_annotations.clone(),
+                    ..Default::default()
+                }],
+            }))
+            .unwrap();
+
+        let (pod, containers) = table.get_pod_details("metadata-pod").unwrap();
+        assert_eq!(pod.labels, pod_labels);
+        assert_eq!(pod.annotations, pod_annotations);
+        assert_eq!(pod.containers[0].labels, container_labels);
+        assert_eq!(pod.containers[0].annotations, container_annotations);
+        assert_eq!(containers[0].labels, container_labels);
+        assert_eq!(containers[0].annotations, container_annotations);
+
+        let (container, _) = table.get_container_details("metadata-container").unwrap();
+        assert_eq!(container.labels, container_labels);
+        assert_eq!(container.annotations, container_annotations);
+        assert_eq!(table.list_all_pods()[0].labels, pod_labels);
+    }
+
+    #[test]
+    fn metadata_is_bounded_at_storage_boundary() {
+        let table = NriMappingTableV2::new();
+        let oversized_value = format!(
+            "{}é{}",
+            "x".repeat(MAX_METADATA_VALUE_BYTES - METADATA_TRUNCATION_MARKER.len() - 1),
+            "y".repeat(32)
+        );
+        let pod_labels = HashMap::from([
+            ("app".to_string(), "demo".to_string()),
+            ("oversized".to_string(), oversized_value),
+            (
+                LAST_APPLIED_CONFIGURATION_KEY.to_string(),
+                "must-not-be-retained".to_string(),
+            ),
+            ("k".repeat(MAX_METADATA_KEY_BYTES + 1), "drop".to_string()),
+        ]);
+        let container_annotations = (0..8)
+            .map(|index| {
+                (
+                    format!("example.io/annotation-{index:02}"),
+                    "z".repeat(MAX_METADATA_VALUE_BYTES),
+                )
+            })
+            .collect::<HashMap<_, _>>();
+
+        table
+            .update_from_nri(NriEvent::AddOrUpdate(NriPodEvent {
+                pod_uid: "bounded-metadata-pod".to_string(),
+                pod_name: "bounded-metadata".to_string(),
+                namespace: "default".to_string(),
+                labels: pod_labels,
+                annotations: HashMap::new(),
+                containers: vec![NriContainerInfo {
+                    container_id: "bounded-metadata-container".to_string(),
+                    cgroup_ids: vec!["/bounded-metadata-cgroup".to_string()],
+                    annotations: container_annotations,
+                    ..Default::default()
+                }],
+            }))
+            .unwrap();
+
+        let (pod, _) = table.get_pod_details("bounded-metadata-pod").unwrap();
+        assert!(!pod.labels.contains_key(LAST_APPLIED_CONFIGURATION_KEY));
+        assert!(!pod
+            .labels
+            .keys()
+            .any(|key| key.len() > MAX_METADATA_KEY_BYTES));
+        let truncated = &pod.labels["oversized"];
+        assert!(truncated.len() <= MAX_METADATA_VALUE_BYTES);
+        assert!(truncated.ends_with(METADATA_TRUNCATION_MARKER));
+        assert!(!truncated.contains('\u{fffd}'));
+
+        let metadata_bytes = |metadata: &HashMap<String, String>| {
+            metadata
+                .iter()
+                .map(|(key, value)| key.len() + value.len())
+                .sum::<usize>()
+        };
+        let (container, _) = table
+            .get_container_details("bounded-metadata-container")
+            .unwrap();
+        assert!(
+            metadata_bytes(&container.labels) + metadata_bytes(&container.annotations)
+                <= MAX_METADATA_TOTAL_BYTES
+        );
+        assert_eq!(
+            container.annotations, pod.containers[0].annotations,
+            "all storage indexes must use the same bounded metadata"
+        );
+    }
+
+    #[test]
+    fn empty_metadata_is_omitted_from_serialized_mappings() {
+        let table = NriMappingTableV2::new();
+        table
+            .update_from_nri(container_event("container-1", &[], vec![], false))
+            .unwrap();
+
+        let (pod, containers) = table.get_pod_details("pod-uid").unwrap();
+        let pod_json = serde_json::to_value(&pod).unwrap();
+        assert!(pod_json.get("labels").is_none());
+        assert!(pod_json.get("annotations").is_none());
+        assert!(pod_json["containers"][0].get("labels").is_none());
+        assert!(pod_json["containers"][0].get("annotations").is_none());
+
+        let container_json = serde_json::to_value(&containers[0]).unwrap();
+        assert!(container_json.get("labels").is_none());
+        assert!(container_json.get("annotations").is_none());
     }
 }
