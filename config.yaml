@@ -72,6 +72,15 @@ alert:
   #     to: "ops@example.com,oncall@example.com"
   #     subject_prefix: "[PodFlow] "
   #     timeout_secs: "30"
+  #   - name: "sms"
+  #     type: sms
+  #     enabled: true
+  #     url: "https://sms-gateway.example.com/v1/send"
+  #     content_type: "json"
+  #     headers: '{"Authorization":"Bearer replace-me"}'
+  #     # template 必须是完整请求体的字符串，不能写成 YAML 对象；不是厂商模板 ID。
+  #     template: '{"phone":"13800138000","template":"podflow_alert","params":{"title":"{title}","description":"{description}"}}'
+  #     timeout_secs: "30"
 
   # 告警规则配置（可选）：可内联 rules，或通过 rules_file 指向独立 YAML。
   # 省略 channels 时默认路由到 webhook；若部署未注册 webhook 渠道，请显式指定 channels。

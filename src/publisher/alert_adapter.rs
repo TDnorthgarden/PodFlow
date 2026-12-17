@@ -41,7 +41,7 @@ impl AlertChannelType {
 }
 
 /// 渠道配置
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct ChannelConfig {
     pub name: String,
     #[serde(rename = "type")]
@@ -50,6 +50,42 @@ pub struct ChannelConfig {
     pub enabled: bool,
     #[serde(flatten)]
     pub config: HashMap<String, String>,
+}
+
+impl std::fmt::Debug for ChannelConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let redacted = self
+            .config
+            .iter()
+            .map(|(key, value)| {
+                let sensitive = matches!(
+                    key.to_ascii_lowercase().as_str(),
+                    "url"
+                        | "headers"
+                        | "authorization"
+                        | "password"
+                        | "secret"
+                        | "token"
+                        | "api_key"
+                        | "apikey"
+                ) || key.to_ascii_lowercase().contains("access_token");
+                (
+                    key.as_str(),
+                    if sensitive {
+                        "<redacted>"
+                    } else {
+                        value.as_str()
+                    },
+                )
+            })
+            .collect::<std::collections::BTreeMap<_, _>>();
+        f.debug_struct("ChannelConfig")
+            .field("name", &self.name)
+            .field("channel_type", &self.channel_type)
+            .field("enabled", &self.enabled)
+            .field("config", &redacted)
+            .finish()
+    }
 }
 
 fn default_true() -> bool {
@@ -1091,6 +1127,330 @@ impl AlertAdapter for EmailAdapter {
     }
 }
 
+/// 通用 HTTP SMS 网关配置。
+///
+/// `template` 是完整请求体模板，而不是厂商短信模板 ID；因此 JSON 网关可以
+/// 直接配置 `{"phone":"...","template":"...","params":{...}}` 结构。
+#[derive(Clone, Serialize, Deserialize)]
+pub struct SmsConfig {
+    pub url: String,
+    #[serde(default = "default_webhook_method")]
+    pub method: String,
+    #[serde(default)]
+    pub template: Option<String>,
+    #[serde(default)]
+    pub headers: HashMap<String, String>,
+    #[serde(default = "default_timeout")]
+    pub timeout_secs: u64,
+    /// 自定义请求体类型：`json`（默认）或 `text`。
+    #[serde(default = "default_sms_content_type")]
+    pub content_type: String,
+}
+
+fn default_sms_content_type() -> String {
+    "json".to_string()
+}
+
+const MAX_SMS_ERROR_BODY_BYTES: usize = 1024;
+const SMS_ERROR_TRUNCATION_MARKER: &str = "...[truncated]";
+
+impl std::fmt::Debug for SmsConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // 只显示 header 名，避免 Authorization 等值进入日志或 panic 输出。
+        f.debug_struct("SmsConfig")
+            .field("url", &self.url)
+            .field("method", &self.method)
+            .field("template", &self.template)
+            .field("header_names", &self.headers.keys().collect::<Vec<_>>())
+            .field("timeout_secs", &self.timeout_secs)
+            .field("content_type", &self.content_type)
+            .finish()
+    }
+}
+
+/// 通用 HTTP SMS 告警适配器，不绑定具体短信厂商。
+pub struct SmsAdapter {
+    name: String,
+    config: SmsConfig,
+    client: reqwest::Client,
+}
+
+impl SmsAdapter {
+    pub fn new(name: &str, mut config: SmsConfig) -> Result<Self, AdapterError> {
+        config.method = config.method.to_ascii_uppercase();
+        reqwest::Method::from_bytes(config.method.as_bytes()).map_err(|_| {
+            AdapterError::non_retryable("INVALID_METHOD", "SMS HTTP method is invalid")
+        })?;
+
+        config.content_type = match config.content_type.to_ascii_lowercase().as_str() {
+            "json" | "application/json" => "json".to_string(),
+            "text" | "text/plain" => "text".to_string(),
+            _ => {
+                return Err(AdapterError::non_retryable(
+                    "UNSUPPORTED_CONTENT_TYPE",
+                    "SMS content_type must be 'json' or 'text'",
+                ))
+            }
+        };
+
+        for (key, value) in &config.headers {
+            reqwest::header::HeaderName::from_bytes(key.as_bytes()).map_err(|_| {
+                AdapterError::non_retryable("INVALID_HEADERS", "SMS header name is invalid")
+            })?;
+            reqwest::header::HeaderValue::from_str(value).map_err(|_| {
+                AdapterError::non_retryable(
+                    "INVALID_HEADERS",
+                    &format!("SMS header '{}' value is invalid", key),
+                )
+            })?;
+        }
+
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(config.timeout_secs))
+            .build()
+            .map_err(|e| AdapterError::non_retryable("CLIENT_BUILD_FAILED", &e.to_string()))?;
+
+        Ok(Self {
+            name: name.to_string(),
+            config,
+            client,
+        })
+    }
+
+    /// 从扁平渠道配置创建 SMS 适配器。重试次数和间隔由全局 pusher 控制。
+    pub fn from_config(name: &str, config: &HashMap<String, String>) -> Result<Self, AdapterError> {
+        let url = config
+            .get("url")
+            .filter(|url| !url.trim().is_empty())
+            .ok_or_else(|| AdapterError::non_retryable("MISSING_URL", "SMS URL is required"))?;
+
+        let mut headers = if let Some(raw_headers) = config.get("headers") {
+            serde_json::from_str::<HashMap<String, String>>(raw_headers).map_err(|_| {
+                AdapterError::non_retryable(
+                    "INVALID_HEADERS",
+                    "SMS headers must be a JSON object with string values",
+                )
+            })?
+        } else {
+            HashMap::new()
+        };
+        // 与 Webhook 配置兼容，同时支持 headers JSON 和独立 authorization。
+        if let Some(authorization) = config.get("authorization") {
+            headers.insert("Authorization".to_string(), authorization.clone());
+        }
+
+        Self::new(
+            name,
+            SmsConfig {
+                url: url.clone(),
+                method: config
+                    .get("method")
+                    .cloned()
+                    .unwrap_or_else(default_webhook_method),
+                template: config
+                    .get("template")
+                    .filter(|template| !template.is_empty())
+                    .cloned(),
+                headers,
+                timeout_secs: config
+                    .get("timeout_secs")
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or_else(default_timeout),
+                content_type: config
+                    .get("content_type")
+                    .cloned()
+                    .unwrap_or_else(default_sms_content_type),
+            },
+        )
+    }
+
+    fn render_template(
+        template: &str,
+        alert: &AlertInstance,
+        escape_json_strings: bool,
+    ) -> Result<String, AdapterError> {
+        let severity = alert.severity.to_string();
+        let mut rendered = String::with_capacity(template.len());
+        let mut remaining = template;
+
+        // 单次扫描，已插入的告警文本不会再次被当成占位符展开。
+        while let Some(open) = remaining.find('{') {
+            rendered.push_str(&remaining[..open]);
+            let placeholder = &remaining[open..];
+            if let Some(close) = placeholder.find('}') {
+                let token = &placeholder[..=close];
+                let value = match token {
+                    "{title}" => Some(alert.title.as_str()),
+                    "{severity}" => Some(severity.as_str()),
+                    "{description}" => Some(alert.description.as_str()),
+                    "{dedup_key}" => Some(alert.dedup_key.as_str()),
+                    _ => None,
+                };
+                if let Some(value) = value {
+                    if escape_json_strings {
+                        // The template supplies the surrounding JSON quotes. Escape only
+                        // the value's contents so quotes, backslashes and control
+                        // characters cannot invalidate the rendered request body.
+                        let quoted = serde_json::to_string(value).map_err(|e| {
+                            AdapterError::non_retryable("SERIALIZE_FAILED", &e.to_string())
+                        })?;
+                        rendered.push_str(&quoted[1..quoted.len() - 1]);
+                    } else {
+                        rendered.push_str(value);
+                    }
+                    remaining = &placeholder[close + 1..];
+                } else {
+                    // JSON 对象自身的 `{}` 以及未知占位符都逐字保留；只消费
+                    // 当前 `{`，让嵌套 JSON 中后续的已知占位符仍会被处理。
+                    rendered.push('{');
+                    remaining = &placeholder[1..];
+                }
+            } else {
+                rendered.push_str(placeholder);
+                return Ok(rendered);
+            }
+        }
+        rendered.push_str(remaining);
+        Ok(rendered)
+    }
+
+    fn build_body(&self, alert: &AlertInstance) -> Result<(String, &'static str), AdapterError> {
+        if let Some(template) = &self.config.template {
+            let json = self.config.content_type == "json";
+            let content_type = if json {
+                "application/json"
+            } else {
+                "text/plain"
+            };
+            let body = Self::render_template(template, alert, json)?;
+            return Ok((body, content_type));
+        }
+
+        let body = serde_json::json!({
+            "title": alert.title,
+            "severity": alert.severity.to_string(),
+            "description": alert.description,
+            "dedup_key": alert.dedup_key,
+        });
+        serde_json::to_string(&body)
+            .map(|body| (body, "application/json"))
+            .map_err(|e| AdapterError::non_retryable("SERIALIZE_FAILED", &e.to_string()))
+    }
+
+    fn http_error(status: reqwest::StatusCode, body: String) -> AdapterError {
+        let retryable =
+            status == reqwest::StatusCode::TOO_MANY_REQUESTS || status.is_server_error();
+        let code = format!("HTTP_{}", status.as_u16());
+        let body = if body.len() <= MAX_SMS_ERROR_BODY_BYTES {
+            body
+        } else {
+            let mut end = MAX_SMS_ERROR_BODY_BYTES - SMS_ERROR_TRUNCATION_MARKER.len();
+            while !body.is_char_boundary(end) {
+                end -= 1;
+            }
+            format!("{}{}", &body[..end], SMS_ERROR_TRUNCATION_MARKER)
+        };
+        let message = format!("HTTP error {}: {}", status, body);
+        if retryable {
+            AdapterError::retryable(&code, &message)
+        } else {
+            AdapterError::non_retryable(&code, &message)
+        }
+    }
+}
+
+#[async_trait]
+impl AlertAdapter for SmsAdapter {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn channel_type(&self) -> AlertChannelType {
+        AlertChannelType::Sms
+    }
+
+    fn is_available(&self) -> bool {
+        !self.config.url.is_empty() && self.config.url.starts_with("http")
+    }
+
+    async fn push(&self, alert: &AlertInstance) -> Result<(), AdapterError> {
+        let (body, content_type) = self.build_body(alert)?;
+        let method = reqwest::Method::from_bytes(self.config.method.as_bytes())
+            .unwrap_or(reqwest::Method::POST);
+        let mut request = self
+            .client
+            .request(method, &self.config.url)
+            .header("Content-Type", content_type)
+            .header("X-Dedup-Key", &alert.dedup_key)
+            .body(body);
+        for (key, value) in &self.config.headers {
+            request = request.header(key, value);
+        }
+
+        info!(
+            "Pushing alert {} to SMS gateway {}",
+            alert.alert_id, self.config.url
+        );
+        let response = request.send().await.map_err(|e| {
+            if e.is_timeout() {
+                AdapterError::retryable("TIMEOUT", &e.to_string())
+            } else {
+                AdapterError::retryable("REQUEST_FAILED", &e.to_string())
+            }
+        })?;
+        let status = response.status();
+        if status.is_success() {
+            info!(
+                "Alert {} pushed successfully to SMS gateway (status: {})",
+                alert.alert_id, status
+            );
+            return Ok(());
+        }
+
+        let body = response.text().await.unwrap_or_default();
+        let error = Self::http_error(status, body);
+        if error.retryable {
+            warn!(
+                "SMS gateway returned retryable HTTP {} for alert {}",
+                status, alert.alert_id
+            );
+        } else {
+            error!(
+                "SMS gateway returned non-retryable HTTP {} for alert {}",
+                status, alert.alert_id
+            );
+        }
+        Err(error)
+    }
+
+    async fn health_check(&self) -> Result<(), AdapterError> {
+        if !self.is_available() {
+            return Err(AdapterError::non_retryable(
+                "NOT_AVAILABLE",
+                "SMS gateway URL is invalid or empty",
+            ));
+        }
+        let response = self
+            .client
+            .head(&self.config.url)
+            .send()
+            .await
+            .map_err(|e| AdapterError::retryable("HEALTH_CHECK_FAILED", &e.to_string()))?;
+        let status = response.status();
+        if status.is_success() {
+            return Ok(());
+        }
+
+        let retryable =
+            status == reqwest::StatusCode::TOO_MANY_REQUESTS || status.is_server_error();
+        Err(AdapterError::new(
+            &format!("HEALTH_CHECK_HTTP_{}", status.as_u16()),
+            &format!("SMS gateway health check returned HTTP {}", status),
+            retryable,
+        ))
+    }
+}
+
 /// 根据渠道类型和配置创建适配器
 pub fn create_adapter(
     name: &str,
@@ -1117,10 +1477,10 @@ pub fn create_adapter(
             let adapter = EmailAdapter::from_config(name, &config.config)?;
             Ok(Box::new(adapter))
         }
-        AlertChannelType::Sms => Err(AdapterError::non_retryable(
-            "UNSUPPORTED_CHANNEL",
-            "SMS channel is not supported yet",
-        )),
+        AlertChannelType::Sms => {
+            let adapter = SmsAdapter::from_config(name, &config.config)?;
+            Ok(Box::new(adapter))
+        }
     }
 }
 
@@ -1770,6 +2130,254 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("Test Alert"));
+    }
+
+    #[test]
+    fn test_channel_config_debug_redacts_secrets() {
+        let channel = ChannelConfig {
+            name: "sms".to_string(),
+            channel_type: AlertChannelType::Sms,
+            enabled: true,
+            config: HashMap::from([
+                (
+                    "url".to_string(),
+                    "https://example.com/sms?access_token=url-secret".to_string(),
+                ),
+                ("password".to_string(), "password-secret".to_string()),
+                ("timeout_secs".to_string(), "30".to_string()),
+            ]),
+        };
+
+        let debug = format!("{:?}", channel);
+        assert!(!debug.contains("url-secret"));
+        assert!(!debug.contains("password-secret"));
+        assert!(debug.contains("<redacted>"));
+        assert!(debug.contains("30"));
+    }
+
+    #[test]
+    fn test_sms_config_defaults_headers_and_debug_redaction() {
+        let token = "super-secret-token";
+        let mut config = HashMap::new();
+        config.insert("url".to_string(), "http://example.com/sms".to_string());
+        config.insert(
+            "headers".to_string(),
+            format!(r#"{{"Authorization":"Bearer {}","X-Team":"ops"}}"#, token),
+        );
+        config.insert("retry".to_string(), "99".to_string());
+
+        let adapter = SmsAdapter::from_config("sms", &config).unwrap();
+        assert_eq!(adapter.config.method, "POST");
+        assert_eq!(adapter.config.timeout_secs, 30);
+        assert_eq!(adapter.config.content_type, "json");
+        assert!(adapter.config.template.is_none());
+        assert_eq!(adapter.config.headers.len(), 2);
+        assert_eq!(adapter.channel_type(), AlertChannelType::Sms);
+
+        let debug = format!("{:?}", adapter.config);
+        assert!(debug.contains("Authorization"));
+        assert!(!debug.contains(token), "headers leaked in Debug: {}", debug);
+    }
+
+    #[test]
+    fn test_sms_config_requires_url_and_valid_headers() {
+        let missing = SmsAdapter::from_config("sms", &HashMap::new())
+            .err()
+            .unwrap();
+        assert_eq!(missing.code, "MISSING_URL");
+        assert!(!missing.retryable);
+
+        let mut config = HashMap::new();
+        config.insert("url".to_string(), "http://example.com/sms".to_string());
+        config.insert(
+            "headers".to_string(),
+            r#"{"Authorization":123}"#.to_string(),
+        );
+        let invalid = SmsAdapter::from_config("sms", &config).err().unwrap();
+        assert_eq!(invalid.code, "INVALID_HEADERS");
+        assert!(!invalid.retryable);
+    }
+
+    #[test]
+    fn test_sms_template_rendering_and_default_json() {
+        let alert = create_test_alert();
+        let mut config = HashMap::new();
+        config.insert("url".to_string(), "http://example.com/sms".to_string());
+        config.insert("content_type".to_string(), "text".to_string());
+        config.insert(
+            "template".to_string(),
+            "{title}|{severity}|{description}|{dedup_key}|{unknown}".to_string(),
+        );
+        let adapter = SmsAdapter::from_config("sms", &config).unwrap();
+        let (body, content_type) = adapter.build_body(&alert).unwrap();
+        assert_eq!(content_type, "text/plain");
+        assert_eq!(
+            body,
+            "Test Alert|high|Test description|task-1-1000|{unknown}"
+        );
+
+        config.remove("template");
+        config.remove("content_type");
+        let adapter = SmsAdapter::from_config("sms", &config).unwrap();
+        let (body, content_type) = adapter.build_body(&alert).unwrap();
+        assert_eq!(content_type, "application/json");
+        let body: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(body.as_object().unwrap().len(), 4);
+        assert_eq!(body["title"], "Test Alert");
+        assert_eq!(body["severity"], "high");
+        assert_eq!(body["description"], "Test description");
+        assert_eq!(body["dedup_key"], "task-1-1000");
+    }
+
+    #[test]
+    fn test_sms_json_template_escapes_placeholder_values() {
+        let mut alert = create_test_alert();
+        alert.title = "quoted \"title\"".to_string();
+        alert.description = "first \"quoted\" \\ path\nsecond line".to_string();
+
+        let mut config = HashMap::new();
+        config.insert("url".to_string(), "http://example.com/sms".to_string());
+        config.insert(
+            "template".to_string(),
+            r#"{"title":"{title}","description":"{description}"}"#.to_string(),
+        );
+        let adapter = SmsAdapter::from_config("sms", &config).unwrap();
+        let (body, content_type) = adapter.build_body(&alert).unwrap();
+
+        assert_eq!(content_type, "application/json");
+        let parsed: serde_json::Value = serde_json::from_str(&body)
+            .expect("placeholder values must not invalidate the JSON request body");
+        assert_eq!(parsed["title"], alert.title);
+        assert_eq!(parsed["description"], alert.description);
+    }
+
+    #[tokio::test]
+    async fn test_sms_json_template_http_body_and_content_type() {
+        type Received = (Option<String>, Option<String>, serde_json::Value);
+        let received = Arc::new(std::sync::Mutex::new(None::<Received>));
+        let received_clone = Arc::clone(&received);
+        let app = Router::new().route(
+            "/sms",
+            post(
+                move |headers: axum::http::HeaderMap, body: String| async move {
+                    let content_type = headers
+                        .get(axum::http::header::CONTENT_TYPE)
+                        .and_then(|value| value.to_str().ok())
+                        .map(str::to_string);
+                    let authorization = headers
+                        .get(axum::http::header::AUTHORIZATION)
+                        .and_then(|value| value.to_str().ok())
+                        .map(str::to_string);
+                    let parsed = serde_json::from_str(&body).unwrap();
+                    *received_clone.lock().unwrap() = Some((content_type, authorization, parsed));
+                    "ok"
+                },
+            ),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let mut config = HashMap::new();
+        config.insert("url".to_string(), format!("http://{}/sms", addr));
+        config.insert(
+            "headers".to_string(),
+            r#"{"Authorization":"Bearer gateway-secret"}"#.to_string(),
+        );
+        config.insert(
+            "template".to_string(),
+            r#"{"phone":"13800138000","template":"podflow_alert","params":{"title":"{title}","severity":"{severity}","description":"{description}","dedup_key":"{dedup_key}","vendor_field":"{vendor_field}"}}"#.to_string(),
+        );
+        let adapter = SmsAdapter::from_config("sms", &config).unwrap();
+        adapter.push(&create_test_alert()).await.unwrap();
+
+        let (content_type, authorization, body) = received.lock().unwrap().take().unwrap();
+        assert_eq!(content_type.as_deref(), Some("application/json"));
+        assert_eq!(authorization.as_deref(), Some("Bearer gateway-secret"));
+        assert_eq!(body["phone"], "13800138000");
+        assert_eq!(body["template"], "podflow_alert");
+        assert_eq!(body["params"]["title"], "Test Alert");
+        assert_eq!(body["params"]["severity"], "high");
+        assert_eq!(body["params"]["description"], "Test description");
+        assert_eq!(body["params"]["dedup_key"], "task-1-1000");
+        assert_eq!(body["params"]["vendor_field"], "{vendor_field}");
+    }
+
+    #[tokio::test]
+    async fn test_sms_http_error_classification() {
+        let app = Router::new()
+            .route(
+                "/bad-request",
+                post(|| async { (axum::http::StatusCode::BAD_REQUEST, "bad request") }),
+            )
+            .route(
+                "/unavailable",
+                post(|| async { (axum::http::StatusCode::SERVICE_UNAVAILABLE, "try later") }),
+            );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        for (path, code, retryable) in [
+            ("bad-request", "HTTP_400", false),
+            ("unavailable", "HTTP_503", true),
+        ] {
+            let mut config = HashMap::new();
+            config.insert("url".to_string(), format!("http://{}/{}", addr, path));
+            let adapter = SmsAdapter::from_config("sms", &config).unwrap();
+            let error = adapter.push(&create_test_alert()).await.unwrap_err();
+            assert_eq!(error.code, code);
+            assert_eq!(error.retryable, retryable);
+        }
+    }
+
+    #[test]
+    fn test_sms_http_error_truncates_response_body() {
+        let error = SmsAdapter::http_error(
+            reqwest::StatusCode::BAD_REQUEST,
+            "é".repeat(MAX_SMS_ERROR_BODY_BYTES),
+        );
+        assert!(error.message.len() < MAX_SMS_ERROR_BODY_BYTES + 100);
+        assert!(error.message.ends_with(SMS_ERROR_TRUNCATION_MARKER));
+    }
+
+    #[tokio::test]
+    async fn test_sms_health_check_rejects_unsuccessful_status() {
+        let app = Router::new().route(
+            "/sms",
+            axum::routing::head(|| async { axum::http::StatusCode::SERVICE_UNAVAILABLE }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let mut config = HashMap::new();
+        config.insert("url".to_string(), format!("http://{}/sms", addr));
+        let adapter = SmsAdapter::from_config("sms", &config).unwrap();
+        let error = adapter.health_check().await.unwrap_err();
+        assert_eq!(error.code, "HEALTH_CHECK_HTTP_503");
+        assert!(error.retryable);
+    }
+
+    #[test]
+    fn test_create_adapter_sms_success() {
+        let mut config_map = HashMap::new();
+        config_map.insert("url".to_string(), "http://example.com/sms".to_string());
+        let config = ChannelConfig {
+            name: "sms".to_string(),
+            channel_type: AlertChannelType::Sms,
+            enabled: true,
+            config: config_map,
+        };
+        let adapter = create_adapter("sms", &config).unwrap();
+        assert_eq!(adapter.channel_type(), AlertChannelType::Sms);
+        assert!(adapter.is_available());
     }
 
     #[test]
