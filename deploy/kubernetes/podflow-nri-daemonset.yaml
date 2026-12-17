@@ -1,3 +1,6 @@
+# The podflow image must be built with `--features nri-official`.
+# The official adapter connects to containerd's nri.sock; it does not create
+# the legacy PODFLOW_NRI_SOCKET_PATH listener.
 apiVersion: apps/v1
 kind: DaemonSet
 metadata:
@@ -54,14 +57,10 @@ spec:
                 - IPC_LOCK
           
           volumeMounts:
-            # NRI 套接字目录
+            # containerd NRI Runtime Socket 目录（包含 nri.sock）
             - name: nri-socket-dir
               mountPath: /var/run/nri
-            
-            # NRI 配置目录
-            - name: nri-conf-dir
-              mountPath: /etc/nri/conf.d
-            
+
             # Cgroup 信息
             - name: cgroup
               mountPath: /sys/fs/cgroup
@@ -101,20 +100,13 @@ spec:
           env:
             - name: RUST_LOG
               value: "info"
-            - name: PODFLOW_NRI_SOCKET_PATH
-              value: "/var/run/nri/podflow.sock"
-            - name: PODFLOW_NRI_AUTO_REGISTER
-              value: "true"
+            - name: PODFLOW_CONFIG
+              value: "/etc/podflow/config.yaml"
       
       volumes:
         - name: nri-socket-dir
           hostPath:
             path: /var/run/nri
-            type: DirectoryOrCreate
-        
-        - name: nri-conf-dir
-          hostPath:
-            path: /etc/nri/conf.d
             type: DirectoryOrCreate
         
         - name: cgroup
@@ -200,6 +192,12 @@ data:
     server:
       bind_address: "0.0.0.0"
       port: 8080
+      # PRODUCTION: authentication is mandatory before exposing this hostNetwork
+      # port. Do not store a real key in a ConfigMap. Render this value from
+      # Secret/podflow-api-key key=api_key with your deployment tooling (a
+      # ConfigMap cannot use secretKeyRef) and replace the placeholder before rollout.
+      api_key: "REPLACE_FROM_SECRET/podflow-api-key[api_key]"
+      api_key_header: "X-API-Key"
     
     log_level: "info"
     
@@ -214,3 +212,33 @@ data:
       throttle_secs: 60
     
     condition_triggers: []
+
+    # Official NRI mode (requires the nri-official compile-time feature).
+    # socket_path and auto_register are legacy-only and intentionally omitted.
+    nri:
+      enabled: true
+      protocol: "official"
+      runtime_socket_path: "/var/run/nri/nri.sock"
+      plugin_name: "podflow"
+      plugin_idx: "00"
+      v3:
+        enabled: true
+        persistence:
+          enabled: true
+          db_path: "/var/lib/podflow/nri_v3.db"
+          snapshot_interval_secs: 300
+          # max_snapshots/compression are omitted: PersistConfig has no such
+          # runtime options, so setting them here would have no effect.
+        batch:
+          worker_threads: 2
+          max_queue_depth: 10000
+          batch_size: 100
+          max_buffer_ms: 100
+          enable_priority: true
+          delete_priority_boost: 10
+        enable_metrics: true
+        capacity:
+          pods: 1000
+          containers: 2000
+          cgroups: 2000
+          pids: 10000

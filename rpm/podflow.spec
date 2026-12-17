@@ -88,10 +88,10 @@ cargo build --release --features nri-grpc,collector-client,nri-official
 # ---- 创建目录结构 ----
 install -d %{buildroot}%{_bindir}
 install -d %{buildroot}%{_sysconfdir}/%{name}
-install -d %{buildroot}%{_sysconfdir}/nri/conf.d
 install -d %{buildroot}%{_sharedstatedir}/%{name}
 install -d %{buildroot}%{_localstatedir}/log/%{name}
 install -d %{buildroot}%{_rundir}/%{name}
+install -d %{buildroot}%{_datadir}/%{name}/nri
 install -d %{buildroot}%{_datadir}/%{name}/bpftrace/templates
 install -d %{buildroot}%{_datadir}/%{name}/bpftrace/adapters
 install -d %{buildroot}%{_datadir}/%{name}/bpftrace/block_io
@@ -107,9 +107,9 @@ install -m 0755 target/release/podflow-collector        %{buildroot}%{_bindir}/p
 # ---- 安装配置文件 ----
 install -m 0644 config.yaml %{buildroot}%{_sysconfdir}/%{name}/config.yaml
 
-# ---- 安装 NRI 插件配置 ----
-install -m 0644 deploy/nri/podflow-nri.toml             %{buildroot}%{_sysconfdir}/nri/conf.d/podflow-nri.toml
-install -m 0644 deploy/nri/99-podflow-nri.conf          %{buildroot}%{_sysconfdir}/nri/conf.d/99-podflow-nri.conf
+# ---- 安装 NRI 配置参考示例（不会被 containerd/PodFlow 自动加载） ----
+install -m 0644 deploy/nri/podflow-nri.toml             %{buildroot}%{_datadir}/%{name}/nri/podflow-nri.toml
+install -m 0644 deploy/nri/99-podflow-nri.conf          %{buildroot}%{_datadir}/%{name}/nri/99-podflow-nri.conf
 
 # ---- 安装 bpftrace 脚本 ----
 cp -r scripts/bpftrace/templates/*.bt  %{buildroot}%{_datadir}/%{name}/bpftrace/templates/
@@ -132,13 +132,11 @@ install -m 0644 systemd/podflow-collector.service       %{buildroot}%{_unitdir}/
 %{_bindir}/podflow-adapters
 %dir %{_sysconfdir}/%{name}
 %config(noreplace) %{_sysconfdir}/%{name}/config.yaml
-%dir %{_sysconfdir}/nri/conf.d
-%config(noreplace) %{_sysconfdir}/nri/conf.d/podflow-nri.toml
-%config(noreplace) %{_sysconfdir}/nri/conf.d/99-podflow-nri.conf
 %dir %{_sharedstatedir}/%{name}
 %dir %{_localstatedir}/log/%{name}
 %dir %{_rundir}/%{name}
 %{_datadir}/%{name}/bpftrace/
+%{_datadir}/%{name}/nri/
 %{_unitdir}/podflow.service
 
 # =============================================================================

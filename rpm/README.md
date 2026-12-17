@@ -4,7 +4,7 @@
 
 | RPM 包名 | 内容 | 运行用户 |
 |---|---|---|
-| `podflow` | 主服务 + CLI + adapters + bpftrace 脚本 + NRI 插件配置 | `podflow` |
+| `podflow` | 主服务 + CLI + adapters + bpftrace 脚本 + NRI 配置参考示例 | `podflow` |
 | `podflow-collector` | 特权 eBPF 采集守护进程 | `root` |
 
 ## 构建环境要求
@@ -57,9 +57,9 @@ rpm -ivh podflow-collector-0.1.0-1.el9.x86_64.rpm
 /etc/podflow/
 └── config.yaml                # 主配置文件
 
-/etc/nri/conf.d/
-├── podflow-nri.toml     # NRI 插件配置
-└── 99-podflow-nri.conf  # containerd NRI drop-in
+/usr/share/podflow/nri/
+├── podflow-nri.toml     # legacy (nri-grpc) 配置参考，不会自动加载
+└── 99-podflow-nri.conf  # official containerd NRI 配置片段，需手动合并
 
 /usr/share/podflow/bpftrace/
 ├── templates/                 # bpftrace 模板
@@ -81,6 +81,11 @@ rpm -ivh podflow-collector-0.1.0-1.el9.x86_64.rpm
 ├── podflow.service
 └── podflow-collector.service
 ```
+
+RPM 不会向 `/etc/nri/conf.d/` 安装文件。official 模式请将
+`/usr/share/podflow/nri/99-podflow-nri.conf` 中的表合并到
+`/etc/containerd/config.toml`；legacy 模式的 TOML 仅作字段参考，实际配置仍写入
+`/etc/podflow/config.yaml`。
 
 ## 启动服务
 
